@@ -1,7 +1,13 @@
-# Orlok
+<p align="center">
+  <img src="brand/logo.png" alt="Orlok: a white mouse pointer with black bat wings on red" width="160" />
+</p>
 
-**Drive a real browser from the shell, one short command at a time.** Written in
-[Blood](https://blood-lang.org), for coding agents and people who take a lot of screenshots.
+<h1 align="center">Orlok</h1>
+
+<p align="center">
+  <strong>Drive a real browser from the shell, one short command at a time.</strong><br/>
+  Written in <a href="https://blood-lang.org">Blood</a>, for coding agents and people who take a lot of screenshots
+</p>
 
 ```sh
 orlok open localhost:3000/login --phone
