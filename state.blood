@@ -1,0 +1,288 @@
+namespace orlok
+
+/// Lists, sets, or clears browser cookies.
+fn handle_cookies(mut c: Chrome, ask: Ask) needs { World } fails { Fail } {
+    if ask.words.len() == 1 {
+        let r = c.call("Network.getAllCookies", "{}")?
+        let arr = dig(r, "cookies")
+        let i = 0u64
+        while true {
+            let .Some(ck) = at_index(arr, i) else { break }
+            say("${text_of(ck, "name")}=${text_of(ck, "value")}  ${text_of(ck, "domain")}${text_of(ck, "path")}")
+            i = i + 1
+        }
+        if i == 0 { say("(no cookies)") }
+        return
+    }
+    let sub = ask.words[1].clone()
+    if sub == "clear" {
+        let _ = c.call("Network.clearBrowserCookies", "{}")?
+        say("cleared cookies")
+        return
+    }
+    if sub == "set" {
+        if ask.words.len() < 4 { fail Fail { msg: "usage: orlok cookies set NAME VALUE [URL_OR_DOMAIN]" } }
+        let name = ask.words[2].clone()
+        let val = ask.words[3].clone()
+        let target = if ask.words.len() >= 5 {
+            ask.words[4].clone()
+        } else {
+            c.eval_top("location.href")?.as_str() ?? ""
+        }
+        let scope = if target.contains("://") { "\"url\":${quote(target)}" } else { "\"domain\":${quote(target)},\"path\":\"/\"" }
+        let r = c.call("Network.setCookie", "{\"name\":${quote(name)},\"value\":${quote(val)},$scope}")?
+        if !(dig(r, "success").as_bool() ?? false) { fail Fail { msg: "could not set cookie $name" } }
+        say("set cookie $name")
+        return
+    }
+    fail Fail { msg: "usage: orlok cookies [set NAME VALUE [URL]|clear]" }
+}
+
+/// Reads, sets, or clears localStorage / sessionStorage.
+fn handle_storage(mut c: Chrome, ask: Ask) needs { World } fails { Fail } {
+    let store = if ask.session { "sessionStorage" } else { "localStorage" }
+    if ask.words.len() == 1 {
+        let out = c.eval("Object.entries($store).map(([k,v])=>k+'='+v).join('\\n')")?.as_str() ?? ""
+        say(if out.is_empty() { "(empty)" } else { move out })
+        return
+    }
+    let sub = ask.words[1].clone()
+    if sub == "clear" {
+        let _ = c.eval("$store.clear()")?
+        say("cleared $store")
+    } else if sub == "get" {
+        if ask.words.len() != 3 { fail Fail { msg: "usage: orlok storage get KEY" } }
+        let k = quote(ask.words[2])
+        let v = c.eval("$store.getItem($k)")?
+        say(v.as_str() ?? "")
+    } else if sub == "set" {
+        if ask.words.len() != 4 { fail Fail { msg: "usage: orlok storage set KEY VALUE" } }
+        let k = quote(ask.words[2])
+        let v = quote(ask.words[3])
+        let _ = c.eval("$store.setItem($k,$v)")?
+        say("set ${ask.words[2]}")
+    } else {
+        fail Fail { msg: "usage: orlok storage [get KEY|set KEY VALUE|clear] [--session]" }
+    }
+}
+
+/// Playwright-compatible `storageState` JSON save/load (cookies + current origin localStorage).
+fn handle_state(mut c: Chrome, ask: Ask) needs { World } fails { Fail } {
+    if ask.words.len() != 3 { fail Fail { msg: "usage: orlok state save|load FILE.json" } }
+    let sub = ask.words[1].clone()
+    let file = ask.words[2].clone()
+    if sub == "save" {
+        let cr = c.call("Network.getAllCookies", "{}")?
+        let cookies_json = dig(cr, "cookies").encode()
+        let origin_json = c.eval("JSON.stringify({origin:location.origin,localStorage:Object.entries(localStorage).map(([name,value])=>({name,value}))})")?.as_str() ?? "{\"origin\":\"\",\"localStorage\":[]}"
+        let out = "{\"cookies\":$cookies_json,\"origins\":[$origin_json]}\n"
+        try { save(file, std.bytes.of_str(out))? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write $file" } }
+        say("saved state to $file")
+        return
+    }
+    if sub == "load" {
+        let raw = try { std.sys.Fs.read_text(file)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => fail Fail { msg: "could not read $file" } }
+        let doc = try { std.json.decode_value_bytes(std.bytes.of_str(raw), 200)? } catch { std.json.Bad { .. } => fail Fail { msg: "$file is not valid JSON" } }
+        let cookies = dig(doc, "cookies")
+        let n_ck = 0u64
+        while true {
+            let .Some(ck) = at_index(cookies, n_ck) else { break }
+            let _ = try c.call("Network.setCookie", ck.encode())
+            n_ck = n_ck + 1
+        }
+        let cur_origin = c.eval_top("location.origin")?.as_str() ?? ""
+        let origins = dig(doc, "origins")
+        let n_ls = 0u64
+        let oi = 0u64
+        while true {
+            let .Some(orig) = at_index(origins, oi) else { break }
+            if text_of(orig, "origin") == cur_origin {
+                let ls = dig(orig, "localStorage")
+                let li = 0u64
+                while true {
+                    let .Some(item) = at_index(ls, li) else { break }
+                    let k = quote(text_of(item, "name"))
+                    let v = quote(text_of(item, "value"))
+                    let _ = c.eval_top("localStorage.setItem($k,$v)")?
+                    n_ls = n_ls + 1
+                    li = li + 1
+                }
+            }
+            oi = oi + 1
+        }
+        say("loaded $n_ck cookie(s) and $n_ls storage item(s) from $file")
+        return
+    }
+    fail Fail { msg: "usage: orlok state save|load FILE.json" }
+}
+
+/// Persisted extra HTTP headers (`$dir/headers.json`) and one-shot `--header`.
+fn handle_header(mut c: Chrome, ask: Ask, dir: str) needs { World } fails { Fail } {
+    if ask.words.len() == 2 && ask.words[1] == "clear" {
+        let _ = try std.sys.Fs.remove("$dir/headers.json")
+        let _ = c.call("Network.setExtraHTTPHeaders", "{\"headers\":{}}")?
+        say("cleared headers")
+        return
+    }
+    if ask.words.len() == 3 {
+        let map = load_str_map("$dir/headers.json")
+        let _ = map.insert(ask.words[1].clone(), ask.words[2].clone())
+        save_str_map("$dir/headers.json", map)?
+        apply_headers(mut c, dir, "")?
+        say("set header ${ask.words[1]}")
+        return
+    }
+    if ask.words.len() == 1 {
+        let map = load_str_map("$dir/headers.json")
+        if map.is_empty() { say("(no headers)"); return }
+        for e in map.entries() { say("${e.0}: ${e.1}") }
+        return
+    }
+    fail Fail { msg: "usage: orlok header [NAME VALUE|clear]" }
+}
+
+fn load_str_map(path: str) -> Map<str, str> needs { std.sys.Fs } {
+    let out: Map<str, str> = Map.new<str, str>()
+    let raw = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return move out }
+    let doc = try { std.json.decode_value_bytes(std.bytes.of_str(raw), 50)? } catch { std.json.Bad { .. } => return move out }
+    match doc {
+        std.json.Value.Object { keys, values } => {
+            for i in 0..keys.len() {
+                if values[i].as_str() is .Some(v) { let _ = out.insert(keys[i].clone(), move v) }
+            }
+        }
+        _ => {}
+    }
+    move out
+}
+
+fn save_str_map(path: str, map: Map<str, str>) needs { std.sys.Fs } fails { Fail } {
+    let body = "{"
+    let first = true
+    for e in map.entries() {
+        if !first { body = "$body," }
+        first = false
+        body = "$body${quote(e.0)}:${quote(e.1)}"
+    }
+    body = "$body}"
+    try { std.sys.write_text(path, body)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write $path" } }
+}
+
+fn apply_headers(mut c: Chrome, dir: str, one_shot: str) needs { World } fails { Fail } {
+    let map = load_str_map("$dir/headers.json")
+    if !one_shot.is_empty() {
+        let parts = one_shot.split(":")
+        if parts.len() >= 2 {
+            let k = parts[0].trim()
+            let v = parts[1].clone()
+            let i = 2u64
+            while i < parts.len() {
+                v = "$v:${parts[i]}"
+                i = i + 1
+            }
+            if !k.is_empty() { let _ = map.insert(move k, v.trim()) }
+        }
+    }
+    if map.is_empty() { return }
+    let body = "{"
+    let first = true
+    for e in map.entries() {
+        if !first { body = "$body," }
+        first = false
+        body = "$body${quote(e.0)}:${quote(e.1)}"
+    }
+    body = "$body}"
+    let _ = c.post("Network.setExtraHTTPHeaders", "{\"headers\":$body}")?
+}
+
+/// Emulation settings persisted in `$dir/emulate.json`.
+fn handle_emulate(mut c: Chrome, ask: Ask, dir: str) needs { World } fails { Fail } {
+    let sub = if ask.words.len() > 1 { ask.words[1].clone() } else { "" }
+    let map = load_str_map("$dir/emulate.json")
+    if sub == "reset" || sub == "clear" {
+        let _ = try std.sys.Fs.remove("$dir/emulate.json")
+        let _ = c.call("Emulation.setEmulatedMedia", "{\"media\":\"\",\"features\":[]}")?
+        let _ = c.call("Network.emulateNetworkConditions", "{\"offline\":false,\"latency\":0,\"downloadThroughput\":-1,\"uploadThroughput\":-1}")?
+        let _ = c.call("Emulation.clearGeolocationOverride", "{}")?
+        let _ = c.call("Emulation.setTouchEmulationEnabled", "{\"enabled\":false}")?
+        say("reset emulation")
+        return
+    }
+    if sub == "dark" || sub == "light" {
+        let _ = map.insert("scheme", sub.clone())
+    } else if sub == "print" || sub == "screen" {
+        let _ = map.insert("media", sub.clone())
+    } else if sub == "offline" || sub == "online" {
+        let _ = map.insert("offline", if sub == "offline" { "1" } else { "0" })
+    } else if sub == "geo" {
+        if ask.words.len() != 3 { fail Fail { msg: "usage: orlok emulate geo LAT,LNG" } }
+        let _ = map.insert("geo", ask.words[2].clone())
+    } else if sub == "tz" {
+        if ask.words.len() != 3 { fail Fail { msg: "usage: orlok emulate tz TIMEZONE" } }
+        let _ = map.insert("tz", ask.words[2].clone())
+    } else if sub == "ua" {
+        if ask.words.len() != 3 { fail Fail { msg: "usage: orlok emulate ua USER_AGENT" } }
+        let _ = map.insert("ua", ask.words[2].clone())
+    } else if sub == "phone" {
+        let _ = map.insert("mobile", "1")
+        let _ = map.insert("ua", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1")
+    } else {
+        fail Fail { msg: "usage: orlok emulate dark|light|print|screen|offline|online|phone|geo LAT,LNG|tz ZONE|ua AGENT|reset" }
+    }
+    save_str_map("$dir/emulate.json", map)?
+    apply_emulation(mut c, dir)?
+    say("emulating $sub")
+}
+
+fn apply_emulation(mut c: Chrome, dir: str) needs { World } fails { Fail } {
+    let map = load_str_map("$dir/emulate.json")
+    if map.is_empty() { return }
+    let media = map.get("media") ?? ""
+    let scheme = map.get("scheme") ?? ""
+    if !media.is_empty() || !scheme.is_empty() {
+        let feat = if !scheme.is_empty() { "[{\"name\":\"prefers-color-scheme\",\"value\":${quote(scheme)}}]" } else { "[]" }
+        let _ = c.post("Emulation.setEmulatedMedia", "{\"media\":${quote(media)},\"features\":$feat}")?
+    }
+    if (map.get("offline") ?? "") == "1" {
+        let _ = c.post("Network.emulateNetworkConditions", "{\"offline\":true,\"latency\":0,\"downloadThroughput\":0,\"uploadThroughput\":0}")?
+    }
+    let g = map.get("geo") ?? ""
+    if !g.is_empty() {
+        let parts = g.split(",")
+        if parts.len() == 2 {
+            let lat = parts[0].trim()
+            let lng = parts[1].trim()
+            let _ = c.post("Emulation.setGeolocationOverride", "{\"latitude\":$lat,\"longitude\":$lng,\"accuracy\":10}")?
+        }
+    }
+    let tz = map.get("tz") ?? ""
+    if !tz.is_empty() {
+        let _ = c.post("Emulation.setTimezoneOverride", "{\"timezoneId\":${quote(tz)}}")?
+    }
+    let ua = map.get("ua") ?? ""
+    if !ua.is_empty() {
+        let _ = c.post("Emulation.setUserAgentOverride", "{\"userAgent\":${quote(ua)}}")?
+    }
+    if (map.get("mobile") ?? "") == "1" {
+        let _ = c.post("Emulation.setTouchEmulationEnabled", "{\"enabled\":true,\"maxTouchPoints\":5}")?
+    }
+}
+
+/// Appends newly captured console messages to `$dir/console.log`.
+fn flush_logs(dir: str, logs: Vec<str>) needs { std.sys.Fs } {
+    if logs.is_empty() { return }
+    let existing = try { std.sys.Fs.read_text("$dir/console.log")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    let out = move existing
+    for l in logs { out = "$out$l\n" }
+    let _ = try std.sys.write_text("$dir/console.log", out)
+}
+
+fn handle_console(ask: Ask, dir: str) needs { World } fails { Fail } {
+    if ask.words.len() == 2 && ask.words[1] == "clear" {
+        let _ = try std.sys.Fs.remove("$dir/console.log")
+        say("cleared console log")
+        return
+    }
+    let text = try { std.sys.Fs.read_text("$dir/console.log")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    if text.is_empty() { say("(no console messages)") } else { say(text.trim()) }
+}

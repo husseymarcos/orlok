@@ -50,6 +50,39 @@ test "missing answers read as empty" {
     assert text_of(v, "a.x.y") == ""
 }
 
+test "png header dimensions" {
+    // 1280 (0x00000500) x 800 (0x00000320)
+    let hdr: Vec<u8> = [137u8, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 5, 0, 0, 0, 3, 32]
+    assert png_size(hdr) == .Some((1280u64, 800u64))
+    assert png_size([255u8, 216, 255, 224]) is .None
+}
+
+test "glob matching and batch tokenization" {
+    assert glob_match("*/api/*", "https://example.com/api/users")
+    assert !glob_match("*/api/*", "https://example.com/home")
+    assert glob_match("*.png", "shot.png")
+    let toks = split_line("click \"Add to cart\" --shot 'out.png' # comment")
+    assert toks.len() == 4
+    assert toks[0] == "click"
+    assert toks[1] == "Add to cart"
+    assert toks[2] == "--shot"
+    assert toks[3] == "out.png"
+}
+
+test "key chords and new CLI options" {
+    assert key_info("Enter") is .Some(_)
+    assert key_info("a") is .Some(_)
+    assert key_info("F5") is .Some(_)
+    let ask = parse(["route", "add", "*/api/*", "--status", "201", "--body", "{\"ok\":true}", "--type", "application/json"])?
+    assert ask.words.len() == 3
+    assert ask.status == 201
+    assert ask.body == "{\"ok\":true}"
+    assert ask.content_type == "application/json"
+    let w = parse(["wait", "Spinner", "--gone", "--timeout", "2500"])?
+    assert w.gone
+    assert w.timeout_ms == 2500
+}
+
 fn event(s: str) -> std.json.Value fails { std.json.Bad } { std.json.decode_value_bytes(std.bytes.of_str(s), 20)? }
 
 fn sent(mut loading: Set<str>, id: str, kind: str) fails { std.json.Bad } {
