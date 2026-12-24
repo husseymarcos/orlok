@@ -114,6 +114,11 @@ fn attach(mut c: Chrome, target: str) needs { Wire } fails { Fail } {
 fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
     let cmd = ask.words[0].clone()
     let dir = home(ask.name)?
+    // Ultra-fast path: proxy to the persistent Unix-socket daemon BEFORE touching any files on disk.
+    let use_daemon = cmd != "close" && cmd != "downloads" && cmd != "tabs" && cmd != "tab" && cmd != "batch" && !(cmd == "open" && (ask.headed || !ask.size.is_empty()))
+    if use_daemon {
+        if try_daemon(dir, raw_args) is .Some(code) { return code }
+    }
     let d = door(dir)
     if cmd == "close" {
         stop_daemon(dir)
@@ -145,9 +150,7 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
     // `tab` holds the open tab and its size: "TARGET 360x740".
     let saved = try { std.sys.Fs.read_text("$dir/tab")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
     let had = saved.split(" ")
-    // Ultra-fast path: proxy to the persistent Unix-socket daemon when available.
-    let use_daemon = cmd != "tabs" && cmd != "tab" && cmd != "batch" && !(cmd == "open" && (ask.headed || (!ask.size.is_empty() && (had.len() != 2 || ask.size != had[1]))))
-    if use_daemon {
+    if cmd == "open" && !ask.headed && !ask.size.is_empty() && had.len() == 2 && ask.size == had[1] {
         if try_daemon(dir, raw_args) is .Some(code) { return code }
     }
     if cmd == "console" { handle_console(ask, dir)?; return 0u8 }
@@ -255,15 +258,32 @@ fn act_attached(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fai
     if cmd == "frame" {
         if arg == "top" {
             set_saved_frame(dir, "top")?
+            c.frame_sel = ""
+            c.frame_known = true
+            c.context_id = 0
+            c.frame_x = 0.0
+            c.frame_y = 0.0
             say("frame top")
         } else {
             enter_frame(mut c, arg)?
             set_saved_frame(dir, arg)?
+            c.frame_sel = arg.clone()
+            c.frame_known = true
             say("frame $arg")
         }
         return
     }
-    let active_frame = if !ask.frame.is_empty() { ask.frame.clone() } else { saved_frame(dir) }
+    let active_frame = if !ask.frame.is_empty() {
+        ask.frame.clone()
+    } else if c.warm {
+        if !c.frame_known {
+            c.frame_sel = saved_frame(dir)
+            c.frame_known = true
+        }
+        c.frame_sel.clone()
+    } else {
+        saved_frame(dir)
+    }
     let needs_nav = cmd == "open" || cmd == "back" || cmd == "forward" || cmd == "reload"
     if !needs_nav && !active_frame.is_empty() {
         enter_frame(mut c, active_frame)?
@@ -271,7 +291,9 @@ fn act_attached(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fai
         c.context_id = 0
         c.frame_x = 0.0
         c.frame_y = 0.0
+        if needs_nav { c.frame_sel = ""; c.frame_known = true }
     }
+    let need_paint = !shot.is_empty()
     if cmd == "open" {
         prep_active(mut c, dir, ask.header)?
         let _ = try std.sys.Fs.remove("$dir/frame")
@@ -294,33 +316,33 @@ fn act_attached(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fai
     } else if cmd == "click" {
         prep_active(mut c, dir, ask.header)?
         let hit = find(mut c, arg, false, "", ask.nth, false)?
-        press_at(mut c, hit)?
-        c.settle()?
+        press_at_async(mut c, hit)?
+        if need_paint { c.settle()? } else { c.settle_fast()? }
         report(mut c, "clicked", hit)?
     } else if cmd == "dblclick" {
         prep_active(mut c, dir, ask.header)?
         let hit = find(mut c, arg, false, "", ask.nth, false)?
         dblclick_at(mut c, hit)?
-        c.settle()?
+        if need_paint { c.settle()? } else { c.settle_fast()? }
         report(mut c, "double-clicked", hit)?
     } else if cmd == "rightclick" {
         prep_active(mut c, dir, ask.header)?
         let hit = find(mut c, arg, false, "", ask.nth, false)?
         rightclick_at(mut c, hit)?
-        c.settle()?
+        if need_paint { c.settle()? } else { c.settle_fast()? }
         report(mut c, "right-clicked", hit)?
     } else if cmd == "hover" {
         prep_active(mut c, dir, ask.header)?
         let hit = find(mut c, arg, false, "", ask.nth, false)?
-        hover_at(mut c, hit)?
-        c.settle()?
+        hover_at_async(mut c, hit)?
+        if need_paint { c.settle()? } else { c.settle_fast()? }
         report(mut c, "hovered", hit)?
     } else if cmd == "drag" {
         prep_active(mut c, dir, ask.header)?
         let src = find(mut c, arg, false, "", ask.nth, false)?
         let dst = find(mut c, ask.words[2], false, "", 0, false)?
         drag_between(mut c, src, dst)?
-        c.settle()?
+        if need_paint { c.settle()? } else { c.settle_fast()? }
         say("dragged ${text_of(src, "name")} -> ${text_of(dst, "name")}")
     } else if cmd == "scroll" {
         do_scroll(mut c, arg)?
@@ -332,7 +354,7 @@ fn act_attached(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fai
         do_check(mut c, arg, false, ask.nth)?
     } else if cmd == "type" {
         prep_active(mut c, dir, ask.header)?
-        fill(mut c, arg, ask.words[2], ask.nth, ask.append)?
+        fill(mut c, arg, ask.words[2], ask.nth, ask.append, need_paint)?
     } else if cmd == "select" {
         prep_active(mut c, dir, ask.header)?
         do_select(mut c, arg, ask.words[2], ask.nth)?
@@ -341,8 +363,8 @@ fn act_attached(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fai
         do_upload(mut c, arg, ask.words[2], ask.nth)?
     } else if cmd == "press" {
         prep_active(mut c, dir, ask.header)?
-        press_key(mut c, arg)?
-        c.settle()?
+        press_key_async(mut c, arg)?
+        if need_paint { c.settle()? } else { c.settle_fast()? }
         say("pressed $arg")
     } else if cmd == "wait" {
         prep_active(mut c, dir, ask.header)?
@@ -350,7 +372,12 @@ fn act_attached(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fai
         say(if ask.gone { "gone $arg" } else if ask.url_wait { "url matched $arg" } else { "found $arg" })
     } else if cmd == "see" {
         if !c.warm && there("$dir/emulate.json") { apply_emulation(mut c, dir)? }
-        let out = c.eval("(()=>{$EYES return location.href+\"\\n\"+document.title+\"\\n\"+(()=>{$LOOK})()})()")?.as_str() ?? ""
+        let code = if c.warm && c.context_id == 0 {
+            "__orlok_kit.look()"
+        } else {
+            "(()=>{$EYES return location.href+\"\\n\"+document.title+\"\\n\"+(()=>{$LOOK})()})()"
+        }
+        let out = c.eval(code)?.as_str() ?? ""
         say(out)
     } else if cmd == "url" {
         say(c.eval("location.href")?.as_str() ?? "")
@@ -446,7 +473,11 @@ fn open(mut c: Chrome, to: str, size: str, had: Vec<str>, dir: str) -> str needs
 }
 
 fn find(mut c: Chrome, q: str, typing: bool, val: str, nth: u64, append: bool) -> std.json.Value needs { World } fails { Fail } {
-    let code = "(async(q,typing,val,nth,append)=>{$EYES$FIND})(${quote(q)},$typing,${quote(val)},$nth,$append)"
+    let code = if c.warm && c.context_id == 0 {
+        "__orlok_kit.find(${quote(q)},$typing,${quote(val)},$nth,$append)"
+    } else {
+        "(async(q,typing,val,nth,append)=>{$EYES$FIND})(${quote(q)},$typing,${quote(val)},$nth,$append)"
+    }
     let until = std.sys.Clock.now() + PATIENCE / 2
     let r = c.eval(code)?
     while (num_of(r, "x") == 0.0 || (dig(r, "off").as_bool() ?? false)) && std.sys.Clock.now() < until {
@@ -469,6 +500,14 @@ fn report(mut c: Chrome, did: str, hit: std.json.Value) needs { World } fails { 
     say("$did $name  ($at)")
 }
 
+fn press_at_async(mut c: Chrome, hit: std.json.Value) needs { std.sys.Net, std.sys.Random } fails { Fail } {
+    let x = num_of(hit, "x") + c.frame_x
+    let y = num_of(hit, "y") + c.frame_y
+    for step in ["\"mouseMoved\"", "\"mousePressed\",\"button\":\"left\",\"clickCount\":1", "\"mouseReleased\",\"button\":\"left\",\"clickCount\":1"] {
+        let _ = c.post("Input.dispatchMouseEvent", "{\"x\":$x,\"y\":$y,\"type\":$step}")?
+    }
+}
+
 fn press_at(mut c: Chrome, hit: std.json.Value) needs { Wire } fails { Fail } {
     let x = num_of(hit, "x") + c.frame_x
     let y = num_of(hit, "y") + c.frame_y
@@ -479,15 +518,15 @@ fn press_at(mut c: Chrome, hit: std.json.Value) needs { Wire } fails { Fail } {
     c.finish(ids)?
 }
 
-fn fill(mut c: Chrome, field: str, text: str, nth: u64, append: bool) needs { World } fails { Fail } {
+fn fill(mut c: Chrome, field: str, text: str, nth: u64, append: bool, need_paint: bool) needs { World } fails { Fail } {
     let hit = find(mut c, field, true, text, nth, append)?
     let how = text_of(hit, "how")
     if how == "no option" { fail Fail { msg: "\"$field\" has no option \"$text\"" } }
     if how == "not text" { fail Fail { msg: "\"$field\" doesn't take text; use click" } }
     if how == "keys" {
-        if text.is_empty() { press_key(mut c, "Backspace")? } else { let _ = c.call("Input.insertText", "{\"text\":${quote(text)}}")? }
+        if text.is_empty() { press_key_async(mut c, "Backspace")? } else { let _ = c.post("Input.insertText", "{\"text\":${quote(text)}}")? }
     }
-    c.settle()?
+    if need_paint { c.settle()? } else { c.settle_fast()? }
     let name = text_of(hit, "name")
     say("filled $name")
 }

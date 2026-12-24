@@ -209,8 +209,9 @@ fn serve(dir: str, port: u16, tid: str, dim: str) needs { World } fails { Fail }
     let c = Chrome.dial(port, "/devtools/page/$tid")?
     defer Chrome.hang_up(move c)
     prep_active(mut c, dir, "")?
-    // Drain the initial enable responses so `sync_id` clears before serving.
-    let _ = c.call("Runtime.evaluate", "{\"expression\":\"0\",\"returnByValue\":true}")?
+    let _ = c.post("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quote(KIT)}}")?
+    // Drain the initial enable responses and install the pre-compiled V8 helper kit.
+    let _ = c.eval(KIT)?
     c.warm = true
 
     let listener = try { std.sys.Unix.listen(sock, 16i32)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not bind $sock" } }
