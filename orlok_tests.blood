@@ -49,3 +49,118 @@ test "missing answers read as empty" {
     assert text_of(v, "a.b") == "c"
     assert text_of(v, "a.x.y") == ""
 }
+
+fn event(s: str) -> std.json.Value fails { std.json.Bad } { std.json.decode_value_bytes(std.bytes.of_str(s), 20)? }
+
+fn sent(mut loading: Set<str>, id: str, kind: str) fails { std.json.Bad } {
+    track(mut loading, "Network.requestWillBeSent", event("{\"params\":{\"requestId\":\"$id\",\"type\":\"$kind\"}}")?)
+}
+
+test "requests are loading until they end" {
+    let loading: Set<str> = Set.new<str>()
+    sent(mut loading, "a", "Fetch")?
+    sent(mut loading, "b", "Image")?
+    sent(mut loading, "c", "EventSource")?
+    assert loading.len() == 2
+    track(mut loading, "Network.loadingFinished", event("{\"params\":{\"requestId\":\"a\"}}")?)
+    track(mut loading, "Network.loadingFailed", event("{\"params\":{\"requestId\":\"b\"}}")?)
+    assert loading.len() == 0
+}
+
+test "an event stream read with fetch is not waited for" {
+    let loading: Set<str> = Set.new<str>()
+    sent(mut loading, "a", "Fetch")?
+    sent(mut loading, "b", "Fetch")?
+    track(mut loading, "Network.responseReceived", event("{\"params\":{\"requestId\":\"a\",\"response\":{\"mimeType\":\"text/event-stream\"}}}")?)
+    track(mut loading, "Network.responseReceived", event("{\"params\":{\"requestId\":\"b\",\"response\":{\"mimeType\":\"text/html\"}}}")?)
+    assert !loading.contains("a")
+    assert loading.contains("b")
+}
+
+test "a new page forgets the requests of the last one, a frame does not" {
+    let loading: Set<str> = Set.new<str>()
+    sent(mut loading, "old", "Fetch")?
+    sent(mut loading, "page", "Document")?
+    track(mut loading, "Page.frameNavigated", event("{\"params\":{\"frame\":{\"parentId\":\"top\",\"loaderId\":\"frame\"}}}")?)
+    assert loading.len() == 2
+    track(mut loading, "Page.frameNavigated", event("{\"params\":{\"frame\":{\"loaderId\":\"page\"}}}")?)
+    assert loading.len() == 1
+    assert loading.contains("page")
+}
+
+test "a browser that quits at once is reported right away" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        let began = std.sys.Clock.now()
+        let root = tmp.path()
+        let got = try start("/bin/false", "$root/b")
+        let took = std.sys.Clock.now() - began
+        let failed = match move got {
+            .Ok(c) => {
+                Chrome.hang_up(move c)
+                false
+            }
+            .Err(_) => true,
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert failed
+        assert took < PATIENCE / 2
+    }
+}
+
+/// Starts the browser in ORLOK_CHROME on a page, gives what `code` returns and how long opening took.
+fn visit(bin: str, html: str, code: str) -> (str, u64) needs { World } fails { Fail, std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    let root = tmp.path()
+    let dir = "$root/b"
+    let got = try look_at(bin, dir, html, code)
+    // Chrome may still be writing its last files.
+    for _ in 0..100 {
+        if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+    std.r#test.TempDir.close(move tmp)?
+    got?
+}
+
+fn look_at(bin: str, dir: str, html: str, code: str) -> (str, u64) needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    // A file, because Chrome keeps data: pages from fetching local addresses.
+    try { std.sys.write_text("$dir/page.html", html)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
+    let began = std.sys.Clock.now()
+    let opened = try open(mut c, "$dir/page.html", "", [], dir)
+    let took = std.sys.Clock.now() - began
+    let said = try c.eval(code)
+    let notes = c.notes.len()
+    let _ = try c.call("Browser.close", "{}")
+    opened?
+    if notes > 0 { fail Fail { msg: c.notes[0].clone() } }
+    (said?.as_str() ?? "", took)
+}
+
+// The tests below need a browser: they check nothing unless ORLOK_CHROME is set.
+
+test "browser: a request that never ends holds a page for STUCK, not PATIENCE" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("ORLOK_CHROME") is .Some(bin) {
+            // Connections are accepted by the system and never answered.
+            let mute = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port: 0u16 }, std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move mute)
+            let port = std.sys.Net.local_port(mute)?
+            let (_, took) = visit(bin, "<script>fetch('http://127.0.0.1:$port')</script>", "''")?
+            assert took >= STUCK
+            assert took < PATIENCE / 2
+        }
+    }
+}
+
+test "browser: fields are named by all their labels" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("ORLOK_CHROME") is .Some(bin) {
+            let html = "<label for=a>Mail</label><label for=a>Address</label><input id=a><label>Agree <input type=checkbox></label><button>Go</button>"
+            let (said, _) = visit(bin, html, "(()=>{$EYES return [...document.querySelectorAll('input,button')].map(e=>names(e).join('+')).join('|')})()")?
+            assert said == "Mail+Address|Agree|Go"
+        }
+    }
+}
