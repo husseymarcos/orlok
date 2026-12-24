@@ -1,0 +1,51 @@
+namespace orlok
+
+test "frames survive a round trip at every length encoding" {
+    for n in [0u64, 5, 125, 126, 65535, 65536] {
+        let body: Vec<u8> = Vec.filled(n, 97u8)
+        let sent = write_frame(1u8, body, [1u8, 2u8, 3u8, 4u8])
+        let .Some(f) = read_frame(sent, 0) else { fail Fail { msg: "no frame" } }
+        // Client frames carry a 4-byte mask that server frames do not.
+        assert f.op == 1u8
+        assert f.last
+        assert f.to - f.from == n
+        if n > 4 { assert sent.view_of()[f.from + 4] == 97u8 ^ 1u8 }
+    }
+}
+
+test "a frame that has not fully arrived is not read" {
+    assert read_frame([129u8], 0) is .None
+    assert read_frame([129u8, 126u8, 1u8], 0) is .None
+    assert read_frame([129u8, 5u8, 104u8, 111u8], 0) is .None
+    assert read_frame([129u8, 2u8, 104u8, 111u8], 0) is .Some(_)
+}
+
+test "options" {
+    let ask = parse(["open", "localhost:3000", "--phone", "--shot", "a.png", "--scale", "2"])?
+    assert ask.words.len() == 2
+    assert ask.size == "360x740"
+    assert ask.shot == "a.png"
+    assert ask.scale == 2
+    let raw = parse(["type", "Note", "--", "--phone"])?
+    assert raw.words[2] == "--phone"
+}
+
+test "bad options are refused" {
+    let all: Vec<Vec<str>> = [["--size", "9"], ["--scale", "4"], ["--nth", "0"], ["--name", "../x"], ["--nope", ""], ["see", "--shot"]]
+    for bad in all {
+        assert (try parse(bad)).is_err()
+    }
+}
+
+test "addresses" {
+    assert full_url("localhost:3000/a") == "http://localhost:3000/a"
+    assert full_url("example.com") == "https://example.com"
+    assert full_url("/tmp/a.html") == "file:///tmp/a.html"
+    assert full_url("http://a.b") == "http://a.b"
+}
+
+test "missing answers read as empty" {
+    let v = std.json.decode_value_bytes(std.bytes.of_str("{\"a\":{\"b\":\"c\"}}"), 10)?
+    assert text_of(v, "a.b") == "c"
+    assert text_of(v, "a.x.y") == ""
+}

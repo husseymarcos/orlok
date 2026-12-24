@@ -1,0 +1,64 @@
+namespace orlok
+
+/// True once the document, its fonts and the next painted frame are ready.
+const SETTLED: str = r##"(async()=>{if(document.readyState!=="complete")return false;await Promise.race([document.fonts.ready,new Promise(r=>setTimeout(r,2000))]);await new Promise(r=>{requestAnimationFrame(()=>requestAnimationFrame(r));setTimeout(r,200)});return true})()"##
+
+/// Shared by every lookup: what a person would call an element, and whether they can see it.
+const EYES: str = r##"
+const flat=s=>(s||"").replace(/\s+/g," ").trim();
+const seen=e=>{const r=e.getBoundingClientRect();return r.width>1&&r.height>1&&e.checkVisibility({visibilityProperty:true,opacityProperty:true})};
+const FIELDS="input:not([type=hidden]):not([type=submit]):not([type=button]),textarea,select,[contenteditable=true],[contenteditable='']";
+const BUTTONS="a,button,summary,label,input,textarea,select,[role=button],[role=link],[role=menuitem],[role=tab],[role=option],[role=switch],[role=checkbox],[role=radio],[onclick],[tabindex='0']";
+const by=e=>flat((e.getAttribute("aria-labelledby")||"").split(/\s+/).map(i=>i&&document.getElementById(i)?.textContent).join(" "));
+const names=e=>[e.getAttribute("aria-label"),by(e),...[...(e.labels||[])].map(l=>l.innerText),e.placeholder,e.matches("input[type=submit],input[type=button]")?e.value:"",e.matches(FIELDS)?"":e.innerText,e.title,e.getAttribute("alt")||e.querySelector?.("img[alt]")?.alt,e.name].map(flat).filter(Boolean);
+"##
+
+/// Finds the best visible match, scrolls to it and says where to press.
+const FIND: str = r##"
+const low=s=>flat(s).toLowerCase(),want=low(q);let hits=[];
+if(q.startsWith("css=")){hits=[...document.querySelectorAll(q.slice(4))].filter(seen)}
+else{
+ const pool=[...document.querySelectorAll(typing?FIELDS:BUTTONS)].filter(seen);
+ const pick=t=>pool.filter(e=>names(e).some(n=>t(low(n))));
+ hits=pick(n=>n===want);if(!hits.length)hits=pick(n=>n.startsWith(want));if(!hits.length)hits=pick(n=>n.includes(want));
+ if(!hits.length&&!typing){const any=[...document.body.querySelectorAll("*")].filter(e=>seen(e)&&low(e.innerText).includes(want));hits=any.filter(e=>!any.some(o=>o!==e&&e.contains(o)))}
+ hits=hits.filter(e=>!hits.some(o=>o!==e&&e.contains(o)));
+}
+if(!hits.length)return{found:0};
+const frame=()=>new Promise(r=>{requestAnimationFrame(r);setTimeout(r,60)});
+const aim=async e=>{e.scrollIntoView({block:"center",inline:"nearest",behavior:"instant"});let a=e.getBoundingClientRect();for(let i=0;i<30;i++){await frame();const b=e.getBoundingClientRect();if(Math.abs(a.x-b.x)+Math.abs(a.y-b.y)<.5)break;a=b}
+ const r=e.getBoundingClientRect(),x=Math.min(Math.max(r.x+r.width/2,1),innerWidth-1),y=Math.min(Math.max(r.y+r.height/2,1),innerHeight-1);let t=document.elementFromPoint(x,y);while(t?.shadowRoot?.elementFromPoint(x,y)&&t.shadowRoot.elementFromPoint(x,y)!==t)t=t.shadowRoot.elementFromPoint(x,y);
+ return{x,y,open:!!t&&(e===t||e.contains(t)||t.contains(e)&&t.matches("label")),over:t?(names(t)[0]||t.tagName.toLowerCase()).slice(0,60):""}};
+let clear=[],over="";const all=nth?hits.slice(nth-1,nth):hits.slice(0,20);
+for(const e of all){const p=await aim(e);if(p.open){clear.push([e,p]);break}over=p.over}
+if(!all.length)return{found:hits.length,few:true};
+if(!clear.length)return{found:hits.length,covered:over};
+const[e,p]=clear[0];window.__orlok=e;
+return{found:hits.length,x:p.x,y:p.y,name:(names(e)[0]||e.tagName.toLowerCase()).slice(0,80),off:!!e.disabled||e.getAttribute("aria-disabled")==="true",tag:e.tagName.toLowerCase(),kind:e.type||""};
+"##
+
+/// Fields the keyboard can't fill reliably are set directly; the rest get focus and a full selection.
+const FILL: str = r##"
+const e=window.__orlok,tell=()=>{e.dispatchEvent(new Event("input",{bubbles:true}));e.dispatchEvent(new Event("change",{bubbles:true}))};
+if(e.tagName==="SELECT"){const l=s=>flat(s).toLowerCase(),o=[...e.options].find(o=>l(o.text)===l(v)||o.value===v)||[...e.options].find(o=>l(o.text).includes(l(v)));if(!o)return"no option";e.value=o.value;tell();return"done"}
+if(/^(date|time|month|week|datetime-local|color|range)$/.test(e.type)){Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(e,v);tell();return"done"}
+if(/^(checkbox|radio|file)$/.test(e.type))return"not text";
+e.focus();if(e.select)e.select();else getSelection().selectAllChildren(e);return"keys";
+"##
+
+/// What is on screen, as short lines an agent can act on.
+const LOOK: str = r##"
+const out=[],done=new Set();
+const top=[...document.querySelectorAll("dialog,[role=dialog],[role=alertdialog]")].filter(d=>seen(d)&&(d.matches(":modal")||d.getAttribute("aria-modal")==="true")).at(-1);
+if(top)out.push("(only the dialog on top)");
+for(const e of (top||document).querySelectorAll("h1,h2,h3,[role=alert],[role=status],"+BUTTONS)){
+ if(!seen(e)||e.matches("label")||done.has(e))continue;done.add(e);
+ const head=e.matches("h1,h2,h3"),say=e.matches("[role=alert],[role=status]"),field=e.matches(FIELDS);
+ if(!head&&!field&&e.parentElement?.closest("a,button"))continue;
+ const n=(names(e)[0]||"").slice(0,80);if(!n&&!field)continue;
+ const kind=head?"#":say?"!":field?(e.type==="checkbox"||e.type==="radio"?"[check]":"[field]"):e.tagName==="A"?"[link]":"[button]";
+ const now=field?(/checkbox|radio/.test(e.type)?(e.checked?" = on":" = off"):e.type==="password"?(e.value?" = ***":""):e.tagName==="SELECT"?" = "+flat(e.selectedOptions[0]?.text):e.value?" = "+flat(e.value).slice(0,60):""):"";
+ out.push(kind+" "+(n||"(no name)")+now+(e.disabled?" (disabled)":""));
+}
+return out.slice(0,200).join("\n")+(out.length>200?"\n... "+(out.length-200)+" more":"");
+"##
