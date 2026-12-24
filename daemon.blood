@@ -205,7 +205,6 @@ fn spawn_daemon(dir: str, port: u16, tid: str, dim: str) needs { std.sys.Fs, std
 /// Runs the persistent Unix-socket daemon for one open Chrome tab.
 fn serve(dir: str, port: u16, tid: str, dim: str) needs { World } fails { Fail } {
     let sock = "$dir/orlok.sock"
-    let _ = try std.sys.Fs.remove(sock)
     let c = Chrome.dial(port, "/devtools/page/$tid")?
     defer Chrome.hang_up(move c)
     prep_active(mut c, dir, "")?
@@ -214,6 +213,7 @@ fn serve(dir: str, port: u16, tid: str, dim: str) needs { World } fails { Fail }
     let _ = c.eval(KIT)?
     c.warm = true
 
+    let _ = try std.sys.Fs.remove(sock)
     let listener = try { std.sys.Unix.listen(sock, 16i32)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not bind $sock" } }
     defer std.sys.Net.close_quiet(move listener)
     let poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not open poller" } }
@@ -247,7 +247,7 @@ fn serve(dir: str, port: u16, tid: str, dim: str) needs { World } fails { Fail }
             }
         }
     }
-    let _ = try std.sys.Fs.remove(sock)
+    // The socket file stays: by now it can belong to the daemon that replaced this one.
     if !c.logs.is_empty() { flush_logs(dir, c.logs) }
     if !c.net_log.is_empty() { flush_net_log(dir, c.net_log) }
 }
