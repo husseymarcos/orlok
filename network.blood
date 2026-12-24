@@ -1,0 +1,233 @@
+namespace orlok
+
+struct RouteRule {
+    pattern: str,
+    abort: bool,
+    status: u64,
+    content_type: str,
+    body: str,
+}
+
+/// Glob match supporting `*` wildcards (for `route` and `wait --url`).
+fn glob_match(pat: str, text: str) -> bool {
+    let pb: [u8] = pat
+    let tb: [u8] = text
+    let pi = 0u64
+    let ti = 0u64
+    let star_p = 999999999u64
+    let star_t = 0u64
+    while ti < tb.len() {
+        if pi < pb.len() && pb[pi] == tb[ti] {
+            pi = pi + 1
+            ti = ti + 1
+        } else if pi < pb.len() && pb[pi] == 42u8 {
+            star_p = pi
+            star_t = ti
+            pi = pi + 1
+        } else if star_p < 999999999u64 {
+            pi = star_p + 1
+            star_t = star_t + 1
+            ti = star_t
+        } else {
+            return false
+        }
+    }
+    while pi < pb.len() && pb[pi] == 42u8 { pi = pi + 1 }
+    pi == pb.len()
+}
+
+fn load_routes(dir: str) -> Vec<RouteRule> needs { std.sys.Fs } {
+    let out: Vec<RouteRule> = []
+    let raw = try { std.sys.Fs.read_text("$dir/routes.json")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return move out }
+    let doc = try { std.json.decode_value_bytes(std.bytes.of_str(raw), 50)? } catch { std.json.Bad { .. } => return move out }
+    let i = 0u64
+    while true {
+        let .Some(item) = at_index(doc, i) else { break }
+        out.push(RouteRule {
+            pattern: text_of(item, "pattern"),
+            abort: dig(item, "abort").as_bool() ?? false,
+            status: num_of(item, "status").to_u64(),
+            content_type: text_of(item, "contentType"),
+            body: text_of(item, "body"),
+        })
+        i = i + 1
+    }
+    move out
+}
+
+fn save_routes(dir: str, rules: Vec<RouteRule>) needs { std.sys.Fs } fails { Fail } {
+    let s = "["
+    let first = true
+    for r in rules {
+        if !first { s = "$s," }
+        first = false
+        s = "$s{\"pattern\":${quote(r.pattern)},\"abort\":${r.abort},\"status\":${r.status},\"contentType\":${quote(r.content_type)},\"body\":${quote(r.body)}}"
+    }
+    s = "$s]"
+    try { std.sys.write_text("$dir/routes.json", s)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write routes" } }
+}
+
+fn handle_route(ask: Ask, dir: str) needs { World } fails { Fail } {
+    if ask.words.len() == 1 {
+        let rules = load_routes(dir)
+        if rules.is_empty() { say("(no routes)"); return }
+        for r in rules {
+            if r.abort { say("ABORT  ${r.pattern}") } else { say("${r.status}  ${r.pattern}  (${r.content_type})") }
+        }
+        return
+    }
+    let sub = ask.words[1].clone()
+    if sub == "clear" {
+        let _ = try std.sys.Fs.remove("$dir/routes.json")
+        say("cleared routes")
+        return
+    }
+    if sub == "add" {
+        if ask.words.len() != 3 { fail Fail { msg: "usage: orlok route add PATTERN [--abort | --status N --body TEXT --type MIME]" } }
+        let rules = load_routes(dir)
+        let ct = if ask.content_type.is_empty() { "application/json" } else { ask.content_type.clone() }
+        let st = if ask.status == 0 { 200u64 } else { ask.status }
+        rules.push(RouteRule { pattern: ask.words[2].clone(), abort: ask.abort, status: st, content_type: move ct, body: ask.body.clone() })
+        save_routes(dir, rules)?
+        say("added route ${ask.words[2]}")
+        return
+    }
+    fail Fail { msg: "usage: orlok route [add PATTERN ...|clear]" }
+}
+
+fn apply_routes(mut c: Chrome, dir: str) needs { World } fails { Fail } {
+    let rules = load_routes(dir)
+    if rules.is_empty() { return }
+    let pats = "["
+    let first = true
+    for r in rules {
+        if !first { pats = "$pats," }
+        first = false
+        pats = "$pats{\"urlPattern\":${quote(r.pattern)}}"
+    }
+    pats = "$pats]"
+    c.routes = move rules
+    let _ = c.post("Fetch.enable", "{\"patterns\":$pats}")?
+}
+
+fn handle_fetch_paused(mut c: Chrome, m: std.json.Value) needs { std.sys.Net, std.sys.Random } fails { Fail } {
+    let rid = text_of(m, "params.requestId")
+    let url = text_of(m, "params.request.url")
+    for r in c.routes {
+        if glob_match(r.pattern, url) {
+            if r.abort {
+                let _ = c.post("Fetch.failRequest", "{\"requestId\":${quote(rid)},\"errorReason\":\"BlockedByClient\"}")?
+            } else {
+                let b64 = std.enc.base64_str(std.bytes.of_str(r.body), .Standard)
+                let hdrs = "[{\"name\":\"Content-Type\",\"value\":${quote(r.content_type)}},{\"name\":\"Access-Control-Allow-Origin\",\"value\":\"*\"}]"
+                let _ = c.post("Fetch.fulfillRequest", "{\"requestId\":${quote(rid)},\"responseCode\":${r.status},\"responseHeaders\":$hdrs,\"body\":${quote(b64)}}")?
+            }
+            return
+        }
+    }
+    let _ = c.post("Fetch.continueRequest", "{\"requestId\":${quote(rid)}}")?
+}
+
+/// Appends captured network log lines to `$dir/network.log`.
+fn flush_net_log(dir: str, lines: Vec<str>) needs { std.sys.Fs } {
+    if lines.is_empty() { return }
+    let existing = try { std.sys.Fs.read_text("$dir/network.log")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    let out = move existing
+    for l in lines { out = "$out$l\n" }
+    let _ = try std.sys.write_text("$dir/network.log", out)
+}
+
+fn handle_network(ask: Ask, dir: str) needs { World } fails { Fail } {
+    if ask.words.len() == 2 && ask.words[1] == "clear" {
+        let _ = try std.sys.Fs.remove("$dir/network.log")
+        say("cleared network log")
+        return
+    }
+    let text = try { std.sys.Fs.read_text("$dir/network.log")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    if text.is_empty() { say("(no network activity)") } else { say(text.trim()) }
+}
+
+/// Persisted dialog policy (`accept`, `dismiss`, or `prompt TEXT`).
+fn handle_dialog(ask: Ask, dir: str) needs { World } fails { Fail } {
+    if ask.words.len() < 2 { fail Fail { msg: "usage: orlok dialog accept|dismiss|prompt TEXT|reset" } }
+    let sub = ask.words[1].clone()
+    if sub == "reset" {
+        let _ = try std.sys.Fs.remove("$dir/dialog.json")
+        say("dialog reset (dismiss)")
+        return
+    }
+    let map: Map<str, str> = Map.new<str, str>()
+    if sub == "accept" || sub == "dismiss" {
+        let _ = map.insert("mode", sub.clone())
+    } else if sub == "prompt" {
+        if ask.words.len() != 3 { fail Fail { msg: "usage: orlok dialog prompt TEXT" } }
+        let _ = map.insert("mode", "accept")
+        let _ = map.insert("text", ask.words[2].clone())
+    } else {
+        fail Fail { msg: "usage: orlok dialog accept|dismiss|prompt TEXT|reset" }
+    }
+    save_str_map("$dir/dialog.json", map)?
+    say("dialog $sub")
+}
+
+fn load_dialog_policy(mut c: Chrome, dir: str) needs { std.sys.Fs } {
+    let map = load_str_map("$dir/dialog.json")
+    let m = map.get("mode") ?? ""
+    if !m.is_empty() { c.dialog_mode = move m }
+    let t = map.get("text") ?? ""
+    if !t.is_empty() { c.dialog_text = move t }
+}
+
+/// Splits a batch line into shell-like tokens supporting single and double quotes.
+fn split_line(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = line
+    let i = 0u64
+    let n = b.len()
+    while i < n {
+        while i < n && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 13u8) { i = i + 1 }
+        if i >= n || b[i] == 35u8 { break }
+        let tok = std.bytes.Bytes.new()
+        let quote_ch = 0u8
+        while i < n {
+            let ch = b[i]
+            if quote_ch != 0u8 {
+                if ch == quote_ch {
+                    quote_ch = 0u8
+                } else if ch == 92u8 && quote_ch == 34u8 && i + 1 < n {
+                    i = i + 1
+                    tok.push_byte(b[i])
+                } else {
+                    tok.push_byte(ch)
+                }
+            } else if ch == 34u8 || ch == 39u8 {
+                quote_ch = ch
+            } else if ch == 32u8 || ch == 9u8 || ch == 13u8 {
+                break
+            } else {
+                tok.push_byte(ch)
+            }
+            i = i + 1
+        }
+        let s = try { std.text.from_utf8_slice(tok.view_of())? } catch { std.Malformed { .. } => "" }
+        out.push(move s)
+    }
+    move out
+}
+
+/// Runs multiple commands from stdin sequentially over one persistent Chrome connection.
+fn handle_batch(mut c: Chrome, dim: str, dir: str) needs { World } fails { Fail } {
+    let buf = std.bytes.Bytes.new()
+    try {
+        while std.sys.Stdio.read_in(mut buf)? > 0 {}
+    } catch { std.sys.IoError { .. } => fail Fail { msg: "could not read stdin" } }
+    let text = try { std.text.from_utf8_slice(buf.view_of())? } catch { std.Malformed { .. } => fail Fail { msg: "stdin is not valid UTF-8" } }
+    for line in text.lines() {
+        let tokens = split_line(line)
+        if tokens.is_empty() { continue }
+        let sub = parse(tokens)?
+        let cmd = if sub.words.is_empty() { "" } else { sub.words[0].clone() }
+        if !valid_arity(cmd, sub.words.len()) { fail Fail { msg: "invalid batch command: $line" } }
+        act_attached(mut c, sub, dim, dir)?
+    }
+}

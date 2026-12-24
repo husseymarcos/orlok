@@ -1,0 +1,144 @@
+namespace orlok
+
+/// Lists all open page tabs via the browser WebSocket.
+fn list_tabs(mut c: Chrome, active_id: str) needs { World } fails { Fail } {
+    let r = c.call("Target.getTargets", "{}")?
+    let infos = dig(r, "targetInfos")
+    let i = 0u64
+    let idx = 0u64
+    while true {
+        let .Some(t) = at_index(infos, i) else { break }
+        if text_of(t, "type") == "page" {
+            idx = idx + 1
+            let tid = text_of(t, "targetId")
+            let url = text_of(t, "url")
+            let title = text_of(t, "title")
+            let mark = if tid == active_id { "*" } else { " " }
+            say("$mark $idx  $url  $title")
+        }
+        i = i + 1
+    }
+    if idx == 0 { say("(no open tabs)") }
+}
+
+/// Returns the list of page target IDs in Chrome's order.
+fn page_targets(mut c: Chrome) -> Vec<(str, str, str)> needs { Wire } fails { Fail } {
+    let r = c.call("Target.getTargets", "{}")?
+    let infos = dig(r, "targetInfos")
+    let out: Vec<(str, str, str)> = []
+    let i = 0u64
+    while true {
+        let .Some(t) = at_index(infos, i) else { break }
+        if text_of(t, "type") == "page" {
+            out.push((text_of(t, "targetId"), text_of(t, "url"), text_of(t, "title")))
+        }
+        i = i + 1
+    }
+    move out
+}
+
+fn save_tab(dir: str, id: str, dim: str) needs { std.sys.Fs } fails { Fail } {
+    let d = if dim.is_empty() { "1280x800" } else { dim.clone() }
+    try { std.sys.write_text("$dir/tab", "$id $d")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write in $dir" } }
+    // Switching tabs clears any saved iframe selection.
+    let _ = try std.sys.Fs.remove("$dir/frame")
+}
+
+/// Handles `tab new [URL]`, `tab close [N]`, and `tab N`.
+fn handle_tab(mut c: Chrome, ask: Ask, dir: str, had: Vec<str>) needs { World } fails { Fail } {
+    let sub = if ask.words.len() > 1 { ask.words[1].clone() } else { "" }
+    let dim = if !ask.size.is_empty() { ask.size.clone() } else if had.len() == 2 { had[1].clone() } else { "1280x800" }
+    if sub == "new" {
+        let (w, h) = parse_size(dim) ?? (1280, 800)
+        let r = c.call("Target.createTarget", "{\"url\":\"about:blank\",\"width\":$w,\"height\":$h}")?
+        let id = text_of(r, "targetId")
+        save_tab(dir, id, dim)?
+        attach(mut c, id)?
+        if ask.words.len() > 2 {
+            navigate(mut c, ask.words[2])?
+        } else {
+            say("opened new tab")
+        }
+        if !ask.shot.is_empty() { capture(mut c, ask.shot, ask.full, ask.scale, dim, ask.el)? }
+        return
+    }
+    let pages = page_targets(mut c)?
+    if sub == "close" {
+        let active = if had.len() == 2 { had[0].clone() } else { "" }
+        let target = if ask.words.len() > 2 {
+            let n = std.num.parse_u64(ask.words[2]) ?? 0
+            if n == 0 || n > pages.len() { fail Fail { msg: "no tab $n" } }
+            pages[n - 1].0.clone()
+        } else {
+            if active.is_empty() { fail Fail { msg: "no active tab" } }
+            active.clone()
+        }
+        let _ = c.call("Target.closeTarget", "{\"targetId\":${quote(target)}}")?
+        if target == active {
+            let next = ""
+            for p in pages {
+                if p.0 != target {
+                    next = p.0.clone()
+                    break
+                }
+            }
+            if !next.is_empty() {
+                save_tab(dir, next, dim)?
+            } else {
+                let _ = try std.sys.Fs.remove("$dir/tab")
+            }
+        }
+        say("closed tab")
+        return
+    }
+    let n = std.num.parse_u64(sub) ?? 0
+    if n == 0 || n > pages.len() { fail Fail { msg: "tab expects a tab number (1..${pages.len()}), 'new [URL]', or 'close [N]'" } }
+    let picked = pages[n - 1].clone()
+    save_tab(dir, picked.0, dim)?
+    let _ = try c.call("Target.activateTarget", "{\"targetId\":${quote(picked.0)}}")
+    say("tab $n  ${picked.1}  ${picked.2}")
+    if !ask.shot.is_empty() {
+        attach(mut c, picked.0)?
+        capture(mut c, ask.shot, ask.full, ask.scale, dim, ask.el)?
+    }
+}
+
+/// Resolves an iframe selector (css=..., index 1..N, or name/title/id/src match)
+/// and sets `c.context_id`, `c.frame_x`, `c.frame_y`.
+fn enter_frame(mut c: Chrome, sel: str) needs { Wire } fails { Fail } {
+    if sel.is_empty() || sel == "top" {
+        c.context_id = 0
+        c.frame_x = 0.0
+        c.frame_y = 0.0
+        return
+    }
+    let js = "(q=>{const fs=[...document.querySelectorAll('iframe,frame')];let el=null;if(q.startsWith('css='))el=document.querySelector(q.slice(4));else if(/^\\d+$/.test(q))el=fs[+q-1]||null;else{const l=q.toLowerCase();el=fs.find(f=>(f.name||'').toLowerCase()===l||(f.id||'').toLowerCase()===l||(f.title||'').toLowerCase()===l)||fs.find(f=>((f.name||'')+' '+(f.title||'')+' '+(f.src||'')).toLowerCase().includes(l))||null}if(!el)return null;const r=el.getBoundingClientRect();window.__orlok_f=el;return{x:r.x,y:r.y}})(${quote(sel)})"
+    let rect = c.eval_top(js)?
+    if rect is std.json.Value.Null {
+        fail Fail { msg: "can't find iframe \"$sel\"" }
+    }
+    c.frame_x = num_of(rect, "x")
+    c.frame_y = num_of(rect, "y")
+    let obj = c.call("Runtime.evaluate", "{\"expression\":\"window.__orlok_f\",\"returnByValue\":false}")?
+    let oid = text_of(obj, "result.objectId")
+    if oid.is_empty() { fail Fail { msg: "could not inspect iframe \"$sel\"" } }
+    let desc = c.call("DOM.describeNode", "{\"objectId\":${quote(oid)}}")?
+    let fid = text_of(desc, "node.frameId")
+    if fid.is_empty() { fail Fail { msg: "element \"$sel\" is not a loaded iframe" } }
+    let world = c.call("Page.createIsolatedWorld", "{\"frameId\":${quote(fid)},\"worldName\":\"orlok\",\"grantUniveralAccess\":true}")?
+    let cid = num_of(world, "executionContextId").to_u64()
+    if cid == 0 { fail Fail { msg: "could not enter iframe \"$sel\"" } }
+    c.context_id = cid
+}
+
+fn saved_frame(dir: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text("$dir/frame")?.trim() } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+}
+
+fn set_saved_frame(dir: str, sel: str) needs { std.sys.Fs } fails { Fail } {
+    if sel.is_empty() || sel == "top" {
+        let _ = try std.sys.Fs.remove("$dir/frame")
+        return
+    }
+    try { std.sys.write_text("$dir/frame", sel)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write in $dir" } }
+}
