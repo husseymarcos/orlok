@@ -17,6 +17,8 @@ linear struct Chrome {
     loading: Set<str>,
     loaded: bool,
     status: i64,
+    /// True when running inside the persistent Unix-socket daemon (domains already enabled).
+    warm: bool,
     /// Ignore replayed Runtime.exceptionThrown until Runtime.enable's response arrives.
     sync_id: u64,
     /// Optional execution context ID for targeting an iframe.
@@ -57,7 +59,7 @@ fn Chrome.dial(port: u16, path: str) -> Chrome needs { Wire } fails { Fail } {
         std.sys.Net.close_quiet(move fd)
         fail Fail { msg: "Chrome is not answering" }
     } }
-    let c = Chrome { fd: move fd, poller: move poller, rx: std.bytes.Bytes.new(), at: 0, id: 0, tab: "", loading: Set.new<str>(), loaded: true, status: 0, sync_id: 0, context_id: 0, frame_x: 0.0, frame_y: 0.0, page_url: "", page_title: "", logs: [], net_log: [], req_method: Map.new<str, str>(), routes: [], dialog_mode: "", dialog_text: "", downloading: Set.new<str>(), downloads: [], notes: [] }
+    let c = Chrome { fd: move fd, poller: move poller, rx: std.bytes.Bytes.new(), at: 0, id: 0, tab: "", loading: Set.new<str>(), loaded: true, status: 0, warm: false, sync_id: 0, context_id: 0, frame_x: 0.0, frame_y: 0.0, page_url: "", page_title: "", logs: [], net_log: [], req_method: Map.new<str, str>(), routes: [], dialog_mode: "", dialog_text: "", downloading: Set.new<str>(), downloads: [], notes: [] }
     errdefer Chrome.hang_up(move c)
     try { std.sys.Poll.register_fd(mut c.poller, c.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))? } catch { std.sys.IoError { .. } => fail Fail { msg: "Chrome is not answering" } }
     let key = std.enc.base64_str(random(16), .Standard)
