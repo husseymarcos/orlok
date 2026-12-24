@@ -50,6 +50,13 @@ test "missing answers read as empty" {
     assert text_of(v, "a.x.y") == ""
 }
 
+test "png header dimensions" {
+    // 1280 (0x00000500) x 800 (0x00000320)
+    let hdr: Vec<u8> = [137u8, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 5, 0, 0, 0, 3, 32]
+    assert png_size(hdr) == .Some((1280u64, 800u64))
+    assert png_size([255u8, 216, 255, 224]) is .None
+}
+
 fn event(s: str) -> std.json.Value fails { std.json.Bad } { std.json.decode_value_bytes(std.bytes.of_str(s), 20)? }
 
 fn sent(mut loading: Set<str>, id: str, kind: str) fails { std.json.Bad } {
