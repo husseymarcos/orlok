@@ -1,0 +1,329 @@
+namespace orlok
+
+fn send_pkt(fd: std.os.Fd, tag: u8, data: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let hdr = std.bytes.Bytes.with_capacity(5)
+    hdr.push_byte(tag)
+    let n = data.len()
+    hdr.push_byte(((n >> 24) & 255u64).to_u8())
+    hdr.push_byte(((n >> 16) & 255u64).to_u8())
+    hdr.push_byte(((n >> 8) & 255u64).to_u8())
+    hdr.push_byte((n & 255u64).to_u8())
+    if n == 0 {
+        std.sys.Net.send(fd, hdr.view_of())?
+    } else {
+        let _ = std.sys.Net.send_vectored2(fd, hdr.view_of(), data)?
+    }
+}
+
+fn read_exact(fd: std.os.Fd, mut buf: std.bytes.Bytes, mut at: u64, need: u64) -> Option<u64> needs { std.sys.Net } {
+    while buf.len() - at < need {
+        let got = try { std.sys.Net.recv_upto(fd, mut buf, 65536u64)? } catch { std.sys.IoError { .. } => return .None }
+        if got == 0 { return .None }
+    }
+    let start = at
+    at = at + need
+    .Some(start)
+}
+
+fn u32_be(b: [u8], at: u64) -> u64 {
+    (b[at].to_u64() << 24) | (b[at + 1].to_u64() << 16) | (b[at + 2].to_u64() << 8) | b[at + 3].to_u64()
+}
+
+fn push_u32_be(mut b: std.bytes.Bytes, v: u64) {
+    b.push_byte(((v >> 24) & 255u64).to_u8())
+    b.push_byte(((v >> 16) & 255u64).to_u8())
+    b.push_byte(((v >> 8) & 255u64).to_u8())
+    b.push_byte((v & 255u64).to_u8())
+}
+
+fn encode_args(args: Vec<str>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(128)
+    push_u32_be(mut out, args.len())
+    for a in args {
+        let b: [u8] = a
+        push_u32_be(mut out, b.len())
+        out.push_bytes(b)
+    }
+    move out
+}
+
+fn read_args(fd: std.os.Fd) -> Option<Vec<str>> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    let at = 0u64
+    let .Some(p0) = read_exact(fd, mut buf, mut at, 4) else { return .None }
+    let count = u32_be(buf.view_of(), p0)
+    let out: Vec<str> = []
+    for _ in 0..count {
+        let .Some(pl) = read_exact(fd, mut buf, mut at, 4) else { return .None }
+        let ln = u32_be(buf.view_of(), pl)
+        let .Some(ps) = read_exact(fd, mut buf, mut at, ln) else { return .None }
+        let s = try { std.text.from_utf8_slice(buf.view_of()[ps..ps + ln])? } catch { std.Malformed { .. } => return .None }
+        out.push(move s)
+    }
+    .Some(move out)
+}
+
+layer SockStdio(client: std.os.Fd): std.sys.Stdio needs { std.sys.Net } {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn read_in_max(mut _into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { std.sys.IoError } { 0u64 }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } { send_pkt(client, 79u8, bytes)? }
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } { send_pkt(client, 69u8, bytes)? }
+    fn write_err_bytes_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } { send_pkt(client, 69u8, bytes)? }
+    fn eprintln(s: str) { let _ = try send_pkt(client, 69u8, std.bytes.of_str("$s\n")) }
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+/// Resolves relative file arguments against the client's working directory before sending to the daemon.
+fn absolutize_args(args: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
+    let needs_cwd = false
+    for a in args {
+        if a == "shot" || a == "--shot" || a == "pdf" || a == "state" || a == "upload" {
+            needs_cwd = true
+            break
+        }
+    }
+    if !needs_cwd { return args.clone() }
+    let cwd = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => return args.clone() }
+    let out: Vec<str> = []
+    let pos: Vec<u64> = []
+    let cmd = ""
+    let i = 0u64
+    let after_dd = false
+    while i < args.len() {
+        let a = args[i].clone()
+        if !after_dd && a == "--" {
+            after_dd = true
+            out.push(move a)
+            i = i + 1
+            continue
+        }
+        if !after_dd && (a == "--shot" || a == "--size" || a == "--el" || a == "--frame" || a == "--header" || a == "--body" || a == "--type" || a == "--name" || a == "--scale" || a == "--nth" || a == "--timeout" || a == "--status") {
+            out.push(a.clone())
+            i = i + 1
+            if i < args.len() {
+                let v = args[i].clone()
+                if a == "--shot" && !v.starts_with("/") { out.push("$cwd/$v") } else { out.push(move v) }
+            }
+            i = i + 1
+            continue
+        }
+        if !after_dd && a.starts_with("--") {
+            out.push(move a)
+            i = i + 1
+            continue
+        }
+        if cmd.is_empty() { cmd = a.clone() }
+        pos.push(out.len())
+        out.push(move a)
+        i = i + 1
+    }
+    if (cmd == "shot" || cmd == "pdf") && pos.len() >= 2 {
+        let idx = pos[1]
+        if !out[idx].starts_with("/") { out[idx] = "$cwd/${out[idx]}" }
+    } else if cmd == "state" && pos.len() >= 3 {
+        let idx = pos[2]
+        if !out[idx].starts_with("/") { out[idx] = "$cwd/${out[idx]}" }
+    } else if cmd == "upload" && pos.len() >= 3 {
+        let idx = pos[2]
+        let joined = ""
+        for raw in out[idx].split(",") {
+            let p = raw.trim()
+            if p.is_empty() { continue }
+            let abs = if p.starts_with("/") { move p } else { "$cwd/$p" }
+            if !joined.is_empty() { joined = "$joined," }
+            joined = "$joined$abs"
+        }
+        out[idx] = move joined
+    }
+    move out
+}
+
+/// Tries to run `args` against an already-running daemon at `$dir/orlok.sock`.
+/// Returns `.Some(exit_code)` if the daemon handled it, or `.None` to fall back to direct CDP.
+fn try_daemon(dir: str, args: Vec<str>) -> Option<u8> needs { World } {
+    let sock = "$dir/orlok.sock"
+    let fd = try { std.sys.Unix.connect(sock)? } catch { std.sys.IoError { .. } => return .None }
+    defer std.sys.Net.close_quiet(move fd)
+    let abs = absolutize_args(args)
+    let req = encode_args(abs)
+    try { std.sys.Net.send(fd, req.view_of())? } catch { std.sys.IoError { .. } => return .None }
+    let buf = std.bytes.Bytes.new()
+    let at = 0u64
+    while true {
+        let .Some(ph) = read_exact(fd, mut buf, mut at, 5) else { return .None }
+        let tag = buf.view_of()[ph]
+        let ln = u32_be(buf.view_of(), ph + 1)
+        let .Some(pd) = read_exact(fd, mut buf, mut at, ln) else { return .None }
+        if tag == 79u8 {
+            let _ = try std.sys.Stdio.write_out(buf.view_of()[pd..pd + ln])
+        } else if tag == 69u8 {
+            let _ = try std.sys.Stdio.write_err_bytes(buf.view_of()[pd..pd + ln])
+        } else if tag == 88u8 {
+            let code = if ln > 0 { buf.view_of()[pd] } else { 0u8 }
+            return .Some(code)
+        }
+    }
+    .None
+}
+
+/// Asks any running daemon for `dir` to shut down cleanly.
+fn stop_daemon(dir: str) needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
+    let sock = "$dir/orlok.sock"
+    if (try std.sys.Unix.connect(sock)) is .Ok(fd) {
+        let req = encode_args(["_quit"])
+        let _ = try std.sys.Net.send(fd, req.view_of())
+        let buf = std.bytes.Bytes.new()
+        let _ = try std.sys.Net.recv_upto(fd, mut buf, 16u64)
+        std.sys.Net.close_quiet(move fd)
+    }
+    let _ = try std.sys.Fs.remove(sock)
+}
+
+/// Spawns the background daemon for `(dir, port, targetId, dim)` asynchronously.
+fn spawn_daemon(dir: str, port: u16, tid: str, dim: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let exe = try { std.sys.Fs.read_link("/proc/self/exe")? } catch { std.sys.IoError { .. } => {
+        match std.sys.Env.arg0_bytes() {
+            .Some(b) => try { std.text.from_utf8_slice(b.view_of())? } catch { std.Malformed { .. } => "" },
+            .None => "",
+        }
+    } }
+    if exe.is_empty() { return }
+    let args: Vec<str> = ["_serve", dir.clone(), "$port", tid.clone(), dim.clone()]
+    if (try std.sys.spawn_io(std.sys.Command { args: move args, ..std.sys.command(exe) }, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .File { path: "$dir/daemon.log" }, own_group: false, reset_sigpipe: true, detached: true,
+    })) is .Ok(child) {
+        match move std.sys.IoChild.detach(move child) {
+            .Ok(_) => {}
+            .Err(e) => {
+                let std.sys.IoDetachError { child, .. } = move e
+                std.sys.IoChild.abort(move child)
+            }
+        }
+    }
+}
+
+/// Runs the persistent Unix-socket daemon for one open Chrome tab.
+fn serve(dir: str, port: u16, tid: str, dim: str) needs { World } fails { Fail } {
+    let sock = "$dir/orlok.sock"
+    let _ = try std.sys.Fs.remove(sock)
+    let c = Chrome.dial(port, "/devtools/page/$tid")?
+    defer Chrome.hang_up(move c)
+    prep_active(mut c, dir, "")?
+    // Drain the initial enable responses so `sync_id` clears before serving.
+    let _ = c.call("Runtime.evaluate", "{\"expression\":\"0\",\"returnByValue\":true}")?
+    c.warm = true
+
+    let listener = try { std.sys.Unix.listen(sock, 16i32)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not bind $sock" } }
+    defer std.sys.Net.close_quiet(move listener)
+    let poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not open poller" } }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    try {
+        std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register_fd(mut poller, c.fd.borrow(), std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
+    } catch { std.sys.IoError { .. } => fail Fail { msg: "could not register poll fds" } }
+
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4)
+    let alive = true
+    while alive {
+        evs.clear()
+        let n = try { std.sys.Poll.wait(mut poller, mut evs, .None)? } catch { std.sys.IoError { .. } => break }
+        for i in 0..n {
+            let ev = evs[i]
+            if ev.token.raw == 2 {
+                // Chrome sent a background event (console, network, download, route, or close).
+                if (try drain_chrome(mut c)).is_err() {
+                    alive = false
+                    break
+                }
+            } else if ev.token.raw == 1 {
+                let client = try { std.sys.Unix.accept(listener)? } catch { std.sys.IoError { .. } => continue }
+                let keep = handle_client(mut c, client, dim, dir)
+                std.sys.Net.close_quiet(move client)
+                if !keep {
+                    alive = false
+                    break
+                }
+            }
+        }
+    }
+    let _ = try std.sys.Fs.remove(sock)
+    if !c.logs.is_empty() { flush_logs(dir, c.logs) }
+    if !c.net_log.is_empty() { flush_net_log(dir, c.net_log) }
+}
+
+/// Drains all currently readable CDP events from Chrome without blocking.
+fn drain_chrome(mut c: Chrome) needs { Wire } fails { Fail } {
+    while true {
+        let now = std.sys.Clock.now()
+        let .Some(m) = c.next(now)? else { break }
+        if m.get_view("id") is .None { c.note(m)? }
+    }
+}
+
+/// Serves one CLI request over `client`. Returns `false` if the daemon should exit.
+fn handle_client(mut c: Chrome, client: std.os.Fd, dim: str, dir: str) -> bool needs { World } {
+    let .Some(args) = read_args(client) else { return true }
+    if args.len() == 1 && args[0] == "_quit" {
+        let _ = try send_pkt(client, 88u8, [0u8])
+        return false
+    }
+    let code = 0u8
+    let keep = true
+    provide { SockStdio(client) } {
+        try {
+            let ask = parse(args)?
+            let cmd = if ask.words.is_empty() { "" } else { ask.words[0].clone() }
+            if cmd == "console" {
+                let _ = try drain_chrome(mut c)
+                if ask.words.len() == 2 && ask.words[1] == "clear" {
+                    c.logs = []
+                    let _ = try std.sys.Fs.remove("$dir/console.log")
+                    say("cleared console log")
+                } else {
+                    if !c.logs.is_empty() {
+                        flush_logs(dir, c.logs)
+                        c.logs = []
+                    }
+                    handle_console(ask, dir)?
+                }
+            } else if cmd == "network" {
+                let _ = try drain_chrome(mut c)
+                if ask.words.len() == 2 && ask.words[1] == "clear" {
+                    c.net_log = []
+                    let _ = try std.sys.Fs.remove("$dir/network.log")
+                    say("cleared network log")
+                } else {
+                    if !c.net_log.is_empty() {
+                        flush_net_log(dir, c.net_log)
+                        c.net_log = []
+                    }
+                    handle_network(ask, dir)?
+                }
+            } else if cmd == "route" {
+                handle_route(ask, dir)?
+                c.routes = []
+                let _ = c.call("Fetch.disable", "{}")?
+                apply_routes(mut c, dir)?
+            } else if cmd == "dialog" {
+                handle_dialog(ask, dir)?
+                c.dialog_mode = ""
+                c.dialog_text = ""
+                load_dialog_policy(mut c, dir)
+            } else {
+                act_attached(mut c, ask, dim, dir)?
+            }
+            for dl in c.downloads { say("downloaded $dir/downloads/$dl") }
+            c.downloads = []
+            for n in c.notes { std.sys.Stdio.eprintln(n) }
+            c.notes = []
+        } catch {
+            Fail { msg } => {
+                std.sys.Stdio.eprintln("orlok: $msg")
+                code = 1u8
+                if msg.contains("closed the connection") { keep = false }
+            }
+        }
+    }
+    let _ = try send_pkt(client, 88u8, [code])
+    keep
+}

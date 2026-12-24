@@ -194,14 +194,19 @@ fn say(s: str) needs { std.sys.Stdio } {
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         try {
-            let ask = parse(std.os.args())?
+            let raw = std.os.args()
+            if raw.len() == 5 && raw[0] == "_serve" {
+                let port = (std.num.parse_u64(raw[2]) ?? 0).to_u16()
+                serve(raw[1], port, raw[3], raw[4])?
+                return 0u8
+            }
+            let ask = parse(raw)?
             let cmd = if ask.words.is_empty() { "" } else { ask.words[0].clone() }
             if !valid_arity(cmd, ask.words.len()) {
                 std.sys.Stdio.eprintln(USAGE)
                 return 2u8
             }
-            run(ask)?
-            0u8
+            run(ask, raw)?
         } catch {
             Fail { msg } => {
                 std.sys.Stdio.eprintln("orlok: $msg")
