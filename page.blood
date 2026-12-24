@@ -297,7 +297,7 @@ fn act_attached(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fai
     if cmd == "open" {
         prep_active(mut c, dir, ask.header)?
         let _ = try std.sys.Fs.remove("$dir/frame")
-        navigate(mut c, arg)?
+        navigate(mut c, arg, false)?
     } else if cmd == "back" {
         prep_active(mut c, dir, ask.header)?
         let _ = try std.sys.Fs.remove("$dir/frame")
@@ -437,8 +437,11 @@ fn save_pdf(mut c: Chrome, file: str) needs { World } fails { Fail } {
     say("saved $file (${data.len()} bytes)")
 }
 
-fn navigate(mut c: Chrome, to: str) needs { World } fails { Fail } {
+/// `fresh` says the tab was just created and may still be starting.
+fn navigate(mut c: Chrome, to: str, fresh: bool) needs { World } fails { Fail } {
     let url = full_url(to)
+    // Leaving a tab that is still starting can lose the events that say the new page has loaded.
+    if fresh { let _ = c.eval("document.readyState==='complete'||new Promise(r=>addEventListener('load',r))")? }
     c.loaded = false
     c.loading = Set.new<str>()
     let r = c.call("Page.navigate", "{\"url\":${quote(url)}}")?
@@ -464,7 +467,7 @@ fn open_new(mut c: Chrome, to: str, size: str, had: Vec<str>, dir: str, one_shot
     apply_headers(mut c, dir, one_shot_header)?
     apply_emulation(mut c, dir)?
     apply_routes(mut c, dir)?
-    navigate(mut c, to)?
+    navigate(mut c, to, true)?
     move want
 }
 

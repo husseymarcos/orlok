@@ -141,6 +141,22 @@ test "a browser that quits at once is reported right away" {
     }
 }
 
+test "the daemon notices that Chrome is gone" {
+    provide { std.sys.Host } {
+        let door = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port: 0u16 }, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let port = std.sys.Net.local_port(door)?
+        let c = Chrome.over(std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port }, .None)?)?
+        defer Chrome.hang_up(move c)
+        let peer = std.sys.Net.accept(door)?
+        let quiet = (try drain_chrome(mut c)).is_ok()
+        std.sys.Net.close_quiet(move peer)
+        std.sys.Clock.sleep(std.time.millis(20))
+        assert quiet
+        assert (try drain_chrome(mut c)).is_err()
+    }
+}
+
 /// Starts the browser in ORLOK_CHROME on a page, gives what `code` returns and how long opening took.
 fn visit(bin: str, html: str, code: str) -> (str, u64) needs { World } fails { Fail, std.sys.IoError } {
     let tmp = std.r#test.TempDir.new()?
@@ -194,6 +210,37 @@ test "browser: fields are named by all their labels" {
             let html = "<label for=a>Mail</label><label for=a>Address</label><input id=a><label>Agree <input type=checkbox></label><button>Go</button>"
             let (said, _) = visit(bin, html, "(()=>{$EYES return [...document.querySelectorAll('input,button')].map(e=>names(e).join('+')).join('|')})()")?
             assert said == "Mail+Address|Agree|Go"
+        }
+    }
+}
+
+/// How long a new tab takes to open `url`.
+fn time_new(bin: str, dir: str, url: str) -> u64 needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    let began = std.sys.Clock.now()
+    let opened = try open(mut c, url, "", [], dir)
+    let took = std.sys.Clock.now() - began
+    let _ = try c.call("Browser.close", "{}")
+    opened?
+    took
+}
+
+test "browser: a new tab does not miss the end of a quick page" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("ORLOK_CHROME") is .Some(bin) {
+            for url in ["about:blank", "about:version"] {
+                let tmp = std.r#test.TempDir.new()?
+                let root = tmp.path()
+                let dir = "$root/b"
+                let got = try time_new(bin, dir, url)
+                for _ in 0..100 {
+                    if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
+                    std.sys.Clock.sleep(std.time.millis(30))
+                }
+                std.r#test.TempDir.close(move tmp)?
+                assert got? < STUCK
+            }
         }
     }
 }

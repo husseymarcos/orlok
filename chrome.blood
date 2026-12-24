@@ -55,9 +55,8 @@ pub const PATIENCE: u64 = 10000000000
 /// Once the document is ready, requests silent for this long (long polling) no longer hold a command.
 const STUCK: u64 = 3000000000
 
-fn Chrome.dial(port: u16, path: str) -> Chrome needs { Wire } fails { Fail } {
-    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port }
-    let fd = try { std.sys.Net.connect(addr, .None)? } catch { std.sys.IoError { .. } => fail Fail { msg: "Chrome is not answering" } }
+/// Wraps a connected socket, before any WebSocket greeting.
+fn Chrome.over(move fd: std.os.Fd) -> Chrome needs { std.sys.Net, std.sys.Poll } fails { Fail } {
     let poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => {
         std.sys.Net.close_quiet(move fd)
         fail Fail { msg: "Chrome is not answering" }
@@ -65,6 +64,13 @@ fn Chrome.dial(port: u16, path: str) -> Chrome needs { Wire } fails { Fail } {
     let c = Chrome { fd: move fd, poller: move poller, rx: std.bytes.Bytes.new(), at: 0, id: 0, tab: "", loading: Set.new<str>(), loaded: true, status: 0, warm: false, sync_id: 0, frame_sel: "", frame_known: false, context_id: 0, frame_x: 0.0, frame_y: 0.0, page_url: "", page_title: "", logs: [], net_log: [], req_method: Map.new<str, str>(), routes: [], dialog_mode: "", dialog_text: "", downloading: Set.new<str>(), downloads: [], notes: [] }
     errdefer Chrome.hang_up(move c)
     try { std.sys.Poll.register_fd(mut c.poller, c.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))? } catch { std.sys.IoError { .. } => fail Fail { msg: "Chrome is not answering" } }
+    move c
+}
+
+fn Chrome.dial(port: u16, path: str) -> Chrome needs { Wire } fails { Fail } {
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port }
+    let c = Chrome.over(try { std.sys.Net.connect(addr, .None)? } catch { std.sys.IoError { .. } => fail Fail { msg: "Chrome is not answering" } })?
+    errdefer Chrome.hang_up(move c)
     let key = std.enc.base64_str(random(16), .Standard)
     let hello = "GET $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n\r\n"
     c.send_raw(std.bytes.of_str(hello))?
@@ -111,12 +117,10 @@ fn Chrome.fill(mut c: Chrome, until: u64) -> bool needs { std.sys.Net, std.sys.C
         let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(1)
         while std.sys.Net.readable(c.fd)? == 0 {
             let now = std.sys.Clock.now()
-            if now >= until { return false }
             evs.clear()
-            if std.sys.Poll.wait(mut c.poller, mut evs, .Some(until - now))? == 0 { return false }
-            if evs.len() > 0 && (evs[0].hangup || evs[0].error) && std.sys.Net.readable(c.fd)? == 0 {
-                fail Fail { msg: "Chrome closed the connection" }
-            }
+            if std.sys.Poll.wait(mut c.poller, mut evs, .Some(if now < until { until - now } else { 0 }))? == 0 { return false }
+            // Ready with nothing to read means the other end is gone, even when time is already up.
+            if std.sys.Net.readable(c.fd)? == 0 { fail Fail { msg: "Chrome closed the connection" } }
         }
         if std.sys.Net.recv_upto(c.fd, mut c.rx, 262144u64)? == 0 { fail Fail { msg: "Chrome closed the connection" } }
         true
@@ -427,14 +431,13 @@ fn Chrome.settle_mode(mut c: Chrome, paint: bool) needs { Wire } fails { Fail } 
                 let wait_to = if stuck < until { stuck } else { until }
                 if c.next(wait_to)? is .Some(m) { c.note(m)? }
                 if c.loading.len() + c.downloading.len() != before { stuck = std.sys.Clock.now() + STUCK }
-                if c.loading.len() > 0 && std.sys.Clock.now() >= stuck {
+                if std.sys.Clock.now() >= stuck {
                     let ready = try { c.eval_top("document.readyState==='complete'")? } catch { Fail { .. } => std.json.Value.Null }
                     if ready.as_bool() ?? false {
                         c.loading = Set.new<str>()
                         c.loaded = true
-                    } else {
-                        stuck = std.sys.Clock.now() + STUCK
                     }
+                    stuck = std.sys.Clock.now() + STUCK
                 }
             }
         }
