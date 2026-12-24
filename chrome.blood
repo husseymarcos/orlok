@@ -3,16 +3,25 @@ namespace orlok
 /// Anything that stops a command, already worded for the person reading it.
 pub struct Fail { msg: str }
 
+bundle Wire = { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll }
+
 /// One WebSocket to Chrome, attached to one tab.
 linear struct Chrome {
     fd: std.os.Fd,
+    poller: std.sys.Poller,
     rx: std.bytes.Bytes,
     at: u64,
     id: u64,
     tab: str,
     /// Requests still loading. Streams that never end are left out.
     loading: Set<str>,
+    loaded: bool,
     status: i64,
+    /// Ignore replayed Runtime.exceptionThrown until Runtime.enable's response arrives.
+    sync_id: u64,
+    /// Last URL and title returned by `SETTLED`.
+    page_url: str,
+    page_title: str,
     /// Page errors and dismissed dialogs, to print after the command.
     notes: Vec<str>,
 }
@@ -23,11 +32,16 @@ pub const PATIENCE: u64 = 10000000000
 /// Once the document is ready, requests silent for this long (long polling) no longer hold a command.
 const STUCK: u64 = 3000000000
 
-fn Chrome.dial(port: u16, path: str) -> Chrome needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Fail } {
+fn Chrome.dial(port: u16, path: str) -> Chrome needs { Wire } fails { Fail } {
     let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port }
     let fd = try { std.sys.Net.connect(addr, .None)? } catch { std.sys.IoError { .. } => fail Fail { msg: "Chrome is not answering" } }
-    let c = Chrome { fd: move fd, rx: std.bytes.Bytes.new(), at: 0, id: 0, tab: "", loading: Set.new<str>(), status: 0, notes: [] }
+    let poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => {
+        std.sys.Net.close_quiet(move fd)
+        fail Fail { msg: "Chrome is not answering" }
+    } }
+    let c = Chrome { fd: move fd, poller: move poller, rx: std.bytes.Bytes.new(), at: 0, id: 0, tab: "", loading: Set.new<str>(), loaded: true, status: 0, sync_id: 0, page_url: "", page_title: "", notes: [] }
     errdefer Chrome.hang_up(move c)
+    try { std.sys.Poll.register_fd(mut c.poller, c.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))? } catch { std.sys.IoError { .. } => fail Fail { msg: "Chrome is not answering" } }
     let key = std.enc.base64_str(random(16), .Standard)
     let hello = "GET $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n\r\n"
     c.send_raw(std.bytes.of_str(hello))?
@@ -45,8 +59,9 @@ fn Chrome.dial(port: u16, path: str) -> Chrome needs { std.sys.Net, std.sys.Cloc
     move c
 }
 
-fn Chrome.hang_up(move c: Chrome) needs { std.sys.Net } {
-    let Chrome { fd, .. } = move c
+fn Chrome.hang_up(move c: Chrome) needs { std.sys.Net, std.sys.Poll } {
+    let Chrome { fd, poller, .. } = move c
+    let _ = try std.sys.Poll.close(mut poller)
     std.sys.Net.close_quiet(move fd)
 }
 
@@ -68,13 +83,19 @@ fn Chrome.send_raw(c: Chrome, b: [u8]) needs { std.sys.Net } fails { Fail } {
 }
 
 /// Reads whatever has arrived, waiting until `until` for the first byte. False means time ran out.
-fn Chrome.fill(mut c: Chrome, until: u64) -> bool needs { std.sys.Net, std.sys.Clock } fails { Fail } {
+fn Chrome.fill(mut c: Chrome, until: u64) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Fail } {
     try {
+        let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(1)
         while std.sys.Net.readable(c.fd)? == 0 {
-            if std.sys.Clock.now() >= until { return false }
-            std.sys.Clock.sleep(std.time.Duration { ns: 500000 })
+            let now = std.sys.Clock.now()
+            if now >= until { return false }
+            evs.clear()
+            if std.sys.Poll.wait(mut c.poller, mut evs, .Some(until - now))? == 0 { return false }
+            if evs.len() > 0 && (evs[0].hangup || evs[0].error) && std.sys.Net.readable(c.fd)? == 0 {
+                fail Fail { msg: "Chrome closed the connection" }
+            }
         }
-        if std.sys.Net.recv(c.fd, mut c.rx)? == 0 { fail Fail { msg: "Chrome closed the connection" } }
+        if std.sys.Net.recv_upto(c.fd, mut c.rx, 262144u64)? == 0 { fail Fail { msg: "Chrome closed the connection" } }
         true
     } catch {
         std.sys.IoError { .. } => fail Fail { msg: "Chrome closed the connection" }
@@ -122,7 +143,7 @@ fn write_frame(op: u8, body: [u8], mask: [u8]) -> std.bytes.Bytes {
 }
 
 /// The next whole message, or none once `until` passes.
-fn Chrome.next(mut c: Chrome, until: u64) -> Option<std.json.Value> needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Fail } {
+fn Chrome.next(mut c: Chrome, until: u64) -> Option<std.json.Value> needs { Wire } fails { Fail } {
     let msg = std.bytes.Bytes.new()
     while true {
         let .Some(f) = read_frame(c.rx, c.at) else {
@@ -158,8 +179,26 @@ fn dig(v: std.json.Value, path: str) -> std.json.Value {
     move at
 }
 
-fn text_of(v: std.json.Value, path: str) -> str { dig(v, path).as_str() ?? "" }
-fn num_of(v: std.json.Value, path: str) -> f64 { dig(v, path).as_f64() ?? 0.0 }
+fn text_of(v: std.json.Value, path: str) -> str {
+    if !path.contains(".") {
+        return match v.get_view(path) {
+            .Some(val) => val.as_str() ?? "",
+            .None => "",
+        }
+    }
+    dig(v, path).as_str() ?? ""
+}
+
+fn num_of(v: std.json.Value, path: str) -> f64 {
+    if !path.contains(".") {
+        return match v.get_view(path) {
+            .Some(val) => val.as_f64() ?? 0.0,
+            .None => 0.0,
+        }
+    }
+    dig(v, path).as_f64() ?? 0.0
+}
+
 fn quote(s: str) -> str { std.json.encode(s) }
 
 fn Chrome.post(mut c: Chrome, method: str, params: str) -> u64 needs { std.sys.Net, std.sys.Random } fails { Fail } {
@@ -193,9 +232,12 @@ fn track(mut loading: Set<str>, method: str, m: std.json.Value) {
 fn Chrome.note(mut c: Chrome, m: std.json.Value) needs { std.sys.Net, std.sys.Random } fails { Fail } {
     let method = text_of(m, "method")
     track(mut c.loading, method, m)
-    if method == "Network.responseReceived" {
+    if method == "Page.loadEventFired" {
+        c.loaded = true
+    } else if method == "Network.responseReceived" {
         if text_of(m, "params.type") == "Document" { c.status = num_of(m, "params.response.status").to_i64() }
     } else if method == "Runtime.exceptionThrown" {
+        if c.sync_id != 0 { return }
         let long = text_of(m, "params.exceptionDetails.exception.description")
         let said = if long.is_empty() { text_of(m, "params.exceptionDetails.text") } else { long.split("\n")[0].clone() }
         c.notes.push("page error: $said")
@@ -207,7 +249,7 @@ fn Chrome.note(mut c: Chrome, m: std.json.Value) needs { std.sys.Net, std.sys.Ra
     }
 }
 
-fn Chrome.call(mut c: Chrome, method: str, params: str) -> std.json.Value needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Fail } {
+fn Chrome.call(mut c: Chrome, method: str, params: str) -> std.json.Value needs { Wire } fails { Fail } {
     let id = c.post(method, params)?
     let until = std.sys.Clock.now() + PATIENCE * 3
     while true {
@@ -216,7 +258,9 @@ fn Chrome.call(mut c: Chrome, method: str, params: str) -> std.json.Value needs 
             c.note(m)?
             continue
         }
-        if num_of(m, "id") != id.to_f64() { continue }
+        let got = num_of(m, "id").to_u64()
+        if got == c.sync_id { c.sync_id = 0 }
+        if got != id { continue }
         if m.get_view("error") is .Some(_) {
             let why = text_of(m, "error.message")
             fail Fail { msg: "Chrome: $why" }
@@ -226,8 +270,29 @@ fn Chrome.call(mut c: Chrome, method: str, params: str) -> std.json.Value needs 
     std.json.Value.Null
 }
 
+/// Waits for a batch of pipelined `post` calls to complete.
+fn Chrome.finish(mut c: Chrome, ids: Vec<u64>) needs { Wire } fails { Fail } {
+    let left: Set<u64> = Set.new<u64>()
+    for id in ids { let _ = left.insert(id) }
+    let until = std.sys.Clock.now() + PATIENCE * 3
+    while left.len() > 0 {
+        let .Some(m) = c.next(until)? else { fail Fail { msg: "Chrome took too long to answer" } }
+        if m.get_view("id") is .None {
+            c.note(m)?
+            continue
+        }
+        let got = num_of(m, "id").to_u64()
+        if got == c.sync_id { c.sync_id = 0 }
+        if !left.remove(got) { continue }
+        if m.get_view("error") is .Some(_) {
+            let why = text_of(m, "error.message")
+            fail Fail { msg: "Chrome: $why" }
+        }
+    }
+}
+
 /// Runs JavaScript in the page and returns its value, waiting for promises.
-fn Chrome.eval(mut c: Chrome, code: str) -> std.json.Value needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Fail } {
+fn Chrome.eval(mut c: Chrome, code: str) -> std.json.Value needs { Wire } fails { Fail } {
     let r = c.call("Runtime.evaluate", "{\"returnByValue\":true,\"awaitPromise\":true,\"userGesture\":true,\"expression\":${quote(code)}}")?
     if r.get_view("exceptionDetails") is .Some(_) {
         let long = text_of(r, "exceptionDetails.exception.description")
@@ -236,28 +301,42 @@ fn Chrome.eval(mut c: Chrome, code: str) -> std.json.Value needs { std.sys.Net, 
     dig(r, "result.value")
 }
 
-/// Waits until the page has loaded and has asked for nothing new for a moment.
+/// Waits until the page has loaded, painted, and has no in-flight requests.
 /// A request that stays open without any other starting or ending is given up on after `STUCK`.
-fn Chrome.settle(mut c: Chrome) needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Fail } {
+fn Chrome.settle(mut c: Chrome) needs { Wire } fails { Fail } {
     let until = std.sys.Clock.now() + PATIENCE
     while std.sys.Clock.now() < until {
-        let quiet = std.sys.Clock.now() + 60 * MS
-        let stuck = std.sys.Clock.now() + STUCK
-        while c.loading.len() > 0 || std.sys.Clock.now() < quiet {
-            if std.sys.Clock.now() >= until { break }
-            let before = c.loading.len()
-            if c.next(std.sys.Clock.now() + 10 * MS)? is .Some(m) { c.note(m)? }
-            if c.loading.len() != before {
-                quiet = std.sys.Clock.now() + 60 * MS
-                stuck = std.sys.Clock.now() + STUCK
-            }
-            if c.loading.len() > 0 && std.sys.Clock.now() >= stuck {
-                let ready = try { c.eval("document.readyState==='complete'")? } catch { Fail { .. } => std.json.Value.Null }
-                if ready.as_bool() ?? false { c.loading = Set.new<str>() } else { stuck = std.sys.Clock.now() + STUCK }
+        if !c.loaded || c.loading.len() > 0 {
+            let stuck = std.sys.Clock.now() + STUCK
+            while !c.loaded || c.loading.len() > 0 {
+                let now = std.sys.Clock.now()
+                if now >= until { break }
+                let before = c.loading.len()
+                let wait_to = if stuck < until { stuck } else { until }
+                if c.next(wait_to)? is .Some(m) { c.note(m)? }
+                if c.loading.len() != before { stuck = std.sys.Clock.now() + STUCK }
+                if c.loading.len() > 0 && std.sys.Clock.now() >= stuck {
+                    let ready = try { c.eval("document.readyState==='complete'")? } catch { Fail { .. } => std.json.Value.Null }
+                    if ready.as_bool() ?? false {
+                        c.loading = Set.new<str>()
+                        c.loaded = true
+                    } else {
+                        stuck = std.sys.Clock.now() + STUCK
+                    }
+                }
             }
         }
-        let ready = try { c.eval(SETTLED)? } catch { Fail { .. } => std.json.Value.Null }
-        if (ready.as_bool() ?? false) && c.loading.len() == 0 { return }
+        let info = try { c.eval(SETTLED)? } catch { Fail { .. } => std.json.Value.Null }
+        let s = info.as_str() ?? ""
+        if !s.is_empty() && c.loaded && c.loading.len() == 0 {
+            let parts = s.split("\n")
+            c.page_url = if parts.len() > 0 { parts[0].clone() } else { "" }
+            c.page_title = if parts.len() > 1 { parts[1].clone() } else { "" }
+            return
+        }
+        if s.is_empty() && c.loaded && c.loading.len() == 0 {
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
     }
     c.notes.push("the page was still loading after 10 seconds")
 }
