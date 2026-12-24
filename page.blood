@@ -47,12 +47,12 @@ fn find_browser() -> str needs { std.sys.Fs, std.sys.Env } fails { Fail } {
     fail Fail { msg: "no Chrome found; install one or set ORLOK_CHROME to its path" }
 }
 
-fn start(dir: str) -> Chrome needs { World } fails { Fail } {
-    let bin = find_browser()?
+fn start(bin: str, dir: str) -> Chrome needs { World } fails { Fail } {
     let log = "$dir/chrome.log"
     let args: Vec<str> = ["--headless", "--remote-debugging-port=0", "--user-data-dir=$dir/profile", "--no-first-run", "--no-default-browser-check", "--disable-background-networking", "--disable-sync", "--disable-extensions", "--mute-audio", "--hide-scrollbars", "--password-store=basic", "--use-mock-keychain"]
     if std.sys.Env.var("ORLOK_NO_SANDBOX") is .Some(_) { args.push("--no-sandbox") }
     args.push("about:blank")
+    let dead = false
     try {
         // The profile holds cookies: nobody else on the machine gets to read it.
         std.sys.Fs.make_dir_all(std.path.parent(dir) ?? dir)?
@@ -61,6 +61,12 @@ fn start(dir: str) -> Chrome needs { World } fails { Fail } {
         let child = std.sys.spawn_io(std.sys.Command { args: move args, ..std.sys.command(bin) }, std.sys.SpawnOptions {
             stdin: .Null, stdout: .Null, stderr: .File { path: log.clone() }, own_group: false, reset_sigpipe: true, detached: true,
         })?
+        // A browser that quits at once (no sandbox, missing library) should not cost the full wait.
+        let by = std.sys.Clock.now() + PATIENCE
+        while door(dir) is .None && !dead && std.sys.Clock.now() < by {
+            dead = match (try std.sys.IoChild.try_wait(mut child)) { .Ok(.Some(_)) => true, _ => false }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
         match move std.sys.IoChild.detach(move child) {
             .Ok(pid) => std.sys.write_text("$dir/pid", "$pid")?,
             .Err(e) => {
@@ -70,7 +76,7 @@ fn start(dir: str) -> Chrome needs { World } fails { Fail } {
         }
     } catch { std.sys.IoError { .. } => fail Fail { msg: "could not start $bin" } }
     let until = std.sys.Clock.now() + PATIENCE
-    while std.sys.Clock.now() < until {
+    while !dead && std.sys.Clock.now() < until {
         if door(dir) is .Some(d) {
             let c = try Chrome.dial(d.0, d.1)
             if move c is .Ok(live) { return move live }
@@ -114,7 +120,7 @@ fn run(ask: Ask) needs { World } fails { Fail } {
     }
     let c = if move live is .Some(c) { move c } else {
         if cmd != "open" { fail Fail { msg: "nothing is open; start with: orlok open URL" } }
-        start(dir)?
+        start(find_browser()?, dir)?
     }
     defer Chrome.hang_up(move c)
     act(mut c, ask, dir)?

@@ -20,6 +20,8 @@ linear struct Chrome {
 const MS: u64 = 1000000
 /// How long a command waits for an element, a page or Chrome itself.
 pub const PATIENCE: u64 = 10000000000
+/// Once the document is ready, requests silent for this long (long polling) no longer hold a command.
+const STUCK: u64 = 3000000000
 
 fn Chrome.dial(port: u16, path: str) -> Chrome needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Fail } {
     let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port }
@@ -169,15 +171,29 @@ fn Chrome.post(mut c: Chrome, method: str, params: str) -> u64 needs { std.sys.N
     id
 }
 
+/// Updates the requests still loading after one event from Chrome.
+fn track(mut loading: Set<str>, method: str, m: std.json.Value) {
+    if method == "Network.requestWillBeSent" {
+        let kind = text_of(m, "params.type")
+        if kind != "EventSource" && kind != "Ping" { let _ = loading.insert(text_of(m, "params.requestId")) }
+    } else if method == "Network.loadingFinished" || method == "Network.loadingFailed" {
+        let _ = loading.remove(text_of(m, "params.requestId"))
+    } else if method == "Network.responseReceived" {
+        if text_of(m, "params.response.mimeType") == "text/event-stream" { let _ = loading.remove(text_of(m, "params.requestId")) }
+    } else if method == "Page.frameNavigated" && text_of(m, "params.frame.parentId").is_empty() {
+        // Requests of the page we left may never report an end. The new page's own request can still be open.
+        let page = text_of(m, "params.frame.loaderId")
+        let open = loading.contains(page)
+        loading = Set.new<str>()
+        if open { let _ = loading.insert(move page) }
+    }
+}
+
 /// Keeps track of loading, errors and dialogs while waiting for something else.
 fn Chrome.note(mut c: Chrome, m: std.json.Value) needs { std.sys.Net, std.sys.Random } fails { Fail } {
     let method = text_of(m, "method")
-    if method == "Network.requestWillBeSent" {
-        let kind = text_of(m, "params.type")
-        if kind != "EventSource" && kind != "Ping" { let _ = c.loading.insert(text_of(m, "params.requestId")) }
-    } else if method == "Network.loadingFinished" || method == "Network.loadingFailed" {
-        let _ = c.loading.remove(text_of(m, "params.requestId"))
-    } else if method == "Network.responseReceived" {
+    track(mut c.loading, method, m)
+    if method == "Network.responseReceived" {
         if text_of(m, "params.type") == "Document" { c.status = num_of(m, "params.response.status").to_i64() }
     } else if method == "Runtime.exceptionThrown" {
         let long = text_of(m, "params.exceptionDetails.exception.description")
@@ -221,15 +237,24 @@ fn Chrome.eval(mut c: Chrome, code: str) -> std.json.Value needs { std.sys.Net, 
 }
 
 /// Waits until the page has loaded and has asked for nothing new for a moment.
+/// A request that stays open without any other starting or ending is given up on after `STUCK`.
 fn Chrome.settle(mut c: Chrome) needs { std.sys.Net, std.sys.Clock, std.sys.Random } fails { Fail } {
     let until = std.sys.Clock.now() + PATIENCE
     while std.sys.Clock.now() < until {
         let quiet = std.sys.Clock.now() + 60 * MS
+        let stuck = std.sys.Clock.now() + STUCK
         while c.loading.len() > 0 || std.sys.Clock.now() < quiet {
             if std.sys.Clock.now() >= until { break }
             let before = c.loading.len()
             if c.next(std.sys.Clock.now() + 10 * MS)? is .Some(m) { c.note(m)? }
-            if c.loading.len() != before { quiet = std.sys.Clock.now() + 60 * MS }
+            if c.loading.len() != before {
+                quiet = std.sys.Clock.now() + 60 * MS
+                stuck = std.sys.Clock.now() + STUCK
+            }
+            if c.loading.len() > 0 && std.sys.Clock.now() >= stuck {
+                let ready = try { c.eval("document.readyState==='complete'")? } catch { Fail { .. } => std.json.Value.Null }
+                if ready.as_bool() ?? false { c.loading = Set.new<str>() } else { stuck = std.sys.Clock.now() + STUCK }
+            }
         }
         let ready = try { c.eval(SETTLED)? } catch { Fail { .. } => std.json.Value.Null }
         if (ready.as_bool() ?? false) && c.loading.len() == 0 { return }

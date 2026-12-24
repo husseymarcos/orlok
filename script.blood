@@ -10,7 +10,8 @@ const seen=e=>{const r=e.getBoundingClientRect();return r.width>1&&r.height>1&&e
 const FIELDS="input:not([type=hidden]):not([type=submit]):not([type=button]),textarea,select,[contenteditable=true],[contenteditable='']";
 const BUTTONS="a,button,summary,label,input,textarea,select,[role=button],[role=link],[role=menuitem],[role=tab],[role=option],[role=switch],[role=checkbox],[role=radio],[onclick],[tabindex='0']";
 const by=e=>flat((e.getAttribute("aria-labelledby")||"").split(/\s+/).map(i=>i&&document.getElementById(i)?.textContent).join(" "));
-const names=e=>[e.getAttribute("aria-label"),by(e),...[...(e.labels||[])].map(l=>l.innerText),e.placeholder,e.matches("input[type=submit],input[type=button]")?e.value:"",e.matches(FIELDS)?"":e.innerText,e.title,e.getAttribute("alt")||e.querySelector?.("img[alt]")?.alt,e.name].map(flat).filter(Boolean);
+let tagged;const tags=()=>{if(!tagged){tagged=new Map();for(const l of document.querySelectorAll("label")){const c=l.control;if(c)tagged.set(c,[...(tagged.get(c)||[]),l])}}return tagged};
+const names=e=>[e.getAttribute("aria-label"),by(e),...(tags().get(e)||[]).map(l=>l.innerText),e.placeholder,e.matches("input[type=submit],input[type=button]")?e.value:"",e.matches(FIELDS)?"":e.innerText,e.title,e.getAttribute("alt")||e.querySelector?.("img[alt]")?.alt,e.name].map(flat).filter(Boolean);
 "##
 
 /// Finds the best visible match, scrolls to it and says where to press.
