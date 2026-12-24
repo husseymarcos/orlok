@@ -1,5 +1,11 @@
 namespace orlok
 
+fn hover_at_async(mut c: Chrome, hit: std.json.Value) needs { std.sys.Net, std.sys.Random } fails { Fail } {
+    let x = num_of(hit, "x") + c.frame_x
+    let y = num_of(hit, "y") + c.frame_y
+    let _ = c.post("Input.dispatchMouseEvent", "{\"x\":$x,\"y\":$y,\"type\":\"mouseMoved\"}")?
+}
+
 fn hover_at(mut c: Chrome, hit: std.json.Value) needs { Wire } fails { Fail } {
     let x = num_of(hit, "x") + c.frame_x
     let y = num_of(hit, "y") + c.frame_y
@@ -160,6 +166,36 @@ fn key_info(k: str) -> Option<(u64, str, str)> {
         return .Some((b.to_u64(), k.clone(), k.clone()))
     }
     .None
+}
+
+/// Posts keyDown + keyUp without waiting for their CDP acks (pipelined into settle).
+fn press_key_async(mut c: Chrome, spec: str) needs { std.sys.Net, std.sys.Random } fails { Fail } {
+    let parts = spec.split("+")
+    let mods = 0u64
+    let main_key = ""
+    let i = 0u64
+    while i < parts.len() {
+        let p = parts[i].clone()
+        if i + 1 < parts.len() {
+            if p == "Alt" { mods = mods | 1 }
+            else if p == "Control" || p == "Ctrl" { mods = mods | 2 }
+            else if p == "Meta" || p == "Cmd" || p == "Command" { mods = mods | 4 }
+            else if p == "Shift" { mods = mods | 8 }
+            else { fail Fail { msg: "unknown modifier $p in $spec (use Control, Alt, Meta, Shift)" } }
+        } else {
+            main_key = move p
+        }
+        i = i + 1
+    }
+    let .Some(key) = key_info(main_key) else { fail Fail { msg: "don't know the key $main_key; try Enter, Escape, Tab, ArrowDown, or Control+a" } }
+    let vk = key.0
+    let code = quote(key.1)
+    let kname = quote(main_key)
+    let raw_text = if (mods & 6) != 0 { "" } else { key.2.clone() }
+    let text = quote(raw_text)
+    let kind = if raw_text.is_empty() { "rawKeyDown" } else { "keyDown" }
+    let _ = c.post("Input.dispatchKeyEvent", "{\"type\":\"$kind\",\"key\":$kname,\"code\":$code,\"windowsVirtualKeyCode\":$vk,\"modifiers\":$mods,\"text\":$text}")?
+    let _ = c.post("Input.dispatchKeyEvent", "{\"type\":\"keyUp\",\"key\":$kname,\"code\":$code,\"windowsVirtualKeyCode\":$vk,\"modifiers\":$mods}")?
 }
 
 /// Supports chords like `Control+a`, `Meta+Shift+k`, `Shift+Tab`, `Alt+ArrowLeft`.

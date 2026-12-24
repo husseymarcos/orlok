@@ -50,13 +50,13 @@ median of 9 runs):
 
 | Command | Time |
 |---|---|
-| `orlok eval 1+1` | **5.9 ms** |
-| `orlok see` | **7.5 ms** |
-| `orlok click` | **17.9 ms** |
-| `orlok type` | **21.2 ms** |
-| `orlok open` (warm) | **32.0 ms** |
-| `orlok shot` (PNG) | **60.9 ms** |
-| `orlok open --shot` (PNG) | **104.3 ms** |
+| `orlok eval 1+1` | **3.9 ms** |
+| `orlok see` | **6.1 ms** |
+| `orlok type` | **10.4 ms** |
+| `orlok click` | **13.1 ms** |
+| `orlok open` (warm) | **28–36 ms** |
+| `orlok shot` (PNG) | **54–71 ms** |
+| `orlok open --shot` (PNG) | **86–117 ms** |
 | `orlok batch` (5 commands, 1 connection) | **31.8 ms** |
 
 ## Good to know

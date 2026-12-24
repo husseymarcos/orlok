@@ -21,6 +21,9 @@ linear struct Chrome {
     warm: bool,
     /// Ignore replayed Runtime.exceptionThrown until Runtime.enable's response arrives.
     sync_id: u64,
+    /// Cached active iframe selector inside the daemon (avoids stat/read of $dir/frame).
+    frame_sel: str,
+    frame_known: bool,
     /// Optional execution context ID for targeting an iframe.
     context_id: u64,
     /// Frame viewport offset (for mouse events inside an iframe).
@@ -59,7 +62,7 @@ fn Chrome.dial(port: u16, path: str) -> Chrome needs { Wire } fails { Fail } {
         std.sys.Net.close_quiet(move fd)
         fail Fail { msg: "Chrome is not answering" }
     } }
-    let c = Chrome { fd: move fd, poller: move poller, rx: std.bytes.Bytes.new(), at: 0, id: 0, tab: "", loading: Set.new<str>(), loaded: true, status: 0, warm: false, sync_id: 0, context_id: 0, frame_x: 0.0, frame_y: 0.0, page_url: "", page_title: "", logs: [], net_log: [], req_method: Map.new<str, str>(), routes: [], dialog_mode: "", dialog_text: "", downloading: Set.new<str>(), downloads: [], notes: [] }
+    let c = Chrome { fd: move fd, poller: move poller, rx: std.bytes.Bytes.new(), at: 0, id: 0, tab: "", loading: Set.new<str>(), loaded: true, status: 0, warm: false, sync_id: 0, frame_sel: "", frame_known: false, context_id: 0, frame_x: 0.0, frame_y: 0.0, page_url: "", page_title: "", logs: [], net_log: [], req_method: Map.new<str, str>(), routes: [], dialog_mode: "", dialog_text: "", downloading: Set.new<str>(), downloads: [], notes: [] }
     errdefer Chrome.hang_up(move c)
     try { std.sys.Poll.register_fd(mut c.poller, c.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))? } catch { std.sys.IoError { .. } => fail Fail { msg: "Chrome is not answering" } }
     let key = std.enc.base64_str(random(16), .Standard)
@@ -403,7 +406,17 @@ fn Chrome.eval_top(mut c: Chrome, code: str) -> std.json.Value needs { Wire } fa
 /// Waits until the page has loaded, painted, and has no in-flight requests.
 /// A request that stays open without any other starting or ending is given up on after `STUCK`.
 fn Chrome.settle(mut c: Chrome) needs { Wire } fails { Fail } {
+    c.settle_mode(true)?
+}
+
+/// Fast settle for non-visual input actions (`click`/`type`/`press` without `--shot`).
+fn Chrome.settle_fast(mut c: Chrome) needs { Wire } fails { Fail } {
+    c.settle_mode(false)?
+}
+
+fn Chrome.settle_mode(mut c: Chrome, paint: bool) needs { Wire } fails { Fail } {
     let until = std.sys.Clock.now() + PATIENCE
+    let check_js = if paint { SETTLED } else { SETTLED_FAST }
     while std.sys.Clock.now() < until {
         if !c.loaded || c.loading.len() > 0 || c.downloading.len() > 0 {
             let stuck = std.sys.Clock.now() + STUCK
@@ -425,7 +438,7 @@ fn Chrome.settle(mut c: Chrome) needs { Wire } fails { Fail } {
                 }
             }
         }
-        let info = try { c.eval_top(SETTLED)? } catch { Fail { .. } => std.json.Value.Null }
+        let info = try { c.eval_top(check_js)? } catch { Fail { .. } => std.json.Value.Null }
         let s = info.as_str() ?? ""
         if !s.is_empty() && c.loaded && c.loading.len() == 0 && c.downloading.len() == 0 {
             let parts = s.split("\n")
