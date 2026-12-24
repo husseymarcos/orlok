@@ -19,9 +19,27 @@ linear struct Chrome {
     status: i64,
     /// Ignore replayed Runtime.exceptionThrown until Runtime.enable's response arrives.
     sync_id: u64,
+    /// Optional execution context ID for targeting an iframe.
+    context_id: u64,
+    /// Frame viewport offset (for mouse events inside an iframe).
+    frame_x: f64,
+    frame_y: f64,
     /// Last URL and title returned by `SETTLED`.
     page_url: str,
     page_title: str,
+    /// Captured console messages (for `console` / diagnostics).
+    logs: Vec<str>,
+    /// Captured network log lines and request methods by requestId.
+    net_log: Vec<str>,
+    req_method: Map<str, str>,
+    /// Active Fetch interception routes.
+    routes: Vec<RouteRule>,
+    /// Dialog policy: "dismiss" (default) or "accept", plus optional prompt text.
+    dialog_mode: str,
+    dialog_text: str,
+    /// Active downloads waiting to finish, and completed download filenames.
+    downloading: Set<str>,
+    downloads: Vec<str>,
     /// Page errors and dismissed dialogs, to print after the command.
     notes: Vec<str>,
 }
@@ -39,7 +57,7 @@ fn Chrome.dial(port: u16, path: str) -> Chrome needs { Wire } fails { Fail } {
         std.sys.Net.close_quiet(move fd)
         fail Fail { msg: "Chrome is not answering" }
     } }
-    let c = Chrome { fd: move fd, poller: move poller, rx: std.bytes.Bytes.new(), at: 0, id: 0, tab: "", loading: Set.new<str>(), loaded: true, status: 0, sync_id: 0, page_url: "", page_title: "", notes: [] }
+    let c = Chrome { fd: move fd, poller: move poller, rx: std.bytes.Bytes.new(), at: 0, id: 0, tab: "", loading: Set.new<str>(), loaded: true, status: 0, sync_id: 0, context_id: 0, frame_x: 0.0, frame_y: 0.0, page_url: "", page_title: "", logs: [], net_log: [], req_method: Map.new<str, str>(), routes: [], dialog_mode: "", dialog_text: "", downloading: Set.new<str>(), downloads: [], notes: [] }
     errdefer Chrome.hang_up(move c)
     try { std.sys.Poll.register_fd(mut c.poller, c.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))? } catch { std.sys.IoError { .. } => fail Fail { msg: "Chrome is not answering" } }
     let key = std.enc.base64_str(random(16), .Standard)
@@ -199,6 +217,13 @@ fn num_of(v: std.json.Value, path: str) -> f64 {
     dig(v, path).as_f64() ?? 0.0
 }
 
+fn at_index(v: std.json.Value, i: u64) -> Option<std.json.Value> {
+    match v {
+        std.json.Value.List { items } => if i < items.len() { .Some(items[i].clone()) } else { .None },
+        _ => .None,
+    }
+}
+
 fn quote(s: str) -> str { std.json.encode(s) }
 
 fn Chrome.post(mut c: Chrome, method: str, params: str) -> u64 needs { std.sys.Net, std.sys.Random } fails { Fail } {
@@ -234,19 +259,81 @@ fn Chrome.note(mut c: Chrome, m: std.json.Value) needs { std.sys.Net, std.sys.Ra
     track(mut c.loading, method, m)
     if method == "Page.loadEventFired" {
         c.loaded = true
+    } else if method == "Network.requestWillBeSent" {
+        let rid = text_of(m, "params.requestId")
+        let meth = text_of(m, "params.request.method")
+        if !rid.is_empty() && !meth.is_empty() { let _ = c.req_method.insert(move rid, move meth) }
     } else if method == "Network.responseReceived" {
-        if text_of(m, "params.type") == "Document" { c.status = num_of(m, "params.response.status").to_i64() }
+        let st = num_of(m, "params.response.status").to_i64()
+        if text_of(m, "params.type") == "Document" { c.status = st }
+        let rid = text_of(m, "params.requestId")
+        let meth = c.req_method.get(rid) ?? "GET"
+        let url = text_of(m, "params.response.url")
+        if !url.starts_with("data:") { c.net_log.push("$meth $st $url") }
+    } else if method == "Network.loadingFailed" {
+        let rid = text_of(m, "params.requestId")
+        let meth = c.req_method.get(rid) ?? "GET"
+        let err = text_of(m, "params.errorText")
+        c.net_log.push("$meth FAILED ($err)")
+    } else if method == "Fetch.requestPaused" {
+        handle_fetch_paused(mut c, m)?
     } else if method == "Runtime.exceptionThrown" {
         if c.sync_id != 0 { return }
         let long = text_of(m, "params.exceptionDetails.exception.description")
         let said = if long.is_empty() { text_of(m, "params.exceptionDetails.text") } else { long.split("\n")[0].clone() }
         c.notes.push("page error: $said")
+        c.logs.push("[error] $said")
     } else if method == "Page.javascriptDialogOpening" {
         let said = text_of(m, "params.message")
-        let accept = text_of(m, "params.type") == "beforeunload"
-        let _ = c.post("Page.handleJavaScriptDialog", "{\"accept\":$accept}")?
-        if !accept { c.notes.push("dismissed a dialog: $said") }
+        let kind = text_of(m, "params.type")
+        let accept = kind == "beforeunload" || c.dialog_mode == "accept"
+        let pt = if accept && !c.dialog_text.is_empty() { ",\"promptText\":${quote(c.dialog_text)}" } else { "" }
+        let _ = c.post("Page.handleJavaScriptDialog", "{\"accept\":$accept$pt}")?
+        if kind != "beforeunload" {
+            let verb = if accept { "accepted" } else { "dismissed" }
+            c.notes.push("$verb a dialog: $said")
+        }
+    } else if method == "Browser.downloadWillBegin" || method == "Page.downloadWillBegin" {
+        let guid = text_of(m, "params.guid")
+        let fname = text_of(m, "params.suggestedFilename")
+        if !guid.is_empty() { let _ = c.downloading.insert(guid) }
+        if !fname.is_empty() { c.downloads.push(fname) }
+    } else if method == "Browser.downloadProgress" || method == "Page.downloadProgress" {
+        let st = text_of(m, "params.state")
+        if st == "completed" || st == "canceled" {
+            let _ = c.downloading.remove(text_of(m, "params.guid"))
+        }
+    } else if method == "Runtime.consoleAPICalled" {
+        if c.sync_id != 0 { return }
+        let kind = text_of(m, "params.type")
+        let args = dig(m, "params.args")
+        let msg = format_console_args(args)
+        if !msg.is_empty() { c.logs.push("[$kind] $msg") }
     }
+}
+
+fn format_console_args(args: std.json.Value) -> str {
+    let out = ""
+    let i = 0u64
+    while true {
+        let .Some(item) = at_index(args, i) else { break }
+        let part = text_of(item, "value")
+        let s = if !part.is_empty() { move part } else {
+            let d = text_of(item, "description")
+            if !d.is_empty() { move d } else {
+                let v = dig(item, "value")
+                match v {
+                    std.json.Value.Null => "",
+                    _ => v.encode(),
+                }
+            }
+        }
+        if !s.is_empty() {
+            if !out.is_empty() { out = "$out $s" } else { out = move s }
+        }
+        i = i + 1
+    }
+    move out
 }
 
 fn Chrome.call(mut c: Chrome, method: str, params: str) -> std.json.Value needs { Wire } fails { Fail } {
@@ -291,9 +378,10 @@ fn Chrome.finish(mut c: Chrome, ids: Vec<u64>) needs { Wire } fails { Fail } {
     }
 }
 
-/// Runs JavaScript in the page and returns its value, waiting for promises.
+/// Runs JavaScript in the page (or active iframe) and returns its value, waiting for promises.
 fn Chrome.eval(mut c: Chrome, code: str) -> std.json.Value needs { Wire } fails { Fail } {
-    let r = c.call("Runtime.evaluate", "{\"returnByValue\":true,\"awaitPromise\":true,\"userGesture\":true,\"expression\":${quote(code)}}")?
+    let ctx = if c.context_id > 0 { ",\"contextId\":${c.context_id}" } else { "" }
+    let r = c.call("Runtime.evaluate", "{\"returnByValue\":true,\"awaitPromise\":true,\"userGesture\":true,\"expression\":${quote(code)}$ctx}")?
     if r.get_view("exceptionDetails") is .Some(_) {
         let long = text_of(r, "exceptionDetails.exception.description")
         fail Fail { msg: if long.is_empty() { text_of(r, "exceptionDetails.text") } else { move long } }
@@ -301,22 +389,31 @@ fn Chrome.eval(mut c: Chrome, code: str) -> std.json.Value needs { Wire } fails 
     dig(r, "result.value")
 }
 
+/// Runs JavaScript in the top-level document even when an iframe is selected.
+fn Chrome.eval_top(mut c: Chrome, code: str) -> std.json.Value needs { Wire } fails { Fail } {
+    let saved = c.context_id
+    c.context_id = 0
+    let res = try c.eval(code)
+    c.context_id = saved
+    res?
+}
+
 /// Waits until the page has loaded, painted, and has no in-flight requests.
 /// A request that stays open without any other starting or ending is given up on after `STUCK`.
 fn Chrome.settle(mut c: Chrome) needs { Wire } fails { Fail } {
     let until = std.sys.Clock.now() + PATIENCE
     while std.sys.Clock.now() < until {
-        if !c.loaded || c.loading.len() > 0 {
+        if !c.loaded || c.loading.len() > 0 || c.downloading.len() > 0 {
             let stuck = std.sys.Clock.now() + STUCK
-            while !c.loaded || c.loading.len() > 0 {
+            while !c.loaded || c.loading.len() > 0 || c.downloading.len() > 0 {
                 let now = std.sys.Clock.now()
                 if now >= until { break }
-                let before = c.loading.len()
+                let before = c.loading.len() + c.downloading.len()
                 let wait_to = if stuck < until { stuck } else { until }
                 if c.next(wait_to)? is .Some(m) { c.note(m)? }
-                if c.loading.len() != before { stuck = std.sys.Clock.now() + STUCK }
+                if c.loading.len() + c.downloading.len() != before { stuck = std.sys.Clock.now() + STUCK }
                 if c.loading.len() > 0 && std.sys.Clock.now() >= stuck {
-                    let ready = try { c.eval("document.readyState==='complete'")? } catch { Fail { .. } => std.json.Value.Null }
+                    let ready = try { c.eval_top("document.readyState==='complete'")? } catch { Fail { .. } => std.json.Value.Null }
                     if ready.as_bool() ?? false {
                         c.loading = Set.new<str>()
                         c.loaded = true
@@ -326,9 +423,9 @@ fn Chrome.settle(mut c: Chrome) needs { Wire } fails { Fail } {
                 }
             }
         }
-        let info = try { c.eval(SETTLED)? } catch { Fail { .. } => std.json.Value.Null }
+        let info = try { c.eval_top(SETTLED)? } catch { Fail { .. } => std.json.Value.Null }
         let s = info.as_str() ?? ""
-        if !s.is_empty() && c.loaded && c.loading.len() == 0 {
+        if !s.is_empty() && c.loaded && c.loading.len() == 0 && c.downloading.len() == 0 {
             let parts = s.split("\n")
             c.page_url = if parts.len() > 0 { parts[0].clone() } else { "" }
             c.page_title = if parts.len() > 1 { parts[1].clone() } else { "" }

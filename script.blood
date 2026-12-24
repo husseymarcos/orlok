@@ -29,7 +29,7 @@ if(!hits.length)return{found:0};
 const frame=()=>new Promise(r=>{requestAnimationFrame(r);setTimeout(r,60)});
 const aim=async e=>{let a=e.getBoundingClientRect();if(a.top<0||a.left<0||a.bottom>innerHeight||a.right>innerWidth){e.scrollIntoView({block:"center",inline:"nearest",behavior:"instant"});a=e.getBoundingClientRect();for(let i=0;i<30;i++){await frame();const b=e.getBoundingClientRect();if(Math.abs(a.x-b.x)+Math.abs(a.y-b.y)<.5)break;a=b}}
  const r=e.getBoundingClientRect(),x=Math.min(Math.max(r.x+r.width/2,1),innerWidth-1),y=Math.min(Math.max(r.y+r.height/2,1),innerHeight-1);let t=document.elementFromPoint(x,y);while(t?.shadowRoot?.elementFromPoint(x,y)&&t.shadowRoot.elementFromPoint(x,y)!==t)t=t.shadowRoot.elementFromPoint(x,y);
- return{x,y,open:!!t&&(e===t||e.contains(t)||t.contains(e)&&t.matches("label")),over:t?(names(t)[0]||t.tagName.toLowerCase()).slice(0,60):""}};
+ return{x,y,rx:r.x,ry:r.y,rw:r.width,rh:r.height,open:!!t&&(e===t||e.contains(t)||t.contains(e)&&t.matches("label")),over:t?(names(t)[0]||t.tagName.toLowerCase()).slice(0,60):""}};
 let clear=[],over="";const all=nth?hits.slice(nth-1,nth):hits.slice(0,20);
 for(const e of all){const p=await aim(e);if(p.open){clear.push([e,p]);break}over=p.over}
 if(!all.length)return{found:hits.length,few:true};
@@ -41,9 +41,9 @@ if(typing&&!off){
  if(e.tagName==="SELECT"){const l=s=>flat(s).toLowerCase(),o=[...e.options].find(o=>l(o.text)===l(val)||o.value===val)||[...e.options].find(o=>l(o.text).includes(l(val)));if(!o)how="no option";else{e.value=o.value;tell();how="done"}}
  else if(/^(date|time|month|week|datetime-local|color|range)$/.test(e.type)){Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(e,val);tell();how="done"}
  else if(/^(checkbox|radio|file)$/.test(e.type)){how="not text"}
- else{e.focus();if(e.select)e.select();else getSelection().selectAllChildren(e);how="keys"}
+ else{e.focus();if(!append){if(e.select)e.select();else getSelection().selectAllChildren(e)}else if(e.setSelectionRange){const n=e.value.length;e.setSelectionRange(n,n)}how="keys"}
 }
-return{found:hits.length,x:p.x,y:p.y,name:(names(e)[0]||e.tagName.toLowerCase()).slice(0,80),off,how,tag:e.tagName.toLowerCase(),kind:e.type||""};
+return{found:hits.length,x:p.x,y:p.y,rx:p.rx,ry:p.ry,rw:p.rw,rh:p.rh,checked:!!e.checked||e.getAttribute("aria-checked")==="true",name:(names(e)[0]||e.tagName.toLowerCase()).slice(0,80),off,how,tag:e.tagName.toLowerCase(),kind:e.type||""};
 "##
 
 /// What is on screen, as short lines an agent can act on.
