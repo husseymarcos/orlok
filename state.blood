@@ -288,6 +288,20 @@ fn handle_console(ask: Ask, dir: str) needs { World } fails { Fail } {
         say("cleared console log")
         return
     }
+    let level = if ask.words.len() == 2 { ask.words[1].clone() } else { "" }
+    if !level.is_empty() && level != "error" && level != "warning" { fail Fail { msg: "console takes error, warning or clear, not $level" } }
     let text = try { std.sys.Fs.read_text("$dir/console.log")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
-    if text.is_empty() { say("(no console messages)") } else { say(text.trim()) }
+    let shown = if level.is_empty() { move text } else { only_level(text, level) }
+    if !shown.is_empty() { say(shown.trim()) } else if level.is_empty() { say("(no console messages)") } else { say("(no console ${level}s)") }
+}
+
+/// The messages of one level, with their indented later lines. A failed `console.assert` is an error, as in Chrome.
+fn only_level(text: str, level: str) -> str {
+    let out = ""
+    let keep = false
+    for l in text.split("\n") {
+        if !l.starts_with("  ") { keep = l.starts_with("[$level] ") || (level == "error" && l.starts_with("[assert] ")) }
+        if keep { out = "$out$l\n" }
+    }
+    move out
 }

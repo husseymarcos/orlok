@@ -303,3 +303,48 @@ test "browser: a watcher leaves a browser that is not its own" {
         }
     }
 }
+
+test "a console level keeps the later lines of its messages only" {
+    let text = "[log] a\n[error] b\n  [warning] c\n[warning] d\n[assert] e\n"
+    assert only_level(text, "error") == "[error] b\n  [warning] c\n[assert] e\n"
+    assert only_level(text, "warning") == "[warning] d\n"
+}
+
+/// Opens a page whose image and request both fail, and gives the captured console and network lines.
+fn failures(bin: str, dir: str) -> (str, str) needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    try { std.sys.write_text("$dir/page.html", "<img src=gone.png><script>console.warn('one\\ntwo');fetch('http://127.0.0.1:1/api',{method:'POST',mode:'no-cors'}).catch(()=>{})</script>")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
+    let opened = try open(mut c, "$dir/page.html", "", [], dir)
+    // A second connection gets the old messages again, and must not repeat them.
+    let tab = try { std.sys.Fs.read_text("$dir/tab")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    let again = try attach(mut c, tab.split(" ")[0])
+    let said = try c.eval("1")
+    let _ = try c.call("Browser.close", "{}")
+    opened?
+    again?
+    let _ = said?
+    (std.text.join(c.logs, "\n"), std.text.join(c.net_log, "\n"))
+}
+
+test "browser: failed requests are shown with their address" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("ORLOK_CHROME") is .Some(bin) {
+            let tmp = std.r#test.TempDir.new()?
+            let root = tmp.path()
+            let dir = "$root/b"
+            let got = try failures(bin, dir)
+            for _ in 0..100 {
+                if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
+                std.sys.Clock.sleep(std.time.millis(30))
+            }
+            std.r#test.TempDir.close(move tmp)?
+            let (logs, net) = got?
+            assert logs.contains("[warning] one\n  two")
+            assert logs.contains("[error] Failed to load resource: net::ERR_FILE_NOT_FOUND file://$dir/gone.png")
+            assert logs.split("gone.png").len() == 2
+            assert net.contains("GET FAILED (net::ERR_FILE_NOT_FOUND) file://$dir/gone.png")
+            assert net.contains("POST FAILED (net::ERR_UNSAFE_PORT) http://127.0.0.1:1/api")
+        }
+    }
+}

@@ -19,7 +19,7 @@ linear struct Chrome {
     status: i64,
     /// True when running inside the persistent Unix-socket daemon (domains already enabled).
     warm: bool,
-    /// Ignore replayed Runtime.exceptionThrown until Runtime.enable's response arrives.
+    /// Ignore replayed errors and console messages until Runtime.enable's response arrives.
     sync_id: u64,
     /// Cached active iframe selector inside the daemon (avoids stat/read of $dir/frame).
     frame_sel: str,
@@ -34,9 +34,9 @@ linear struct Chrome {
     page_title: str,
     /// Captured console messages (for `console` / diagnostics).
     logs: Vec<str>,
-    /// Captured network log lines and request methods by requestId.
+    /// Captured network log lines, and open requests ("GET URL") by requestId.
     net_log: Vec<str>,
-    req_method: Map<str, str>,
+    requests: Map<str, str>,
     /// Active Fetch interception routes.
     routes: Vec<RouteRule>,
     /// Dialog policy: "dismiss" (default) or "accept", plus optional prompt text.
@@ -61,7 +61,7 @@ fn Chrome.over(move fd: std.os.Fd) -> Chrome needs { std.sys.Net, std.sys.Poll }
         std.sys.Net.close_quiet(move fd)
         fail Fail { msg: "Chrome is not answering" }
     } }
-    let c = Chrome { fd: move fd, poller: move poller, rx: std.bytes.Bytes.new(), at: 0, id: 0, tab: "", loading: Set.new<str>(), loaded: true, status: 0, warm: false, sync_id: 0, frame_sel: "", frame_known: false, context_id: 0, frame_x: 0.0, frame_y: 0.0, page_url: "", page_title: "", logs: [], net_log: [], req_method: Map.new<str, str>(), routes: [], dialog_mode: "", dialog_text: "", downloading: Set.new<str>(), downloads: [], notes: [] }
+    let c = Chrome { fd: move fd, poller: move poller, rx: std.bytes.Bytes.new(), at: 0, id: 0, tab: "", loading: Set.new<str>(), loaded: true, status: 0, warm: false, sync_id: 0, frame_sel: "", frame_known: false, context_id: 0, frame_x: 0.0, frame_y: 0.0, page_url: "", page_title: "", logs: [], net_log: [], requests: Map.new<str, str>(), routes: [], dialog_mode: "", dialog_text: "", downloading: Set.new<str>(), downloads: [], notes: [] }
     errdefer Chrome.hang_up(move c)
     try { std.sys.Poll.register_fd(mut c.poller, c.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))? } catch { std.sys.IoError { .. } => fail Fail { msg: "Chrome is not answering" } }
     move c
@@ -271,19 +271,23 @@ fn Chrome.note(mut c: Chrome, m: std.json.Value) needs { std.sys.Net, std.sys.Ra
     } else if method == "Network.requestWillBeSent" {
         let rid = text_of(m, "params.requestId")
         let meth = text_of(m, "params.request.method")
-        if !rid.is_empty() && !meth.is_empty() { let _ = c.req_method.insert(move rid, move meth) }
+        if !rid.is_empty() && !meth.is_empty() { let _ = c.requests.insert(move rid, "$meth ${short_url(text_of(m, "params.request.url"))}") }
     } else if method == "Network.responseReceived" {
         let st = num_of(m, "params.response.status").to_i64()
         if text_of(m, "params.type") == "Document" { c.status = st }
         let rid = text_of(m, "params.requestId")
-        let meth = c.req_method.get(rid) ?? "GET"
+        let meth = (c.requests.get(rid) ?? "GET").split(" ")[0].clone()
         let url = text_of(m, "params.response.url")
         if !url.starts_with("data:") { c.net_log.push("$meth $st $url") }
     } else if method == "Network.loadingFailed" {
         let rid = text_of(m, "params.requestId")
-        let meth = c.req_method.get(rid) ?? "GET"
+        let asked = (c.requests.get(rid) ?? "GET").split(" ")
+        let _ = c.requests.remove(rid)
         let err = text_of(m, "params.errorText")
-        c.net_log.push("$meth FAILED ($err)")
+        let url = if asked.len() > 1 { " ${asked[1]}" } else { "" }
+        c.net_log.push("${asked[0]} FAILED ($err)$url")
+    } else if method == "Network.loadingFinished" {
+        let _ = c.requests.remove(text_of(m, "params.requestId"))
     } else if method == "Fetch.requestPaused" {
         handle_fetch_paused(mut c, m)?
     } else if method == "Runtime.exceptionThrown" {
@@ -291,7 +295,7 @@ fn Chrome.note(mut c: Chrome, m: std.json.Value) needs { std.sys.Net, std.sys.Ra
         let long = text_of(m, "params.exceptionDetails.exception.description")
         let said = if long.is_empty() { text_of(m, "params.exceptionDetails.text") } else { long.split("\n")[0].clone() }
         c.notes.push("page error: $said")
-        c.logs.push("[error] $said")
+        c.log("error", said)
     } else if method == "Page.javascriptDialogOpening" {
         let said = text_of(m, "params.message")
         let kind = text_of(m, "params.type")
@@ -317,8 +321,24 @@ fn Chrome.note(mut c: Chrome, m: std.json.Value) needs { std.sys.Net, std.sys.Ra
         let kind = text_of(m, "params.type")
         let args = dig(m, "params.args")
         let msg = format_console_args(args)
-        if !msg.is_empty() { c.logs.push("[$kind] $msg") }
+        if !msg.is_empty() { c.log(kind, msg) }
+    } else if method == "Log.entryAdded" {
+        if c.sync_id != 0 { return }
+        let entry = dig(m, "params.entry")
+        let said = text_of(entry, "text")
+        let url = short_url(text_of(entry, "url"))
+        c.log(text_of(entry, "level"), if url.is_empty() || said.contains(url) { move said } else { "$said $url" })
     }
+}
+
+/// Captures a console message. Its later lines are indented, so `[level]` always starts a message.
+fn Chrome.log(mut c: Chrome, level: str, said: str) {
+    c.logs.push("[$level] ${said.replace("\n", "\n  ")}")
+}
+
+/// An address to print; `data:` ones lose their content, which can be megabytes.
+fn short_url(url: str) -> str {
+    if url.starts_with("data:") { url.split(",")[0].clone() } else { url.clone() }
 }
 
 fn format_console_args(args: std.json.Value) -> str {

@@ -32,7 +32,7 @@ inspect & capture:
   shot FILE.png       save a screenshot (.jpg works too; --el TEXT captures one element)
   pdf FILE.pdf        save the page as a PDF
   downloads           list downloaded files
-  console [clear]     print or clear captured console messages
+  console [error|warning|clear] print console messages, or only one level, or clear them
   network [clear]     print or clear captured network requests
   eval CODE           run JavaScript in the page and print the result
 
