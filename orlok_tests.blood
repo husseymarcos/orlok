@@ -275,6 +275,7 @@ fn walk_shadows(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
     for q in ["Outer", "Nested", "css=.deep", "Save draft", "Deep para"] {
         let hit = find(mut c, q, false, "", 0, false)?
         press_at_async(mut c, hit)?
+        c.settle_fast()?
     }
     fill(mut c, "Mail", "a@b.c", 0, false, false)?
     do_upload(mut c, "Avatar", "$dir/page.html", 0)?
