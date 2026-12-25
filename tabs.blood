@@ -54,6 +54,7 @@ fn handle_tab(mut c: Chrome, ask: Ask, dir: str, had: Vec<str>) needs { World } 
         let id = text_of(r, "targetId")
         save_tab(dir, id, dim)?
         attach(mut c, id)?
+        prepare(mut c, dir)?
         if ask.words.len() > 2 {
             navigate(mut c, ask.words[2], true)?
         } else {

@@ -363,3 +363,224 @@ test "browser: a click on a link waits for the next page" {
         }
     }
 }
+
+test "proxy addresses, lengths of time and options that prepare a page" {
+    let .Some(p) = split_proxy("pat:p%40ss:1@proxy.test:8080") else { fail Fail { msg: "no proxy" } }
+    assert p.get("server")? == "http://proxy.test:8080"
+    assert p.get("user")? == "pat"
+    assert p.get("pass")? == "p@ss:1"
+    let .Some(q) = split_proxy("socks5://127.0.0.1:1080") else { fail Fail { msg: "no proxy" } }
+    assert q.get("server")? == "socks5://127.0.0.1:1080"
+    assert !q.contains("user")
+    assert split_proxy("ftp://a:1") is .None
+    assert split_proxy("pat:made-up@") is .None
+    assert span("90s") == .Some(90000u64)
+    assert span("250ms") == .Some(250u64)
+    assert span("2h") == .Some(7200000u64)
+    assert span("40") == .Some(40u64)
+    assert span("3x") is .None
+    assert parse(["open", "a.b", "--insecure"])?.insecure
+    assert !parse(["open", "a.b"])?.insecure
+    assert (try parse(["see", "--insecure"])).is_err()
+}
+
+/// Forgets a test's browser folder; Chrome may still be writing its last files.
+fn sweep(move tmp: std.r#test.TempDir, dir: str) needs { World } fails { std.sys.IoError } {
+    for _ in 0..100 {
+        if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+    std.r#test.TempDir.close(move tmp)?
+}
+
+fn js(mut c: Chrome, code: str) -> str needs { World } fails { Fail } { c.eval(code)?.as_str() ?? "" }
+
+/// What pages see of a script and the clock: after a load, in a new tab, after moving the clock, and once cleared.
+fn prepared_pages(bin: str, dir: str) -> Vec<str> needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    defer { let _ = try c.call("Browser.close", "{}") }
+    let page = "$dir/page.html"
+    keep_note(dir, "page.html", "<title>waiting</title><script>var first=(window.mock||'none')+' '+new Date().toISOString();setTimeout(()=>document.title='late',3600000)</script>")?
+    let _ = open(mut c, page, "", [], dir)?
+    handle_script(mut c, parse(["script", "add", "window.mock='mine'"])?, dir)?
+    handle_clock(mut c, parse(["clock", "freeze", "2030-01-01T00:00:00Z"])?, dir)?
+    let out: Vec<str> = []
+    navigate(mut c, page, false)?
+    out.push(js(mut c, "first")?)
+    handle_tab(mut c, parse(["tab", "new", page.clone()])?, dir, [])?
+    out.push(js(mut c, "first")?)
+    out.push(js(mut c, "document.title")?)
+    handle_clock(mut c, parse(["clock", "advance", "1h"])?, dir)?
+    out.push(js(mut c, "document.title+' '+new Date().toISOString()")?)
+    handle_script(mut c, parse(["script", "clear"])?, dir)?
+    handle_clock(mut c, parse(["clock", "reset"])?, dir)?
+    navigate(mut c, page, false)?
+    out.push(js(mut c, "first.split(' ')[0]+' '+(first<'none 2030')")?)
+    move out
+}
+
+test "browser: a script and a frozen clock are there before the page's own scripts" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("ORLOK_CHROME") is .Some(bin) {
+            let tmp = std.r#test.TempDir.new()?
+            let root = tmp.path()
+            let got = try prepared_pages(bin, "$root/b")
+            sweep(move tmp, "$root/b")?
+            let said = got?
+            assert said[0] == "mine 2030-01-01T00:00:00.000Z"
+            assert said[1] == "mine 2030-01-01T00:00:00.000Z"
+            assert said[2] == "waiting"
+            assert said[3] == "late 2030-01-01T01:00:00.000Z"
+            assert said[4] == "none true"
+        }
+    }
+}
+
+/// A site and a proxy in one: asks for ana:made-up as a site and pat:made-up as a proxy, until someone gets /quit.
+fn guarded(door: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    let more = true
+    while more {
+        let peer = try { std.sys.Net.accept(door)? } catch { std.sys.IoError { .. } => return }
+        let buf = std.bytes.Bytes.new()
+        // Chrome also opens connections it says nothing on.
+        for _ in 0..60 {
+            if (try { std.sys.Net.readable(peer)? } catch { std.sys.IoError { .. } => 0 }) > 0 {
+                let _ = try std.sys.Net.recv_upto(peer, mut buf, 65536u64)
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        let asked = try { std.text.from_utf8_slice(buf.view_of())? } catch { std.Malformed { .. } => "" }
+        more = !asked.starts_with("GET /quit")
+        let ana = std.enc.base64_str(std.bytes.of_str("ana:made-up"), .Standard)
+        let pat = std.enc.base64_str(std.bytes.of_str("pat:made-up"), .Standard)
+        let (head, body) = if asked.starts_with("GET http://") {
+            if asked.contains("Proxy-Authorization: Basic $pat") { ("200 OK", "through the proxy") } else { ("407 Login\r\nProxy-Authenticate: Basic realm=\"p\"", "proxy closed") }
+        } else if asked.contains("\nAuthorization: Basic $ana") { ("200 OK", "welcome") } else { ("401 Login\r\nWWW-Authenticate: Basic realm=\"s\"", "closed") }
+        if !asked.is_empty() {
+            let _ = try std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.1 $head\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body"))
+        }
+        std.sys.Net.close_quiet(move peer)
+    }
+}
+
+fn dismiss(port: u16) needs { std.sys.Net } {
+    if (try std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port }, .None)) is .Ok(fd) {
+        let _ = try std.sys.Net.send(fd, std.bytes.of_str("GET /quit HTTP/1.1\r\n\r\n"))
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// What a site that wants a login shows with the wrong password, the right one, and next to a route.
+fn signed_in(bin: str, dir: str, port: u16) -> Vec<str> needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    defer { let _ = try c.call("Browser.close", "{}") }
+    let site = "http://127.0.0.1:$port"
+    let out: Vec<str> = []
+    let _ = open(mut c, "about:blank", "", [], dir)?
+    handle_auth(mut c, parse(["auth", "ana", "wrong"])?, dir)?
+    navigate(mut c, site, false)?
+    out.push(js(mut c, "document.body.innerText")?)
+    handle_auth(mut c, parse(["auth", "ana", "made-up", "other.test"])?, dir)?
+    navigate(mut c, site, false)?
+    out.push(js(mut c, "document.body.innerText")?)
+    handle_route(parse(["route", "add", "*/api", "--body", "mocked"])?, dir)?
+    handle_auth(mut c, parse(["auth", "ana", "made-up", site.clone()])?, dir)?
+    navigate(mut c, site, false)?
+    out.push(js(mut c, "document.body.innerText")?)
+    out.push(js(mut c, "fetch('/api').then(r=>r.text())")?)
+    handle_tab(mut c, parse(["tab", "new", "$site/two"])?, dir, [])?
+    out.push(js(mut c, "document.body.innerText")?)
+    move out
+}
+
+/// What a site shows through a proxy that wants a login.
+fn proxied(bin: str, dir: str, port: u16) -> str needs { World } fails { Fail } {
+    let ask = parse(["open", "http://shop.test/", "--proxy", "pat:made-up@127.0.0.1:$port"])?
+    let c = start_browser(bin, dir, false, "1280x800", "http://127.0.0.1:$port")?
+    defer Chrome.hang_up(move c)
+    defer { let _ = try c.call("Browser.close", "{}") }
+    keep_options(ask, dir, true)?
+    let _ = open(mut c, ask.words[1], "", [], dir)?
+    js(mut c, "document.body.innerText")?
+}
+
+test "browser: logins for a site and a proxy are answered, also next to a route" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if std.sys.Env.var("ORLOK_CHROME") is .Some(bin) {
+            let door = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port: 0u16 }, std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move door)
+            let port = std.sys.Net.local_port(door)?
+            let tmp = std.r#test.TempDir.new()?
+            let root = tmp.path()
+            let site: Option<Vec<str>> = .None
+            let proxy = ""
+            scope {
+                let server = fork { guarded(door) }
+                site = (try signed_in(bin, "$root/a", port)).ok()
+                proxy = (try proxied(bin, "$root/b", port)).ok() ?? ""
+                dismiss(port)
+                std.tasks.Task.join_ok(move server)
+            }
+            let _ = try std.sys.Fs.remove_tree("$root/a")
+            sweep(move tmp, "$root/b")?
+            let .Some(said) = site else { fail Fail { msg: "could not visit the site" } }
+            assert said[0] == "closed"
+            assert said[1] == "closed"
+            assert said[2] == "welcome"
+            assert said[3] == "mocked"
+            assert said[4] == "welcome"
+            assert proxy == "through the proxy"
+        }
+    }
+}
+
+fn openssl(args: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.spawn_io(std.sys.Command { args: args.clone(), ..std.sys.command("/usr/bin/openssl") }, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: false,
+    })?
+}
+
+/// Whether a self-signed site opens before and after `--insecure`.
+fn trusted(bin: str, dir: str, port: u16) -> (bool, bool) needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    defer { let _ = try c.call("Browser.close", "{}") }
+    let url = "https://127.0.0.1:$port/"
+    let _ = open(mut c, "about:blank", "", [], dir)?
+    let before = (try navigate(mut c, url, false)).is_ok()
+    keep_options(parse(["open", url.clone(), "--insecure"])?, dir, false)?
+    prepare(mut c, dir)?
+    (before, (try navigate(mut c, url, false)).is_ok())
+}
+
+/// Runs `trusted` on a site with a new self-signed certificate.
+fn self_signed(bin: str, root: str) -> (bool, bool) needs { World } fails { Fail, std.sys.IoError } {
+    let made = openssl(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "$root/key", "-out", "$root/cert", "-days", "2", "-subj", "/CN=localhost"])?
+    while (try std.sys.IoChild.try_wait(mut made)) is .Ok(.None) { std.sys.Clock.sleep(std.time.millis(10)) }
+    std.sys.IoChild.abort(move made)
+    // A port that was free a moment ago.
+    let spare = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port: 0u16 }, std.sys.ListenOptions {})?
+    let got = try std.sys.Net.local_port(spare)
+    std.sys.Net.close_quiet(move spare)
+    let port = got?
+    let site = openssl(["s_server", "-accept", "127.0.0.1:$port", "-key", "$root/key", "-cert", "$root/cert", "-www", "-quiet"])?
+    defer std.sys.IoChild.abort(move site)
+    trusted(bin, "$root/b", port)?
+}
+
+test "browser: a self-signed certificate is refused until --insecure" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("ORLOK_CHROME") is .Some(bin) {
+            let tmp = std.r#test.TempDir.new()?
+            let root = tmp.path()
+            let got: Option<(bool, bool)> = try self_signed(bin, root)
+            sweep(move tmp, "$root/b")?
+            let .Some((before, after)) = got else { fail Fail { msg: "could not visit the site" } }
+            assert !before
+            assert after
+        }
+    }
+}

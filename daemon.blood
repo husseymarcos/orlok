@@ -77,7 +77,7 @@ layer SockStdio(client: std.os.Fd): std.sys.Stdio needs { std.sys.Net } {
 fn absolutize_args(args: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
     let needs_cwd = false
     for a in args {
-        if a == "shot" || a == "--shot" || a == "pdf" || a == "state" || a == "upload" {
+        if a == "shot" || a == "--shot" || a == "pdf" || a == "state" || a == "upload" || a == "script" {
             needs_cwd = true
             break
         }
@@ -97,7 +97,7 @@ fn absolutize_args(args: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
             i = i + 1
             continue
         }
-        if !after_dd && (a == "--shot" || a == "--size" || a == "--el" || a == "--frame" || a == "--header" || a == "--body" || a == "--type" || a == "--name" || a == "--scale" || a == "--nth" || a == "--timeout" || a == "--status") {
+        if !after_dd && (a == "--shot" || a == "--size" || a == "--el" || a == "--frame" || a == "--header" || a == "--body" || a == "--type" || a == "--name" || a == "--scale" || a == "--nth" || a == "--timeout" || a == "--status" || a == "--proxy") {
             out.push(a.clone())
             i = i + 1
             if i < args.len() {
@@ -123,6 +123,9 @@ fn absolutize_args(args: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
     } else if cmd == "state" && pos.len() >= 3 {
         let idx = pos[2]
         if !out[idx].starts_with("/") { out[idx] = "$cwd/${out[idx]}" }
+    } else if cmd == "script" && pos.len() >= 3 {
+        let idx = pos[2]
+        if out[idx].ends_with(".js") && !out[idx].starts_with("/") { out[idx] = "$cwd/${out[idx]}" }
     } else if cmd == "upload" && pos.len() >= 3 {
         let idx = pos[2]
         let joined = ""
@@ -308,9 +311,7 @@ fn handle_client(mut c: Chrome, client: std.os.Fd, dim: str, dir: str) -> bool n
                 }
             } else if cmd == "route" {
                 handle_route(ask, dir)?
-                c.routes = []
-                let _ = c.call("Fetch.disable", "{}")?
-                apply_routes(mut c, dir)?
+                prepare(mut c, dir)?
             } else if cmd == "dialog" {
                 handle_dialog(ask, dir)?
                 c.dialog_mode = ""
