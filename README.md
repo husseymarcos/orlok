@@ -220,6 +220,16 @@ median of 9 runs):
 - An element that is moving is pressed once it stops, or after 5 seconds if it never does.
 - A click that opens a tab prints its number and address. You stay on the old tab unless you add
   `--follow`. Numbers can change when tabs open or close, so check `orlok tabs` before using an old one.
+- `--name NAME` is a separate session in its own Chrome. To save memory, add `--share GROUP` to `open`:
+  sessions with the same group use one Chrome, and each keeps its own cookies, storage, downloads and
+  tabs. Later commands only need `--name`. `close` and the automatic close end one session at a time,
+  and Chrome quits with the last one. It can't be combined with `--headed`.
+
+  ```sh
+  orlok open localhost:3000 --name ana --share shop
+  orlok open localhost:3000 --name ben --share shop
+  orlok click "Sign in" --name ana
+  ```
 - `--headed` launches a visible browser window.
 - `alert`, `confirm` and `prompt` boxes are dismissed by default, or configured with `orlok dialog`.
 - Page errors are printed if they happen while a command runs, and console/network activity can be
@@ -227,6 +237,7 @@ median of 9 runs):
 - While Chrome is open, other programs on your computer can control it, as with any browser in
   remote debugging mode. `close` quits it and deletes its cookies.
   After `attach` it only disconnects. With `--profile` it keeps the folder.
+  Programs that connect that way see every session of a shared Chrome.
 - Every pull request is tested with `chrome-headless-shell` on Linux (x86_64) and macOS (Apple silicon), and with Google Chrome on Linux.
 
 ## License

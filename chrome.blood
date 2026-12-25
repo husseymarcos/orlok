@@ -13,6 +13,8 @@ linear struct Chrome {
     at: u64,
     id: u64,
     tab: str,
+    /// Browser context of a session that shares its Chrome, or empty.
+    context: str,
     /// Requests still loading. Streams that never end are left out.
     loading: Set<str>,
     loaded: bool,
@@ -89,7 +91,7 @@ fn Chrome.over(move fd: std.os.Fd) -> Chrome needs { std.sys.Net, std.sys.Poll }
         std.sys.Net.close_quiet(move fd)
         fail Fail { msg: "Chrome is not answering" }
     } }
-    let c = Chrome { fd: move fd, poller: move poller, rx: std.bytes.Bytes.new(), at: 0, id: 0, tab: "", loading: Set.new<str>(), loaded: true, input: Set.new<u64>(), blank: "", status: 0, warm: false, sync_id: 0, frame_sel: "", frame_known: false, context_id: 0, frame_x: 0.0, frame_y: 0.0, page_url: "", page_title: "", logs: [], net_log: [], requests: Map.new<str, str>(), video_on: false, frames: [], routes: [], prepared: "", scripts: [], auth: Map.new<str, str>(), proxy: Map.new<str, str>(), asked: Set.new<str>(), dialog_mode: "", dialog_text: "", downloading: Set.new<str>(), downloads: [], sites: Set.new<str>(), page: "", opened: [], asked_url: "", drag_data: "", held: Held {}, notes: [] }
+    let c = Chrome { fd: move fd, poller: move poller, rx: std.bytes.Bytes.new(), at: 0, id: 0, tab: "", context: "", loading: Set.new<str>(), loaded: true, input: Set.new<u64>(), blank: "", status: 0, warm: false, sync_id: 0, frame_sel: "", frame_known: false, context_id: 0, frame_x: 0.0, frame_y: 0.0, page_url: "", page_title: "", logs: [], net_log: [], requests: Map.new<str, str>(), video_on: false, frames: [], routes: [], prepared: "", scripts: [], auth: Map.new<str, str>(), proxy: Map.new<str, str>(), asked: Set.new<str>(), dialog_mode: "", dialog_text: "", downloading: Set.new<str>(), downloads: [], sites: Set.new<str>(), page: "", opened: [], asked_url: "", drag_data: "", held: Held {}, notes: [] }
     errdefer Chrome.hang_up(move c)
     try { std.sys.Poll.register_fd(mut c.poller, c.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))? } catch { std.sys.IoError { .. } => fail Fail { msg: "Chrome is not answering" } }
     move c
@@ -398,6 +400,7 @@ fn Chrome.note(mut c: Chrome, m: std.json.Value) needs { std.sys.Net, std.sys.Ra
     } else if method == "Page.windowOpen" {
         c.asked_url = text_of(m, "params.url")
     } else if method == "Target.targetCreated" || method == "Target.targetInfoChanged" {
+        if !c.context.is_empty() && text_of(m, "params.targetInfo.browserContextId") != c.context { return }
         if text_of(m, "params.targetInfo.type") == "page" { c.saw(text_of(m, "params.targetInfo.url")) }
         if method == "Target.targetInfoChanged" { return }
         // Tabs that were already open are replayed before Runtime.enable's response.

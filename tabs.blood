@@ -2,26 +2,23 @@ namespace orlok
 
 /// Lists all open page tabs via the browser WebSocket.
 fn list_tabs(mut c: Chrome, active_id: str) needs { World } fails { Fail } {
-    let r = c.call("Target.getTargets", "{}")?
-    let infos = dig(r, "targetInfos")
-    let i = 0u64
-    let idx = 0u64
-    while true {
-        let .Some(t) = at_index(infos, i) else { break }
-        if text_of(t, "type") == "page" {
-            idx = idx + 1
-            let tid = text_of(t, "targetId")
-            let url = text_of(t, "url")
-            let title = text_of(t, "title")
-            let mark = if tid == active_id { "*" } else { " " }
-            say("$mark $idx  $url  $title")
-        }
-        i = i + 1
+    let pages = page_targets(mut c)?
+    for i in 0..pages.len() {
+        let mark = if pages[i].0 == active_id { "*" } else { " " }
+        say("$mark ${i + 1}  ${pages[i].1}  ${pages[i].2}")
     }
-    if idx == 0 { say("(no open tabs)") }
+    if pages.is_empty() { say("(no open tabs)") }
 }
 
-/// Returns the list of page target IDs in Chrome's order.
+/// Limits a request to the session's browser context. Empty for a session with its own Chrome.
+fn in_context(c: Chrome) -> str {
+    if c.context.is_empty() { "" } else { "\"browserContextId\":${quote(c.context)}," }
+}
+
+/// What `Target.createTarget` needs for an empty tab.
+fn create_tab_params(c: Chrome, w: u64, h: u64) -> str { "{${in_context(c)}\"url\":\"about:blank\",\"width\":$w,\"height\":$h}" }
+
+/// Returns the session's page target IDs in Chrome's order.
 fn page_targets(mut c: Chrome) -> Vec<(str, str, str)> needs { Wire } fails { Fail } {
     let r = c.call("Target.getTargets", "{}")?
     let infos = dig(r, "targetInfos")
@@ -29,7 +26,7 @@ fn page_targets(mut c: Chrome) -> Vec<(str, str, str)> needs { Wire } fails { Fa
     let i = 0u64
     while true {
         let .Some(t) = at_index(infos, i) else { break }
-        if text_of(t, "type") == "page" {
+        if text_of(t, "type") == "page" && (c.context.is_empty() || text_of(t, "browserContextId") == c.context) {
             out.push((text_of(t, "targetId"), text_of(t, "url"), text_of(t, "title")))
         }
         i = i + 1
@@ -113,7 +110,8 @@ fn handle_tab(mut c: Chrome, ask: Ask, dir: str, had: Vec<str>) needs { World } 
     let dim = if !ask.size.is_empty() { ask.size.clone() } else if had.len() == 2 { had[1].clone() } else { "1280x800" }
     if sub == "new" {
         let (w, h) = parse_size(dim) ?? (1280, 800)
-        let id = create_tab(mut c, w, h)?
+        let r = c.call("Target.createTarget", create_tab_params(c, w, h))?
+        let id = text_of(r, "targetId")
         save_tab(dir, id, dim)?
         attach(mut c, id)?
         apply_emulation(mut c, dir)?

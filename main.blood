@@ -106,6 +106,8 @@ options:
   --type MIME         mock Content-Type header (with route add)
   --name NAME         a separate browser with its own cookies
   --json              print one JSON object with the result instead of text
+  --share GROUP       use one Chrome for all sessions opened with this GROUP; each --name
+                      keeps its own cookies, storage, downloads and tabs (with open)
 
 exit codes: 0 ok, 1 failed, 2 usage error (see README)
 
@@ -135,6 +137,7 @@ struct Ask {
     content_type: str = "",
     name: str = "main",
     profile: str = "",
+    share: str = "",
     phone: bool = false,
     domain: str = "",
     same_site: str = "",
@@ -165,7 +168,7 @@ struct Ask {
 /// rewriting and the `--json` scan read this one list, so a value is never mistaken
 /// for a flag. A new value option joins here and in `parse` below.
 fn takes_value(a: str) -> bool {
-    a == "--size" || a == "--shot" || a == "--el" || a == "--in" || a == "--frame" || a == "--header" || a == "--body" || a == "--type" || a == "--name" || a == "--device" || a == "--scale" || a == "--nth" || a == "--timeout" || a == "--status" || a == "--path" || a == "--data" || a == "--proxy" || a == "--domain" || a == "--same-site" || a == "--expires" || a == "--diff" || a == "--profile"
+    a == "--size" || a == "--shot" || a == "--el" || a == "--in" || a == "--frame" || a == "--header" || a == "--body" || a == "--type" || a == "--name" || a == "--device" || a == "--scale" || a == "--nth" || a == "--timeout" || a == "--status" || a == "--path" || a == "--data" || a == "--proxy" || a == "--domain" || a == "--same-site" || a == "--expires" || a == "--diff" || a == "--profile" || a == "--share"
 }
 
 fn parse(args: Vec<str>) -> Ask fails { Fail } {
@@ -250,9 +253,9 @@ fn parse(args: Vec<str>) -> Ask fails { Fail } {
             } else if a == "--same-site" {
                 if v != "Strict" && v != "Lax" && v != "None" { fail Fail { msg: "--same-site takes Strict, Lax or None, not $v" } }
                 ask.same_site = move v
-            } else if a == "--name" {
+            } else if a == "--name" || a == "--share" {
                 if !good_name(v) { fail Fail { msg: "$v is not a valid name; use letters, digits, - and _" } }
-                ask.name = move v
+                if a == "--name" { ask.name = move v } else { ask.share = move v }
             } else {
                 let n = std.num.parse_u64(v) ?? 0
                 if n == 0 || (a == "--scale" && n > 3) { fail Fail { msg: "$a can't be $v" } }

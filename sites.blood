@@ -38,7 +38,8 @@ fn blank_tab(dir: str) -> (Chrome, str) needs { World } fails { Fail } {
     let .Some(info) = door(dir) else { fail Fail { msg: NOTHING_OPEN } }
     let b = Chrome.dial(info.0, info.1)?
     errdefer Chrome.hang_up(move b)
-    let r = b.call("Target.createTarget", "{\"url\":\"about:blank\",\"background\":true}")?
+    b.context = context_of(dir)
+    let r = b.call("Target.createTarget", "{${in_context(b)}\"url\":\"about:blank\",\"background\":true}")?
     let id = text_of(r, "targetId")
     attach(mut b, id)?
     let _ = b.call("Network.setBypassServiceWorker", "{\"bypass\":true}")?
