@@ -159,10 +159,15 @@ test "the daemon notices that Chrome is gone" {
 
 /// Starts the browser in ORLOK_CHROME on a page, gives what `code` returns and how long opening took.
 fn visit(bin: str, html: str, code: str) -> (str, u64) needs { World } fails { Fail, std.sys.IoError } {
+    visit_after(bin, html, [], code)?
+}
+
+/// Like `visit`, but runs `steps` as commands before `code`.
+fn visit_after(bin: str, html: str, steps: Vec<Vec<str>>, code: str) -> (str, u64) needs { World } fails { Fail, std.sys.IoError } {
     let tmp = std.r#test.TempDir.new()?
     let root = tmp.path()
     let dir = "$root/b"
-    let got = try look_at(bin, dir, html, code)
+    let got = try look_at(bin, dir, html, steps, code)
     // Chrome may still be writing its last files.
     for _ in 0..100 {
         if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
@@ -172,7 +177,7 @@ fn visit(bin: str, html: str, code: str) -> (str, u64) needs { World } fails { F
     got?
 }
 
-fn look_at(bin: str, dir: str, html: str, code: str) -> (str, u64) needs { World } fails { Fail } {
+fn look_at(bin: str, dir: str, html: str, steps: Vec<Vec<str>>, code: str) -> (str, u64) needs { World } fails { Fail } {
     let c = start(bin, dir)?
     defer Chrome.hang_up(move c)
     // A file, because Chrome keeps data: pages from fetching local addresses.
@@ -180,10 +185,14 @@ fn look_at(bin: str, dir: str, html: str, code: str) -> (str, u64) needs { World
     let began = std.sys.Clock.now()
     let opened = try open(mut c, "$dir/page.html", "", [], dir)
     let took = std.sys.Clock.now() - began
+    let acted = try {
+        for s in steps { act_attached(mut c, parse(s)?, "1280x800", dir)? }
+    }
     let said = try c.eval(code)
     let notes = c.notes.len()
     let _ = try c.call("Browser.close", "{}")
     opened?
+    acted?
     if notes > 0 { fail Fail { msg: c.notes[0].clone() } }
     (said?.as_str() ?? "", took)
 }
@@ -210,6 +219,53 @@ test "browser: fields are named by all their labels" {
             let html = "<label for=a>Mail</label><label for=a>Address</label><input id=a><label>Agree <input type=checkbox></label><button>Go</button>"
             let (said, _) = visit(bin, html, "(()=>{$EYES return [...document.querySelectorAll('input,button')].map(e=>names(e).join('+')).join('|')})()")?
             assert said == "Mail+Address|Agree|Go"
+        }
+    }
+}
+
+const DRAG_PAGE: str = r##"<style>div{width:120px;height:60px;margin:20px}</style>
+<div id=a draggable=true>Dragme</div><div id=z>Dropzone</div><div id=m>Mouse</div><input type=range id=r aria-label=Slider><b>Edge</b>
+<script>const log=[],add=s=>log.includes(s)||log.push(s);
+a.ondragstart=e=>{e.dataTransfer.setData("text/plain","hi");e.dataTransfer.setData("app/mine","own");add("start")};
+a.ondragend=e=>add("end");
+z.ondragover=e=>{e.preventDefault();add("over")};
+z.ondrop=async e=>{e.preventDefault();const d=e.dataTransfer,f=[...d.files];add(["drop",d.getData("text/plain"),d.getData("app/mine")].join(":"));for(const x of f)add((await x.text()).trim())};
+m.onmousedown=()=>add("down");onmouseup=()=>add("up");
+</script>"##
+
+test "browser: drag carries the page's own data to the drop, and the mouse works after it" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("ORLOK_CHROME") is .Some(bin) {
+            let (said, _) = visit_after(bin, DRAG_PAGE, [["drag", "Dragme", "Dropzone"], ["click", "Mouse"]], "log.join()")?
+            assert said == "start,over,drop:hi:own,end,down,up"
+        }
+    }
+}
+
+test "browser: drag moves a slider with the mouse" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("ORLOK_CHROME") is .Some(bin) {
+            let (said, _) = visit_after(bin, DRAG_PAGE, [["drag", "Slider", "Edge"]], "r.value+log.join()")?
+            assert said == "100up"
+        }
+    }
+}
+
+test "browser: drop brings files and data from outside" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("ORLOK_CHROME") is .Some(bin) {
+            let tmp = std.r#test.TempDir.new()?
+            let root = tmp.path()
+            let wrote = try std.sys.write_text("$root/a,b.txt", "inside")
+            let got: Option<(str, u64)> = try visit_after(bin, DRAG_PAGE, [["drop", "Dropzone", "--path", "$root/a,b.txt", "--data", "text/plain=x=y", "--data", "app/mine=z"]], "new Promise(r=>setTimeout(()=>r(log.join()),100))")
+            let refused: Option<(str, u64)> = try visit_after(bin, DRAG_PAGE, [["drop", "Mouse", "--data", "text/plain=x"]], "''")
+            let missing: Option<(str, u64)> = try visit_after(bin, DRAG_PAGE, [["drop", "Dropzone", "--path", "$root/none"]], "''")
+            std.r#test.TempDir.close(move tmp)?
+            wrote?
+            let .Some((said, _)) = got else { fail Fail { msg: "could not drop" } }
+            assert said == "over,drop:x=y:z,inside"
+            assert refused is .None
+            assert missing is .None
         }
     }
 }
