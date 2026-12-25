@@ -7,16 +7,6 @@ fn home(name: str) -> str needs { std.sys.Env } fails { Fail } {
     "$h/.cache/orlok/$name"
 }
 
-/// Port and address Chrome wrote down when it started, if any.
-fn door(dir: str) -> Option<(u16, str)> needs { std.sys.Fs } {
-    let note = try { std.sys.Fs.read_text("$dir/profile/DevToolsActivePort")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
-    let lines = note.lines()
-    if lines.len() < 2 { return .None }
-    let port = std.num.parse_u64(lines[0]) ?? 0
-    if port == 0 || port > 65535 { return .None }
-    .Some((port.to_u16(), lines[1].clone()))
-}
-
 fn there(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
 }
@@ -48,35 +38,44 @@ fn find_browser() -> str needs { std.sys.Fs, std.sys.Env } fails { Fail } {
 }
 
 fn start(bin: str, dir: str) -> Chrome needs { World } fails { Fail } {
-    start_browser(bin, dir, false, "1280x800")?
+    start_browser(bin, dir, false, "1280x800", "")?
 }
 
 /// `size` is for the tab Chrome starts with, which the first `open` uses.
-fn start_browser(bin: str, dir: str, headed: bool, size: str) -> Chrome needs { World } fails { Fail } {
+/// `profile` is a folder to keep cookies in, or "" for one that is deleted on `close`.
+fn start_browser(bin: str, dir: str, headed: bool, size: str, profile: str) -> Chrome needs { World } fails { Fail } {
+    if profile.is_empty() { return launch(bin, dir, headed, size, "$dir/profile")? }
+    let path = profile_path(dir, profile)?
+    let lock = claim(path)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let c = launch(bin, dir, headed, size, path)?
+    let _ = try std.sys.Fs.truncate(lock, 0)
+    let _ = try std.sys.Fs.write_at(lock, 0, std.bytes.of_str("${pid_of(dir)}"))
+    move c
+}
+
+fn launch(bin: str, dir: str, headed: bool, size: str, profile: str) -> Chrome needs { World } fails { Fail } {
     let log = "$dir/chrome.log"
     let args: Vec<str> = []
     if !headed {
         args.push("--headless")
         args.push("--window-size=${size.replace("x", ",")}")
     }
-    for f in ["--remote-debugging-port=0", "--user-data-dir=$dir/profile", "--no-first-run", "--no-default-browser-check", "--disable-background-networking", "--disable-sync", "--disable-extensions", "--disable-component-update", "--disable-default-apps", "--disable-breakpad", "--allow-pre-commit-input", "--mute-audio", "--hide-scrollbars", "--password-store=basic", "--use-mock-keychain"] {
+    for f in ["--remote-debugging-port=0", "--user-data-dir=$profile", "--no-first-run", "--no-default-browser-check", "--disable-background-networking", "--disable-sync", "--disable-extensions", "--disable-component-update", "--disable-default-apps", "--disable-breakpad", "--allow-pre-commit-input", "--mute-audio", "--hide-scrollbars", "--password-store=basic", "--use-mock-keychain"] {
         args.push(f.clone())
     }
     if std.sys.Env.var("ORLOK_NO_SANDBOX") is .Some(_) { args.push("--no-sandbox") }
     args.push("about:blank")
     let dead = false
     try {
-        // The profile holds cookies: nobody else on the machine gets to read it.
-        std.sys.Fs.make_dir_all(std.path.parent(dir) ?? dir)?
-        if there(dir) { std.sys.Fs.remove_tree(dir)? }
-        std.sys.Fs.create_dir_mode(dir, 448u32)?
-        std.sys.Fs.make_dir_all("$dir/downloads")?
+        fresh_dir(dir)?
+        if profile != "$dir/profile" { std.sys.write_text("$dir/kept", profile)? }
         let child = std.sys.spawn_io(std.sys.Command { args: move args, ..std.sys.command(bin) }, std.sys.SpawnOptions {
             stdin: .Null, stdout: .Null, stderr: .File { path: log.clone() }, own_group: false, reset_sigpipe: true, detached: true,
         })?
         // A browser that quits at once (no sandbox, missing library) should not cost the full wait.
         let by = std.sys.Clock.now() + PATIENCE
-        while door(dir) is .None && !dead && std.sys.Clock.now() < by {
+        while read_door("$profile/DevToolsActivePort") is .None && !dead && std.sys.Clock.now() < by {
             dead = match (try std.sys.IoChild.try_wait(mut child)) { .Ok(.Some(_)) => true, _ => false }
             std.sys.Clock.sleep(std.time.millis(5))
         }
@@ -87,6 +86,7 @@ fn start_browser(bin: str, dir: str, headed: bool, size: str) -> Chrome needs { 
                 std.sys.IoChild.abort(move child)
             }
         }
+        if !dead && read_door("$profile/DevToolsActivePort") is .Some(d) { std.sys.write_text("$dir/door", "${d.0}\n${d.1}")? }
     } catch { std.sys.IoError { .. } => fail Fail { msg: "could not start $bin" } }
     let until = std.sys.Clock.now() + PATIENCE
     while !dead && std.sys.Clock.now() < until {
@@ -100,6 +100,8 @@ fn start_browser(bin: str, dir: str, headed: bool, size: str) -> Chrome needs { 
         }
         std.sys.Clock.sleep(std.time.millis(5))
     }
+    // Left running, it would hold on to the profile.
+    if !dead && running(pid_of(dir)) { let _ = try std.sys.Process.kill(pid_of(dir), 15i32) }
     fail Fail { msg: "Chrome did not start; its log is $log (in containers, set ORLOK_NO_SANDBOX=1)" }
 }
 
@@ -119,9 +121,14 @@ fn attach(mut c: Chrome, target: str) needs { Wire } fails { Fail } {
     enable_async(mut c)?
 }
 
-/// Quits the browser of `dir` and deletes its files, except finished downloads when `keep_downloads`.
+fn say_download(dir: str, file: str) needs { std.sys.Fs, std.sys.Stdio } {
+    say(if borrowed(dir) is .Some(_) { "downloaded $file to that browser's own folder" } else { "downloaded $dir/downloads/$file" })
+}
+
+/// Ends the session of `dir` and deletes its files, except finished downloads when `keep_downloads`.
+/// Quits its browser only if Orlok started it, and leaves a --profile folder alone.
 fn shut(dir: str, keep_downloads: bool) needs { World } fails { Fail } {
-    let d = door(dir)
+    let d: Option<(u16, str)> = if borrowed(dir) is .Some(_) { .None } else { own_door(dir) }
     stop_daemon(dir)
     if d is .Some(info) {
         if (try Chrome.dial(info.0, info.1)) is .Ok(c) {
@@ -155,6 +162,16 @@ fn shut(dir: str, keep_downloads: bool) needs { World } fails { Fail } {
 fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
     let cmd = ask.words[0].clone()
     let dir = home(ask.name)?
+    if cmd == "attach" {
+        attach_to(dir, ask.words[1])?
+        return 0u8
+    }
+    if !ask.profile.is_empty() {
+        if cmd != "open" { fail Fail { msg: "--profile goes with open" } }
+        if answers(door(dir)) && kept(dir) != profile_path(dir, ask.profile)? {
+            fail Fail { msg: "a browser is already open here without that profile; run orlok close first, or add --name for a separate one" }
+        }
+    }
     // The daemon does not switch a page to phone mode, only `open_new` does.
     let turns_phone = ask.phone && (load_str_map("$dir/emulate.json").get("mobile") ?? "") != "1"
     // Ultra-fast path: proxy to the persistent Unix-socket daemon BEFORE touching any files on disk.
@@ -217,7 +234,7 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
             flush_net_log(dir, c.net_log)
             flush_sites(mut c, dir)
             save_str_map("$dir/requests.json", c.requests)?
-            for dl in c.downloads { say("downloaded $dir/downloads/$dl") }
+            for dl in c.downloads { say_download(dir, dl) }
             for n in c.notes { std.sys.Stdio.eprintln(n) }
             if !there("$dir/orlok.sock") { spawn_daemon(dir, info.0, c.page, had[1]) }
             return 0u8
@@ -229,8 +246,9 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
         .None => .None,
     }
     let c = if move live is .Some(c) { move c } else {
+        if borrowed(dir) is .Some(b) { fail Fail { msg: "the Chrome on port ${b.0} is gone; end this session with: orlok close" } }
         if cmd != "open" { fail Fail { msg: NOTHING_OPEN } }
-        let fresh = start_browser(find_browser()?, dir, ask.headed, if ask.size.is_empty() { "1280x800" } else { ask.size.clone() })?
+        let fresh = start_browser(find_browser()?, dir, ask.headed, if ask.size.is_empty() { "1280x800" } else { ask.size.clone() }, ask.profile)?
         // Someone may be using a visible window by hand, so only hidden ones close by themselves.
         if !ask.headed { spawn_watcher(dir) }
         move fresh
@@ -271,7 +289,8 @@ fn prep_active(mut c: Chrome, dir: str, one_shot_header: str) needs { World } fa
     // Requests that the last connection saw start can still fail on this one.
     c.requests = load_str_map("$dir/requests.json")
     enable_async(mut c)?
-    let _ = c.post("Browser.setDownloadBehavior", "{\"behavior\":\"allow\",\"downloadPath\":${quote("$dir/downloads")},\"eventsEnabled\":true}")?
+    // That setting is for the whole browser, so one that someone else uses keeps its own.
+    if borrowed(dir) is .None { let _ = c.post("Browser.setDownloadBehavior", "{\"behavior\":\"allow\",\"downloadPath\":${quote("$dir/downloads")},\"eventsEnabled\":true}")? }
     apply_headers(mut c, dir, one_shot_header)?
     apply_emulation(mut c, dir)?
     apply_routes(mut c, dir)?
@@ -533,7 +552,7 @@ fn open_new(mut c: Chrome, to: str, size: str, had: Vec<str>, dir: str, one_shot
     }
     c.blank = ""
     if id.is_empty() { id = text_of(c.call("Target.createTarget", "{\"url\":\"about:blank\",\"width\":$w,\"height\":$h}")?, "targetId") }
-    if old { let _ = try c.call("Target.closeTarget", "{\"targetId\":${quote(had[0])}}") }
+    if old && borrowed(dir) is .None { let _ = try c.call("Target.closeTarget", "{\"targetId\":${quote(had[0])}}") }
     try { std.sys.write_text("$dir/tab", "$id $want")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write in $dir" } }
     // A new tab starts with nothing held.
     let _ = try std.sys.Fs.remove("$dir/held")

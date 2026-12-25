@@ -83,9 +83,13 @@ fn Chrome.over(move fd: std.os.Fd) -> Chrome needs { std.sys.Net, std.sys.Poll }
     move c
 }
 
-fn Chrome.dial(port: u16, path: str) -> Chrome needs { Wire } fails { Fail } {
+fn Chrome.reach(port: u16) -> Chrome needs { Wire } fails { Fail } {
     let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port }
-    let c = Chrome.over(try { std.sys.Net.connect(addr, .None)? } catch { std.sys.IoError { .. } => fail Fail { msg: "Chrome is not answering" } })?
+    Chrome.over(try { std.sys.Net.connect(addr, .None)? } catch { std.sys.IoError { .. } => fail Fail { msg: "Chrome is not answering" } })?
+}
+
+fn Chrome.dial(port: u16, path: str) -> Chrome needs { Wire } fails { Fail } {
+    let c = Chrome.reach(port)?
     errdefer Chrome.hang_up(move c)
     let key = std.enc.base64_str(random(16), .Standard)
     let hello = "GET $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: $key\r\nSec-WebSocket-Version: 13\r\n\r\n"

@@ -2,7 +2,7 @@ namespace orlok
 
 /// Minutes without a command before Chrome closes by itself, unless ORLOK_IDLE says otherwise.
 const IDLE_MINUTES: u64 = 15
-const NOTHING_OPEN: str = "nothing is open (Chrome closes when it goes unused); start with: orlok open URL"
+const NOTHING_OPEN: str = "nothing is open (sessions end when they go unused); start with: orlok open URL"
 
 fn pid_of(dir: str) -> u64 needs { std.sys.Fs } {
     std.num.parse_u64(try { std.sys.Fs.read_text("$dir/pid")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "0" }) ?? 0
@@ -44,9 +44,10 @@ fn spawn_watcher(dir: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std
 
 /// Waits until the browser `pid` of `dir` has gone unused for `idle_ms`, then closes it.
 /// Ends early when that browser is gone or another one took its place.
+/// A `pid` of 0 stands for a browser Orlok did not start: the session ends and that browser stays.
 fn watch(dir: str, pid: u64, idle_ms: u64) needs { World } fails { Fail } {
     let nap = if idle_ms < 60000 { idle_ms / 4 + 1 } else { 15000 }
-    while pid_of(dir) == pid && running(pid) {
+    while if pid == 0 { borrowed(dir) is .Some(_) } else { pid_of(dir) == pid && running(pid) } {
         let used = std.num.parse_u64(try { std.sys.Fs.read_text("$dir/used")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }) ?? std.sys.Clock.now()
         if std.sys.Clock.now() >= used + idle_ms * MS {
             shut(dir, true)?

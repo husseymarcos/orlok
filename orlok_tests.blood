@@ -32,7 +32,7 @@ test "options" {
 }
 
 test "bad options are refused" {
-    let all: Vec<Vec<str>> = [["--size", "9"], ["--scale", "4"], ["--nth", "0"], ["--name", "../x"], ["--nope", ""], ["see", "--shot"]]
+    let all: Vec<Vec<str>> = [["--size", "9"], ["--scale", "4"], ["--nth", "0"], ["--name", "../x"], ["--nope", ""], ["see", "--shot"], ["open", "a.b", "--profile", ""]]
     for bad in all {
         assert (try parse(bad)).is_err()
     }
@@ -786,5 +786,131 @@ test "browser: failed requests are shown with their address" {
         assert logs.split("gone.png").len() == 2
         assert net.contains("GET FAILED (net::ERR_FILE_NOT_FOUND) file://$dir/gone.png")
         assert net.contains("POST FAILED (net::ERR_UNSAFE_PORT) http://127.0.0.1:1/api")
+    }
+}
+
+/// Quits the browsers in `dirs`, so that the folder they are in can go.
+fn tidy(root: str, dirs: Vec<str>) needs { World } {
+    for d in dirs { let _ = try shut("$root/$d", false) }
+}
+
+/// Whether the browser Orlok started in `dir` still runs with its files in place.
+fn unharmed(dir: str) -> bool needs { World } {
+    running(pid_of(dir)) && answers(own_door(dir)) && there("$dir/profile")
+}
+
+/// Every way a session attached to the browser of `theirs` can end. Gives the first that harmed it, or "".
+fn harm(theirs: str, mine: str) -> str needs { World } fails { Fail, std.sys.IoError } {
+    let .Some(at) = own_door(theirs) else { return "no browser" }
+    let (_, id, _) = borrow(mine, "${at.0}")?
+    if id.is_empty() { return "no tab" }
+    if (try borrow(mine, "${at.0}")).is_ok() { return "attached twice" }
+    shut(mine, false)?
+    if there(mine) || !unharmed(theirs) { return "close" }
+    let _ = borrow(mine, "${at.0}")?
+    touch(mine, 0)
+    watch(mine, 0, 1)?
+    if there(mine) || !unharmed(theirs) { return "automatic close" }
+    let _ = borrow(mine, "${at.0}")?
+    std.sys.write_text("$mine/attached", "")?
+    shut(mine, false)?
+    if there(mine) || !unharmed(theirs) { return "damaged note" }
+    if (try borrow(mine, "1")).is_ok() || there(mine) { return "wrong port" }
+    ""
+}
+
+test "browser: no end of an attached session quits that browser" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("ORLOK_CHROME") is .Some(bin) {
+            let tmp = std.r#test.TempDir.new()?
+            let root = tmp.path()
+            if (try start(bin, "$root/theirs")) is .Ok(c) { Chrome.hang_up(move c) }
+            let got: Option<str> = try harm("$root/theirs", "$root/mine")
+            tidy(root, ["mine", "theirs"])
+            std.r#test.TempDir.close(move tmp)?
+            assert (got ?? "an error") == ""
+        }
+    }
+}
+
+fn open_kept(bin: str, dir: str, profile: str) needs { World } fails { Fail } {
+    Chrome.hang_up(move start_browser(bin, dir, false, "1280x800", profile)?)
+}
+
+fn call_once(dir: str, method: str, params: str) -> std.json.Value needs { World } fails { Fail } {
+    let .Some(at) = own_door(dir) else { fail Fail { msg: "no browser in $dir" } }
+    let c = Chrome.dial(at.0, at.1)?
+    defer Chrome.hang_up(move c)
+    c.call(method, params)?
+}
+
+/// Whether the cookie set at the start of `keep` is there.
+fn logged_in(dir: str) -> bool needs { World } fails { Fail } {
+    call_once(dir, "Storage.getCookies", "{}")?.encode().contains("orlok-login")
+}
+
+/// Every way a session with the profile `p` can end. Gives the first that lost the login, or "".
+fn keep(bin: str, root: str, p: str) -> str needs { World } fails { Fail, std.sys.IoError } {
+    let a = "$root/s/a"
+    let b = "$root/s/b"
+    open_kept(bin, a, p)?
+    let _ = call_once(a, "Storage.setCookies", "{\"cookies\":[{\"name\":\"orlok-login\",\"value\":\"1\",\"url\":\"http://a.test\",\"expires\":4000000000}]}")?
+    let second = match try open_kept(bin, b, p) { .Ok(_) => "", .Err(e) => e.msg.clone() }
+    if !second.contains("already in use") || there(b) || !answers(own_door(a)) { return "two at once: $second" }
+    shut(a, false)?
+    if there(a) || !there("$p/Default") { return "close" }
+
+    open_kept(bin, b, p)?
+    if !logged_in(b)? { return "login after close" }
+    touch(b, 0)
+    watch(b, pid_of(b), 1)?
+    if there(b) || !there("$p/Default") { return "automatic close" }
+
+    open_kept(bin, a, p)?
+    if !logged_in(a)? { return "login after automatic close" }
+    let pid = pid_of(a)
+    let _ = try std.sys.Process.kill(pid, 9i32)
+    for _ in 0..200 { if running(pid) { std.sys.Clock.sleep(std.time.millis(10)) } }
+    // Another session has the profile now: ending the crashed one must not touch it.
+    open_kept(bin, b, p)?
+    shut(a, false)?
+    if there(a) || !answers(own_door(b)) { return "crash" }
+    if !logged_in(b)? { return "login after a crash" }
+    shut(b, false)?
+
+    if (try open_kept("/bin/false", a, p)).is_ok() { return "opened without a browser" }
+    shut(a, false)?
+    if !there("$p/Default") { return "failed open" }
+    open_kept(bin, a, p)?
+    if !logged_in(a)? { return "login after a failed open" }
+    ""
+}
+
+test "browser: a profile keeps its login however the session ends" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("ORLOK_CHROME") is .Some(bin) {
+            let tmp = std.r#test.TempDir.new()?
+            let root = tmp.path()
+            let got: Option<str> = try keep(bin, root, "$root/p")
+            tidy(root, ["s/a", "s/b"])
+            std.r#test.TempDir.close(move tmp)?
+            assert (got ?? "an error") == ""
+        }
+    }
+}
+
+test "a profile can't be where Orlok deletes files" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let _ = try std.sys.Fs.make_dir_all("$root/s/a")
+        let linked = (try std.sys.Fs.symlink("$root/s/a", "$root/link")).is_ok()
+        let all: Vec<bool> = []
+        for p in ["$root/s", "$root/s/a", "$root/s/a/profile", "$root/x/../s/b", "$root/link"] { all.push((try profile_path("$root/s/a", p)).is_err()) }
+        let fine = (try profile_path("$root/s/a", "$root/sessions/p")).is_ok()
+        std.r#test.TempDir.close(move tmp)?
+        assert linked
+        for refused in all { assert refused }
+        assert fine
     }
 }

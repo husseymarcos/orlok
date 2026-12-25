@@ -97,7 +97,7 @@ fn absolutize_args(args: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
             i = i + 1
             continue
         }
-        if !after_dd && (a == "--shot" || a == "--size" || a == "--el" || a == "--frame" || a == "--header" || a == "--body" || a == "--type" || a == "--name" || a == "--scale" || a == "--nth" || a == "--timeout" || a == "--status" || a == "--path" || a == "--data") {
+        if !after_dd && (a == "--shot" || a == "--size" || a == "--el" || a == "--frame" || a == "--header" || a == "--body" || a == "--type" || a == "--name" || a == "--scale" || a == "--nth" || a == "--timeout" || a == "--status" || a == "--profile" || a == "--path" || a == "--data") {
             out.push(a.clone())
             i = i + 1
             if i < args.len() {
@@ -327,7 +327,7 @@ fn handle_client(mut c: Chrome, client: std.os.Fd, dim: str, dir: str) -> bool n
             } else {
                 act_attached(mut c, ask, dim, dir)?
             }
-            for dl in c.downloads { say("downloaded $dir/downloads/$dl") }
+            for dl in c.downloads { say_download(dir, dl) }
             c.downloads = []
             for n in c.notes { std.sys.Stdio.eprintln(n) }
             c.notes = []
