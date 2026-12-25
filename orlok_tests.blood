@@ -456,23 +456,23 @@ fn click_away(bin: str, dir: str, rel: str) -> (u64, u64, str, str) needs { Worl
     (seen[0], seen[1], told, now)
 }
 
+@tag("browser")
 test "browser: a click tells which tab it opened and can follow it" {
     provide { std.sys.Host } {
-        if std.sys.Env.var("ORLOK_CHROME") is .Some(bin) {
-            for rel in ["noopener", "opener"] {
-                let tmp = std.r#test.TempDir.new()?
-                let root = tmp.path()
-                let dir = "$root/b"
-                let got = try click_away(bin, dir, rel)
-                let _ = try shut(dir, false)
-                std.r#test.TempDir.close(move tmp)?
-                let (stay, terms, told, now) = got?
-                assert stay == 0
-                assert terms == 1
-                assert told.starts_with("opened tab ")
-                assert told.ends_with("/two.html")
-                assert now == "Two 900x700"
-            }
+        let bin = browser()
+        for rel in ["noopener", "opener"] {
+            let tmp = std.r#test.TempDir.new()?
+            let root = tmp.path()
+            let dir = "$root/b"
+            let got = try click_away(bin, dir, rel)
+            let _ = try shut(dir, false)
+            std.r#test.TempDir.close(move tmp)?
+            let (stay, terms, told, now) = got?
+            assert stay == 0
+            assert terms == 1
+            assert told.starts_with("opened tab ")
+            assert told.ends_with("/two.html")
+            assert now == "Two 900x700"
         }
     }
 }
