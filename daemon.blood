@@ -211,6 +211,7 @@ fn serve(dir: str, port: u16, tid: str, dim: str) needs { World } fails { Fail }
     let sock = "$dir/orlok.sock"
     let c = Chrome.dial(port, "/devtools/page/$tid")?
     defer Chrome.hang_up(move c)
+    c.page = tid.clone()
     prep_active(mut c, dir, "")?
     let tools = kit()
     let _ = c.post("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quote(tools)}}")?
@@ -273,6 +274,9 @@ fn handle_client(mut c: Chrome, client: std.os.Fd, dim: str, dir: str) -> bool n
         let _ = try send_pkt(client, 88u8, [0u8])
         return false
     }
+    // Tabs opened before this command are not its doing, and another process may have told about them.
+    let _ = try drain_chrome(mut c)
+    c.opened = []
     let code = 0u8
     let keep = true
     provide { SockStdio(client) } {
