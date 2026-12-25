@@ -1,42 +1,23 @@
 namespace orlok
 
 fn hover_at_async(mut c: Chrome, hit: std.json.Value) needs { std.sys.Net, std.sys.Random } fails { Fail } {
-    let x = num_of(hit, "x") + c.frame_x
-    let y = num_of(hit, "y") + c.frame_y
-    c.act("Input.dispatchMouseEvent", "{\"x\":$x,\"y\":$y,\"type\":\"mouseMoved\"}")?
+    c.mouse("mouseMoved", num_of(hit, "x") + c.frame_x, num_of(hit, "y") + c.frame_y, "", 0)?
 }
 
-fn hover_at(mut c: Chrome, hit: std.json.Value) needs { Wire } fails { Fail } {
-    let x = num_of(hit, "x") + c.frame_x
-    let y = num_of(hit, "y") + c.frame_y
-    let _ = c.call("Input.dispatchMouseEvent", "{\"x\":$x,\"y\":$y,\"type\":\"mouseMoved\"}")?
-}
-
-fn dblclick_at(mut c: Chrome, hit: std.json.Value) needs { Wire } fails { Fail } {
-    let x = num_of(hit, "x") + c.frame_x
-    let y = num_of(hit, "y") + c.frame_y
-    let ids: Vec<u64> = [
-        c.post("Input.dispatchMouseEvent", "{\"x\":$x,\"y\":$y,\"type\":\"mouseMoved\"}")?,
-        c.post("Input.dispatchMouseEvent", "{\"x\":$x,\"y\":$y,\"type\":\"mousePressed\",\"button\":\"left\",\"clickCount\":1}")?,
-        c.post("Input.dispatchMouseEvent", "{\"x\":$x,\"y\":$y,\"type\":\"mouseReleased\",\"button\":\"left\",\"clickCount\":1}")?,
-        c.post("Input.dispatchMouseEvent", "{\"x\":$x,\"y\":$y,\"type\":\"mousePressed\",\"button\":\"left\",\"clickCount\":2}")?,
-        c.post("Input.dispatchMouseEvent", "{\"x\":$x,\"y\":$y,\"type\":\"mouseReleased\",\"button\":\"left\",\"clickCount\":2}")?,
-    ]
-    c.finish(ids)?
-}
-
-fn rightclick_at(mut c: Chrome, hit: std.json.Value) needs { Wire } fails { Fail } {
-    let x = num_of(hit, "x") + c.frame_x
-    let y = num_of(hit, "y") + c.frame_y
-    let ids: Vec<u64> = [
-        c.post("Input.dispatchMouseEvent", "{\"x\":$x,\"y\":$y,\"type\":\"mouseMoved\"}")?,
-        c.post("Input.dispatchMouseEvent", "{\"x\":$x,\"y\":$y,\"type\":\"mousePressed\",\"button\":\"right\",\"clickCount\":1}")?,
-        c.post("Input.dispatchMouseEvent", "{\"x\":$x,\"y\":$y,\"type\":\"mouseReleased\",\"button\":\"right\",\"clickCount\":1}")?,
-    ]
-    c.finish(ids)?
-}
+/// Remembers in `window.__orlok_drag` whether the page starts a drag and takes a drop.
+const DRAG_WATCH: str = "(()=>{const d=window.__orlok_drag={};addEventListener('dragstart',e=>d.start=e,{once:true,capture:true});addEventListener('drop',()=>d.drop=true,{once:true,capture:true})})()"
 
 fn drag_between(mut c: Chrome, src: std.json.Value, dst: std.json.Value) needs { Wire } fails { Fail } {
+    let _ = c.eval(DRAG_WATCH)?
+    c.drag_data = ""
+    let _ = c.call("Input.setInterceptDrags", "{\"enabled\":true}")?
+    let done = try drag_mouse(mut c, src, dst)
+    // Left on, it would swallow the drags of someone using a --headed window.
+    let _ = try c.call("Input.setInterceptDrags", "{\"enabled\":false}")
+    done?
+}
+
+fn drag_mouse(mut c: Chrome, src: std.json.Value, dst: std.json.Value) needs { Wire } fails { Fail } {
     let x1 = num_of(src, "x") + c.frame_x
     let y1 = num_of(src, "y") + c.frame_y
     let x2 = num_of(dst, "x") + c.frame_x
@@ -45,16 +26,76 @@ fn drag_between(mut c: Chrome, src: std.json.Value, dst: std.json.Value) needs {
         c.post("Input.dispatchMouseEvent", "{\"x\":$x1,\"y\":$y1,\"type\":\"mouseMoved\"}")?,
         c.post("Input.dispatchMouseEvent", "{\"x\":$x1,\"y\":$y1,\"type\":\"mousePressed\",\"button\":\"left\",\"clickCount\":1,\"buttons\":1}")?,
     ]
-    let steps = 5u64
-    for i in 1..steps {
-        let t = i.to_f64() / steps.to_f64()
-        let mx = x1 + (x2 - x1) * t
-        let my = y1 + (y2 - y1) * t
-        ids.push(c.post("Input.dispatchMouseEvent", "{\"x\":$mx,\"y\":$my,\"type\":\"mouseMoved\",\"buttons\":1}")?)
+    for p in path_between(x1, y1, x2, y2) {
+        ids.push(c.post("Input.dispatchMouseEvent", "{\"x\":${p.0},\"y\":${p.1},\"type\":\"mouseMoved\",\"button\":\"left\",\"buttons\":1}")?)
     }
-    ids.push(c.post("Input.dispatchMouseEvent", "{\"x\":$x2,\"y\":$y2,\"type\":\"mouseMoved\",\"buttons\":1}")?)
-    ids.push(c.post("Input.dispatchMouseEvent", "{\"x\":$x2,\"y\":$y2,\"type\":\"mouseReleased\",\"button\":\"left\",\"clickCount\":1}")?)
     c.finish(ids)?
+    // Once the page starts an HTML5 drag, Chrome ignores the mouse and wants drag events instead.
+    if c.eval("(d=>!!d?.start&&!d.start.defaultPrevented)(window.__orlok_drag)")?.as_bool() ?? false {
+        let until = std.sys.Clock.now() + PATIENCE / 5
+        while c.drag_data.is_empty() {
+            let .Some(m) = c.next(until)? else { break }
+            if m.get_view("id") is .None { c.note(m)? }
+        }
+    }
+    if c.drag_data.is_empty() {
+        let _ = c.call("Input.dispatchMouseEvent", "{\"x\":$x2,\"y\":$y2,\"type\":\"mouseReleased\",\"button\":\"left\",\"clickCount\":1}")?
+        return
+    }
+    let data = c.drag_data.clone()
+    if !drop_data(mut c, data, x1, y1, x2, y2)? { c.notes.push("${text_of(dst, "name")} did not accept the drop") }
+}
+
+fn path_between(x1: f64, y1: f64, x2: f64, y2: f64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    for i in 1..5 {
+        let t = i.to_f64() / 5.0
+        out.push((x1 + (x2 - x1) * t, y1 + (y2 - y1) * t))
+    }
+    out.push((x2, y2))
+    move out
+}
+
+/// Carries `data` (CDP `DragData`) from one point to another and drops it. False means the page refused it.
+fn drop_data(mut c: Chrome, data: str, x1: f64, y1: f64, x2: f64, y2: f64) -> bool needs { Wire } fails { Fail } {
+    let _ = c.call("Input.dispatchDragEvent", "{\"type\":\"dragEnter\",\"x\":$x1,\"y\":$y1,\"data\":$data}")?
+    for p in path_between(x1, y1, x2, y2) {
+        let _ = c.call("Input.dispatchDragEvent", "{\"type\":\"dragOver\",\"x\":${p.0},\"y\":${p.1},\"data\":$data}")?
+    }
+    let _ = c.call("Input.dispatchDragEvent", "{\"type\":\"drop\",\"x\":$x2,\"y\":$y2,\"data\":$data}")?
+    // A page that is already gone took the drop.
+    let took = try { c.eval("window.__orlok_drag?!!window.__orlok_drag.drop:true")? } catch { Fail { .. } => std.json.Value.Null }
+    took.as_bool() ?? true
+}
+
+/// Drops files and text on an element as if they came from another program.
+fn do_drop(mut c: Chrome, target: str, paths: Vec<str>, data: Vec<str>, nth: u64) needs { World } fails { Fail } {
+    if paths.is_empty() && data.is_empty() { fail Fail { msg: "nothing to drop; add --path FILE or --data TYPE=VALUE" } }
+    let files = ""
+    for p in paths {
+        if !there(p) { fail Fail { msg: "file not found: $p" } }
+        let abs = try { std.sys.Fs.resolve(p)? } catch { std.sys.IoError { .. } => fail Fail { msg: "file not found: $p" } }
+        if !files.is_empty() { files = "$files," }
+        files = "$files${quote(abs)}"
+    }
+    let items = ""
+    for d in data {
+        let parts = d.split("=")
+        if parts.len() < 2 || !parts[0].contains("/") { fail Fail { msg: "--data can't be $d; try text/plain=hello" } }
+        let value = d[parts[0].len() + 1..d.len()]
+        if !items.is_empty() { items = "$items," }
+        items = "$items{\"mimeType\":${quote(parts[0])},\"data\":${quote(value)}}"
+    }
+    let hit = find(mut c, target, false, "", nth, false)?
+    let name = text_of(hit, "name")
+    let x = num_of(hit, "x") + c.frame_x
+    let y = num_of(hit, "y") + c.frame_y
+    let _ = c.eval(DRAG_WATCH)?
+    if !drop_data(mut c, "{\"items\":[$items],\"files\":[$files],\"dragOperationsMask\":1}", x, y, x, y)? {
+        fail Fail { msg: "$name did not accept the drop" }
+    }
+    c.settle()?
+    say("dropped ${paths.len() + data.len()} item(s) on $name")
 }
 
 fn do_scroll(mut c: Chrome, target: str) needs { World } fails { Fail } {
@@ -80,7 +121,7 @@ fn do_check(mut c: Chrome, target: str, want: bool, nth: u64) needs { World } fa
     let cur = dig(hit, "checked").as_bool() ?? false
     let name = text_of(hit, "name")
     if cur != want {
-        press_at(mut c, hit)?
+        press_at_async(mut c, hit)?
         c.settle()?
     }
     let verb = if want { "checked" } else { "unchecked" }
@@ -98,7 +139,7 @@ fn do_select(mut c: Chrome, field: str, option: str, nth: u64) needs { World } f
 }
 
 fn do_upload(mut c: Chrome, field: str, files_arg: str, nth: u64) needs { World } fails { Fail } {
-    let js = "(q,nth)=>{${EYES}let hits=[];if(q.startsWith('css='))hits=[...document.querySelectorAll(q.slice(4))];else{const all=[...document.querySelectorAll('input[type=file]')];const low=s=>flat(s).toLowerCase(),want=low(q);hits=all.filter(e=>names(e).some(n=>low(n)===want));if(!hits.length)hits=all.filter(e=>names(e).some(n=>low(n).includes(want)));if(!hits.length&&all.length===1&&(want===''||want==='file'))hits=all}const el=nth?hits[nth-1]:hits[0];if(!el)return null;window.__orlok_up=el;return names(el)[0]||el.name||'file'}"
+    let js = "(q,nth)=>{${EYES}let hits=[];if(q.startsWith('css='))hits=deep(q.slice(4));else{const all=deep('input[type=file]');const low=s=>flat(s).toLowerCase(),want=low(q);hits=all.filter(e=>names(e).some(n=>low(n)===want));if(!hits.length)hits=all.filter(e=>names(e).some(n=>low(n).includes(want)));if(!hits.length&&all.length===1&&(want===''||want==='file'))hits=all}const el=nth?hits[nth-1]:hits[0];if(!el)return null;window.__orlok_up=el;return names(el)[0]||el.name||'file'}"
     let found = c.eval("($js)(${quote(field)},$nth)")?
     if found is std.json.Value.Null { fail Fail { msg: "can't find file input \"$field\"" } }
     let name = found.as_str() ?? "file"
@@ -124,15 +165,38 @@ fn do_upload(mut c: Chrome, field: str, files_arg: str, nth: u64) needs { World 
     say("uploaded ${paths.len()} file(s) to $name")
 }
 
-/// Key name, Windows key code, code, and the text it types.
-fn key_info(k: str) -> Option<(u64, str, str)> {
+/// The characters of a US keyboard without and with Shift, and the code and Windows key code of each key.
+const PLAIN: str = "`1234567890-=[]\\;',./"
+const SHIFTED: str = "~!@#$%^&*()_+{}|:\"<>?"
+const SIGN_CODES: str = "Backquote Digit1 Digit2 Digit3 Digit4 Digit5 Digit6 Digit7 Digit8 Digit9 Digit0 Minus Equal BracketLeft BracketRight Backslash Semicolon Quote Comma Period Slash"
+const SIGN_KEYS: str = "192 49 50 51 52 53 54 55 56 57 48 189 187 219 221 220 186 222 188 190 191"
+
+fn spot(row: str, b: u8) -> Option<u64> {
+    for i in 0..row.len() { if row.byte(i) == b { return .Some(i) } }
+    .None
+}
+
+/// The key `k` gives while Shift is down.
+fn shifted(k: str) -> str {
+    if k.len() != 1 { return k.clone() }
+    let b = k.byte(0)
+    if b >= 97 && b <= 122 { return std.text.from_utf8_slice([b - 32u8]) ?? k.clone() }
+    let .Some(i) = spot(PLAIN, b) else { return k.clone() }
+    std.text.from_utf8_slice([SHIFTED.byte(i)]) ?? k.clone()
+}
+
+/// Windows key code, code, key name, and the text it types.
+fn key_info(k: str) -> Option<(u64, str, str, str)> {
     let known: Vec<(str, u64, str, str)> = [
         ("Enter", 13, "Enter", "\r"),
         ("Escape", 27, "Escape", ""),
         ("Tab", 9, "Tab", ""),
         ("Backspace", 8, "Backspace", ""),
         ("Delete", 46, "Delete", ""),
-        ("Space", 32, "Space", " "),
+        ("Shift", 16, "ShiftLeft", ""),
+        ("Control", 17, "ControlLeft", ""),
+        ("Alt", 18, "AltLeft", ""),
+        ("Meta", 91, "MetaLeft", ""),
         ("ArrowUp", 38, "ArrowUp", ""),
         ("ArrowDown", 40, "ArrowDown", ""),
         ("ArrowLeft", 37, "ArrowLeft", ""),
@@ -147,23 +211,26 @@ fn key_info(k: str) -> Option<(u64, str, str)> {
         ("F9", 120, "F9", ""), ("F10", 121, "F10", ""), ("F11", 122, "F11", ""), ("F12", 123, "F12", ""),
     ]
     for e in known {
-        if e.0 == k { return .Some((e.1, e.2.clone(), e.3.clone())) }
+        if e.0 == k { return .Some((e.1, e.2.clone(), k.clone(), e.3.clone())) }
     }
+    if k == "Space" || k == " " { return .Some((32, "Space", " ", " ")) }
+    if k == "Ctrl" { return key_info("Control") }
+    if k == "Cmd" || k == "Command" { return key_info("Meta") }
     // Single ASCII character (e.g. "a" in "Control+a" or "K" in "Meta+Shift+K").
     if k.len() == 1 {
         let b = k.byte(0)
         if b >= 97 && b <= 122 {
             let up = (b - 32u8).to_u64()
             let ch = std.text.from_utf8_slice([b - 32u8]) ?? k.clone()
-            return .Some((up, "Key$ch", k.clone()))
+            return .Some((up, "Key$ch", k.clone(), k.clone()))
         }
         if b >= 65 && b <= 90 {
-            return .Some((b.to_u64(), "Key$k", k.clone()))
+            return .Some((b.to_u64(), "Key$k", k.clone(), k.clone()))
         }
-        if b >= 48 && b <= 57 {
-            return .Some((b.to_u64(), "Digit$k", k.clone()))
+        let plain = spot(PLAIN, b)
+        if (if plain is .None { spot(SHIFTED, b) } else { plain }) is .Some(i) {
+            return .Some((std.num.parse_u64(SIGN_KEYS.split(" ")[i]) ?? 0, SIGN_CODES.split(" ")[i].clone(), k.clone(), k.clone()))
         }
-        return .Some((b.to_u64(), k.clone(), k.clone()))
     }
     .None
 }
@@ -187,46 +254,6 @@ fn press_key_async(mut c: Chrome, spec: str) needs { std.sys.Net, std.sys.Random
         }
         i = i + 1
     }
-    let .Some(key) = key_info(main_key) else { fail Fail { msg: "don't know the key $main_key; try Enter, Escape, Tab, ArrowDown, or Control+a" } }
-    let vk = key.0
-    let code = quote(key.1)
-    let kname = quote(main_key)
-    let raw_text = if (mods & 6) != 0 { "" } else { key.2.clone() }
-    let text = quote(raw_text)
-    let kind = if raw_text.is_empty() { "rawKeyDown" } else { "keyDown" }
-    c.act("Input.dispatchKeyEvent", "{\"type\":\"$kind\",\"key\":$kname,\"code\":$code,\"windowsVirtualKeyCode\":$vk,\"modifiers\":$mods,\"text\":$text}")?
-    c.act("Input.dispatchKeyEvent", "{\"type\":\"keyUp\",\"key\":$kname,\"code\":$code,\"windowsVirtualKeyCode\":$vk,\"modifiers\":$mods}")?
-}
-
-/// Supports chords like `Control+a`, `Meta+Shift+k`, `Shift+Tab`, `Alt+ArrowLeft`.
-fn press_key(mut c: Chrome, spec: str) needs { Wire } fails { Fail } {
-    let parts = spec.split("+")
-    let mods = 0u64
-    let main_key = ""
-    let i = 0u64
-    while i < parts.len() {
-        let p = parts[i].clone()
-        if i + 1 < parts.len() {
-            if p == "Alt" { mods = mods | 1 }
-            else if p == "Control" || p == "Ctrl" { mods = mods | 2 }
-            else if p == "Meta" || p == "Cmd" || p == "Command" { mods = mods | 4 }
-            else if p == "Shift" { mods = mods | 8 }
-            else { fail Fail { msg: "unknown modifier $p in $spec (use Control, Alt, Meta, Shift)" } }
-        } else {
-            main_key = move p
-        }
-        i = i + 1
-    }
-    let .Some(key) = key_info(main_key) else { fail Fail { msg: "don't know the key $main_key; try Enter, Escape, Tab, ArrowDown, or Control+a" } }
-    let vk = key.0
-    let code = quote(key.1)
-    let kname = quote(main_key)
-    let raw_text = if (mods & 6) != 0 { "" } else { key.2.clone() }
-    let text = quote(raw_text)
-    let kind = if raw_text.is_empty() { "rawKeyDown" } else { "keyDown" }
-    let ids: Vec<u64> = [
-        c.post("Input.dispatchKeyEvent", "{\"type\":\"$kind\",\"key\":$kname,\"code\":$code,\"windowsVirtualKeyCode\":$vk,\"modifiers\":$mods,\"text\":$text}")?,
-        c.post("Input.dispatchKeyEvent", "{\"type\":\"keyUp\",\"key\":$kname,\"code\":$code,\"windowsVirtualKeyCode\":$vk,\"modifiers\":$mods}")?,
-    ]
-    c.finish(ids)?
+    c.key(true, main_key, mods)?
+    c.key(false, main_key, mods)?
 }

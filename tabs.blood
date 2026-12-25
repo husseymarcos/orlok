@@ -40,8 +40,69 @@ fn page_targets(mut c: Chrome) -> Vec<(str, str, str)> needs { Wire } fails { Fa
 fn save_tab(dir: str, id: str, dim: str) needs { std.sys.Fs } fails { Fail } {
     let d = if dim.is_empty() { "1280x800" } else { dim.clone() }
     save_size(dir, id, d)?
-    // Switching tabs clears any saved iframe selection.
+    // Switching tabs clears any saved iframe selection, and what was held.
     let _ = try std.sys.Fs.remove("$dir/frame")
+    let _ = try std.sys.Fs.remove("$dir/held")
+}
+
+/// Prints the tabs the page opened, numbered as in `tabs`. Commands whose output is data say it on stderr.
+fn tell_opened(mut c: Chrome, aloud: bool) needs { World } fails { Fail } {
+    let opened = std.mem.replace(mut c.opened, [])
+    let pages = page_targets(mut c)?
+    for o in opened {
+        // A tab that already closed again is not in the list.
+        for i in 0..pages.len() {
+            if pages[i].0 != o.0 { continue }
+            let now = pages[i].1.clone()
+            let url = if (now.is_empty() || now == "about:blank") && !o.1.is_empty() { o.1.clone() } else { move now }
+            let line = "opened tab ${i + 1}  $url"
+            if aloud { say(line) } else { c.notes.push(move line) }
+        }
+    }
+}
+
+/// Moves `c`, and the commands after this one, to the last tab the page opened.
+fn follow_opened(mut c: Chrome, dim: str, dir: str, paint: bool) needs { World } fails { Fail } {
+    let until = std.sys.Clock.now() + PATIENCE / 2
+    while c.opened.is_empty() {
+        let .Some(m) = c.next(until)? else { fail Fail { msg: "no new tab opened, so there is nothing to follow" } }
+        if m.get_view("id") is .None { c.note(m)? }
+    }
+    let (id, asked) = c.opened[c.opened.len() - 1].clone()
+    let .Some(info) = door(dir) else { fail Fail { msg: NOTHING_OPEN } }
+    let next = Chrome.dial(info.0, "/devtools/page/$id")?
+    // From here on `c` is the new tab and `next` the one we leave.
+    std.mem.swap(mut c, mut next)
+    defer Chrome.hang_up(move next)
+    flush_logs(dir, next.logs)
+    flush_net_log(dir, next.net_log)
+    c.page = id.clone()
+    c.downloads = std.mem.replace(mut next.downloads, [])
+    stop_daemon(dir)
+    // An earlier line of the same batch may have resized the window.
+    let had = open_tab(dir)
+    let size = if had.len() == 2 { had[1].clone() } else { dim.clone() }
+    save_tab(dir, id, size)?
+    // Tabs opened by a page get Chrome's default size, not the one in use. The window comes before
+    // the emulated screen, which would otherwise keep Chrome from resizing it.
+    let emulated = there("$dir/emulate.json")
+    if emulated { resize(mut c, dir, size)? }
+    prep_active(mut c, dir, "")?
+    if !emulated { resize(mut c, dir, size)? }
+    c.notes = std.mem.replace(mut next.notes, [])
+    // A new tab is an empty, finished page until its address answers.
+    let by = std.sys.Clock.now() + PATIENCE
+    while !asked.is_empty() && asked != "about:blank" && std.sys.Clock.now() < by {
+        let at = try { c.eval("location.href")? } catch { Fail { .. } => std.json.Value.Null }
+        if (at.as_str() ?? "about:blank") != "about:blank" { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+        if std.sys.Clock.now() >= by { c.notes.push("the new tab is still empty after 10 seconds; it asked for $asked") }
+    }
+    if paint { c.settle()? } else { c.settle_fast()? }
+    let pages = page_targets(mut c)?
+    for i in 0..pages.len() {
+        if pages[i].0 == id { say("now on tab ${i + 1}  ${c.page_url}  ${c.page_title}") }
+    }
 }
 
 /// Handles `tab new [URL]`, `tab close [N]`, and `tab N`.
@@ -114,7 +175,7 @@ fn enter_frame(mut c: Chrome, sel: str) needs { Wire } fails { Fail } {
         c.frame_y = 0.0
         return
     }
-    let js = "(q=>{const fs=[...document.querySelectorAll('iframe,frame')];let el=null;if(q.startsWith('css='))el=document.querySelector(q.slice(4));else if(/^\\d+$/.test(q))el=fs[+q-1]||null;else{const l=q.toLowerCase();el=fs.find(f=>(f.name||'').toLowerCase()===l||(f.id||'').toLowerCase()===l||(f.title||'').toLowerCase()===l)||fs.find(f=>((f.name||'')+' '+(f.title||'')+' '+(f.src||'')).toLowerCase().includes(l))||null}if(!el)return null;const r=el.getBoundingClientRect();window.__orlok_f=el;return{x:r.x,y:r.y}})(${quote(sel)})"
+    let js = "(q=>{const fs=[...document.querySelectorAll('iframe,frame')];let el=null;if(q.startsWith('css='))el=document.querySelector(q.slice(4));else if(/^\\d+$/.test(q))el=fs[+q-1]||null;else{const l=q.toLowerCase();el=fs.find(f=>(f.name||'').toLowerCase()===l||(f.id||'').toLowerCase()===l||(f.title||'').toLowerCase()===l)||fs.find(f=>((f.name||'')+' '+(f.title||'')+' '+(f.src||'')).toLowerCase().includes(l))||null}if(!el)return null;const r=el.getBoundingClientRect();window.__orlok_f=el;return{x:r.x+el.clientLeft,y:r.y+el.clientTop}})(${quote(sel)})"
     let rect = c.eval_top(js)?
     if rect is std.json.Value.Null {
         fail Fail { msg: "can't find iframe \"$sel\"" }

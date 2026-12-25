@@ -66,16 +66,18 @@ fn handle_storage(mut c: Chrome, ask: Ask) needs { World } fails { Fail } {
     }
 }
 
-/// Playwright-compatible `storageState` JSON save/load (cookies + current origin localStorage).
-fn handle_state(mut c: Chrome, ask: Ask) needs { World } fails { Fail } {
+const READ_STORAGE: str = "JSON.stringify(Object.entries(localStorage).map(([name,value])=>({name,value})))"
+
+/// Playwright-compatible `storageState` JSON save/load (cookies + localStorage of every site).
+fn handle_state(mut c: Chrome, ask: Ask, dir: str) needs { World } fails { Fail } {
     if ask.words.len() != 3 { fail Fail { msg: "usage: orlok state save|load FILE.json" } }
     let sub = ask.words[1].clone()
     let file = ask.words[2].clone()
     if sub == "save" {
         let cr = c.call("Network.getAllCookies", "{}")?
         let cookies_json = dig(cr, "cookies").encode()
-        let origin_json = c.eval("JSON.stringify({origin:location.origin,localStorage:Object.entries(localStorage).map(([name,value])=>({name,value}))})")?.as_str() ?? "{\"origin\":\"\",\"localStorage\":[]}"
-        let out = "{\"cookies\":$cookies_json,\"origins\":[$origin_json]}\n"
+        let origins = read_origins(mut c, dir)?
+        let out = "{\"cookies\":$cookies_json,\"origins\":[${std.text.join(origins, ",")}]}\n"
         try { save(file, std.bytes.of_str(out))? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write $file" } }
         say("saved state to $file")
         return
@@ -90,30 +92,55 @@ fn handle_state(mut c: Chrome, ask: Ask) needs { World } fails { Fail } {
             let _ = try c.call("Network.setCookie", ck.encode())
             n_ck = n_ck + 1
         }
-        let cur_origin = c.eval_top("location.origin")?.as_str() ?? ""
-        let origins = dig(doc, "origins")
-        let n_ls = 0u64
-        let oi = 0u64
-        while true {
-            let .Some(orig) = at_index(origins, oi) else { break }
-            if text_of(orig, "origin") == cur_origin {
-                let ls = dig(orig, "localStorage")
-                let li = 0u64
-                while true {
-                    let .Some(item) = at_index(ls, li) else { break }
-                    let k = quote(text_of(item, "name"))
-                    let v = quote(text_of(item, "value"))
-                    let _ = c.eval_top("localStorage.setItem($k,$v)")?
-                    n_ls = n_ls + 1
-                    li = li + 1
-                }
-            }
-            oi = oi + 1
-        }
-        say("loaded $n_ck cookie(s) and $n_ls storage item(s) from $file")
+        let (n_ls, sites) = write_origins(mut c, dig(doc, "origins"), dir)?
+        say("loaded $n_ck cookie(s) and $n_ls storage item(s) for $sites site(s) from $file")
         return
     }
     fail Fail { msg: "usage: orlok state save|load FILE.json" }
+}
+
+/// One `origins` entry for each visited site that has something in localStorage.
+fn read_origins(mut c: Chrome, dir: str) -> Vec<str> needs { World } fails { Fail } {
+    let (b, id) = blank_tab(dir)?
+    defer close_blank(move b, id)
+    // Tabs open right now, in case no daemon has been watching them.
+    for t in page_targets(mut b)? { c.saw(t.1) }
+    drain_chrome(mut c)?
+    flush_sites(mut c, dir)
+    let here = c.eval_top("location.origin")?.as_str() ?? ""
+    let out: Vec<str> = []
+    for site in load_sites(dir) {
+        let got = try { if site == here { c.eval_top(READ_STORAGE)? } else { eval_at(mut b, site, READ_STORAGE)? } } catch {
+            Fail { msg } => { c.notes.push("could not save the storage of $site: $msg"); continue }
+        }
+        let items = got.as_str() ?? "[]"
+        if items != "[]" { out.push("{\"origin\":${quote(site)},\"localStorage\":$items}") }
+    }
+    move out
+}
+
+/// Stores the items of every site at once, before any of its pages can run. Gives how many items and sites.
+fn write_origins(mut c: Chrome, origins: std.json.Value, dir: str) -> (u64, u64) needs { World } fails { Fail } {
+    let items = 0u64
+    let sites = 0u64
+    if at_index(origins, 0) is .None { return (items, sites) }
+    let (b, id) = blank_tab(dir)?
+    defer close_blank(move b, id)
+    let here = c.eval_top("location.origin")?.as_str() ?? ""
+    let i = 0u64
+    while at_index(origins, i) is .Some(entry) {
+        i = i + 1
+        let site = text_of(entry, "origin")
+        let code = "(l=>{for(const i of l)localStorage.setItem(i.name,i.value);return l.length})(${dig(entry, "localStorage").encode()}||[])"
+        let n = try { if site == here { c.eval_top(code)? } else { eval_at(mut b, site, code)? } } catch {
+            Fail { msg } => { c.notes.push("could not load the storage of $site: $msg"); continue }
+        }
+        items = items + (n.as_f64() ?? 0.0).to_u64()
+        sites = sites + 1
+        c.saw(site)
+    }
+    flush_sites(mut c, dir)
+    (items, sites)
 }
 
 /// Persisted extra HTTP headers (`$dir/headers.json`) and one-shot `--header`.
@@ -326,6 +353,20 @@ fn handle_console(ask: Ask, dir: str) needs { World } fails { Fail } {
         say("cleared console log")
         return
     }
+    let level = if ask.words.len() == 2 { ask.words[1].clone() } else { "" }
+    if !level.is_empty() && level != "error" && level != "warning" { fail Fail { msg: "console takes error, warning or clear, not $level" } }
     let text = try { std.sys.Fs.read_text("$dir/console.log")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
-    if text.is_empty() { say("(no console messages)") } else { say(text.trim()) }
+    let shown = if level.is_empty() { move text } else { only_level(text, level) }
+    if !shown.is_empty() { say(shown.trim()) } else if level.is_empty() { say("(no console messages)") } else { say("(no console ${level}s)") }
+}
+
+/// The messages of one level, with their indented later lines. A failed `console.assert` is an error, as in Chrome.
+fn only_level(text: str, level: str) -> str {
+    let out = ""
+    let keep = false
+    for l in text.split("\n") {
+        if !l.starts_with("  ") { keep = l.starts_with("[$level] ") || (level == "error" && l.starts_with("[assert] ")) }
+        if keep { out = "$out$l\n" }
+    }
+    move out
 }
