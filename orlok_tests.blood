@@ -819,17 +819,17 @@ fn harm(theirs: str, mine: str) -> str needs { World } fails { Fail, std.sys.IoE
     ""
 }
 
+@tag("browser")
 test "browser: no end of an attached session quits that browser" {
     provide { std.sys.Host } {
-        if std.sys.Env.var("ORLOK_CHROME") is .Some(bin) {
-            let tmp = std.r#test.TempDir.new()?
-            let root = tmp.path()
-            if (try start(bin, "$root/theirs")) is .Ok(c) { Chrome.hang_up(move c) }
-            let got: Option<str> = try harm("$root/theirs", "$root/mine")
-            tidy(root, ["mine", "theirs"])
-            std.r#test.TempDir.close(move tmp)?
-            assert (got ?? "an error") == ""
-        }
+        let bin = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        if (try start(bin, "$root/theirs")) is .Ok(c) { Chrome.hang_up(move c) }
+        let got: Option<str> = try harm("$root/theirs", "$root/mine")
+        tidy(root, ["mine", "theirs"])
+        std.r#test.TempDir.close(move tmp)?
+        assert (got ?? "an error") == ""
     }
 }
 
@@ -886,16 +886,16 @@ fn keep(bin: str, root: str, p: str) -> str needs { World } fails { Fail, std.sy
     ""
 }
 
+@tag("browser")
 test "browser: a profile keeps its login however the session ends" {
     provide { std.sys.Host } {
-        if std.sys.Env.var("ORLOK_CHROME") is .Some(bin) {
-            let tmp = std.r#test.TempDir.new()?
-            let root = tmp.path()
-            let got: Option<str> = try keep(bin, root, "$root/p")
-            tidy(root, ["s/a", "s/b"])
-            std.r#test.TempDir.close(move tmp)?
-            assert (got ?? "an error") == ""
-        }
+        let bin = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let got: Option<str> = try keep(bin, root, "$root/p")
+        tidy(root, ["s/a", "s/b"])
+        std.r#test.TempDir.close(move tmp)?
+        assert (got ?? "an error") == ""
     }
 }
 
