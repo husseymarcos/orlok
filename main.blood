@@ -33,14 +33,14 @@ inspect & capture:
   shot FILE.png       save a screenshot (.jpg works too; --el TEXT captures one element)
   pdf FILE.pdf        save the page as a PDF
   downloads           list downloaded files
-  console [clear]     print or clear captured console messages
+  console [error|warning|clear] print console messages, or only one level, or clear them
   network [clear]     print or clear captured network requests
   eval CODE           run JavaScript in the page and print the result
 
 state, emulation & interception:
   cookies [set|clear] list, set, or clear browser cookies
   storage [get|set|clear] read or write localStorage (--session for sessionStorage)
-  state save|load F   save or load Playwright-compatible storageState JSON
+  state save|load F   save or load cookies and localStorage of every site (Playwright storageState JSON)
   header [K V|clear]  persist extra HTTP headers
   emulate MODE [VAL]  dark|light|print|screen|offline|online|phone|geo|tz|ua|reset
   route [add|clear]   mock or abort matching requests (--abort, --status, --body, --type)
@@ -58,6 +58,7 @@ options:
   --scale N           pixels per point in screenshots, 1 to 3 (default 1)
   --nth N             use match N when several share the same text
   --append            append to existing field text instead of replacing (with type)
+  --follow            go to the tab this opens (with click, dblclick or press)
   --frame SEL         run this command inside iframe SEL
   --session           use sessionStorage instead of localStorage (with storage)
   --header K:V        add a one-shot HTTP header
@@ -91,6 +92,7 @@ struct Ask {
     full: bool = false,
     headed: bool = false,
     append: bool = false,
+    follow: bool = false,
     session: bool = false,
     gone: bool = false,
     url_wait: bool = false,
@@ -115,6 +117,8 @@ fn parse(args: Vec<str>) -> Ask fails { Fail } {
             ask.headed = true
         } else if a == "--append" {
             ask.append = true
+        } else if a == "--follow" {
+            ask.follow = true
         } else if a == "--session" {
             ask.session = true
         } else if a == "--gone" {
