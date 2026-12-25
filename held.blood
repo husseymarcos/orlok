@@ -1,0 +1,162 @@
+namespace orlok
+
+/// What stays pressed, and where the pointer is, between commands.
+struct Held {
+    /// The pointer in the top page, in CSS pixels. Negative until something moves it.
+    x: f64 = -1.0,
+    y: f64 = -1.0,
+    /// Mouse buttons as in `MouseEvent.buttons`: 1 left, 2 right, 4 middle.
+    buttons: u64 = 0,
+    /// Codes of the held keys, such as ShiftLeft.
+    keys: Vec<str> = [],
+}
+
+fn Held.text(h: Held) -> str { "${h.x} ${h.y} ${h.buttons} ${std.text.join(h.keys, " ")}".trim() }
+
+/// Alt 1, Control 2, Meta 4, Shift 8, as Chrome wants them.
+fn Held.mods(h: Held) -> u64 {
+    let mods = 0u64
+    if h.keys.contains("AltLeft") { mods = mods | 1 }
+    if h.keys.contains("ControlLeft") { mods = mods | 2 }
+    if h.keys.contains("MetaLeft") { mods = mods | 4 }
+    if h.keys.contains("ShiftLeft") { mods = mods | 8 }
+    mods
+}
+
+fn read_held(s: str) -> Held {
+    let p = s.split(" ")
+    if p.len() < 3 { return Held {} }
+    let h = Held { x: std.num.parse_f64(p[0]) ?? -1.0, y: std.num.parse_f64(p[1]) ?? -1.0, buttons: std.num.parse_u64(p[2]) ?? 0 }
+    for i in 3..p.len() { h.keys.push(p[i].clone()) }
+    move h
+}
+
+fn load_held(dir: str) -> Held needs { std.sys.Fs } {
+    read_held(try { std.sys.Fs.read_text("$dir/held")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" })
+}
+
+fn save_held(dir: str, h: Held) needs { std.sys.Fs } fails { Fail } {
+    // Not `write_text`: it waits for the disk, which takes longer than most commands.
+    try {
+        let fd = std.sys.Fs.open("$dir/held", .Truncate)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(h.text()))?
+    } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write in $dir" } }
+}
+
+fn button_bit(name: str) -> u64 fails { Fail } {
+    if name == "left" { 1 } else if name == "right" { 2 } else if name == "middle" { 4 } else { fail Fail { msg: "unknown mouse button $name; use left, right or middle" } }
+}
+
+/// Sends one mouse event at a point of the top page, with the held keys and buttons.
+/// `button` is the one that changes; empty for a move.
+fn Chrome.mouse(mut c: Chrome, kind: str, x: f64, y: f64, button: str, clicks: u64) needs { std.sys.Net, std.sys.Random } fails { Fail } {
+    let was = c.held.buttons
+    let named = button.clone()
+    if kind == "mousePressed" {
+        c.held.buttons = was | button_bit(button)?
+    } else if kind == "mouseReleased" {
+        c.held.buttons = was - (was & button_bit(button)?)
+    } else {
+        // Chrome only treats a move as a drag when it names the button.
+        named = if (was & 1) != 0 { "left" } else if (was & 2) != 0 { "right" } else if was != 0 { "middle" } else { "none" }
+    }
+    c.held.x = x
+    c.held.y = y
+    c.act("Input.dispatchMouseEvent", "{\"x\":$x,\"y\":$y,\"type\":\"$kind\",\"button\":\"$named\",\"buttons\":${c.held.buttons},\"clickCount\":$clicks,\"modifiers\":${c.held.mods()}}")?
+}
+
+/// Moves to a point and clicks there `times` times.
+fn Chrome.clicks(mut c: Chrome, hit: std.json.Value, button: str, times: u64) needs { std.sys.Net, std.sys.Random } fails { Fail } {
+    let x = num_of(hit, "x") + c.frame_x
+    let y = num_of(hit, "y") + c.frame_y
+    c.mouse("mouseMoved", x, y, "", 0)?
+    for n in 1..times + 1 {
+        c.mouse("mousePressed", x, y, button, n)?
+        c.mouse("mouseReleased", x, y, button, n)?
+    }
+}
+
+/// Sends one key event with the held modifiers and `extra` ones.
+fn Chrome.key(mut c: Chrome, down: bool, name: str, extra: u64) needs { std.sys.Net, std.sys.Random } fails { Fail } {
+    let mods = c.held.mods() | extra
+    let .Some(key) = key_info(if (mods & 8) != 0 { shifted(name) } else { name.clone() }) else { fail Fail { msg: "don't know the key $name; try Enter, Escape, Tab, ArrowDown, or Control+a" } }
+    let (vk, code, kname, typed) = move key
+    let place = if code.ends_with("Left") && !code.starts_with("Arrow") { ",\"location\":1" } else { "" }
+    let about = "\"key\":${quote(kname)},\"code\":${quote(code)},\"windowsVirtualKeyCode\":$vk$place"
+    if !down {
+        c.act("Input.dispatchKeyEvent", "{\"type\":\"keyUp\",\"modifiers\":$mods,$about}")?
+        return
+    }
+    // Control and Meta make shortcuts, not text.
+    let text = if (mods & 6) != 0 { "" } else { move typed }
+    let kind = if text.is_empty() { "rawKeyDown" } else { "keyDown" }
+    let again = c.held.keys.contains(code)
+    c.act("Input.dispatchKeyEvent", "{\"type\":\"$kind\",\"modifiers\":$mods,\"autoRepeat\":$again,\"text\":${quote(text)},$about}")?
+}
+
+/// Holds or releases one key until another command says otherwise. Like the rest here, `settle` waits for it.
+fn hold_key(mut c: Chrome, down: bool, name: str) needs { std.sys.Net, std.sys.Random } fails { Fail } {
+    let .Some(key) = key_info(name) else { fail Fail { msg: "don't know the key $name; try a, Space, ArrowDown or Shift, one key at a time" } }
+    let code = key.1.clone()
+    // The event of a modifier already counts it when pressed, and no longer when released.
+    let left: Vec<str> = []
+    for k in c.held.keys { if k != code { left.push(k.clone()) } }
+    let modifier = key.0 >= 16 && key.0 <= 18 || key.0 == 91
+    let extra = 0u64
+    if down && modifier { extra = Held { keys: [code.clone()] }.mods() }
+    if !down { c.held.keys = left.clone() }
+    c.key(down, name, extra)?
+    if down {
+        left.push(move code)
+        c.held.keys = move left
+    }
+}
+
+/// Types into whatever has focus, with a key press per character when the keyboard has it.
+fn type_keys(mut c: Chrome, text: str) needs { std.sys.Net, std.sys.Random } fails { Fail } {
+    for ch in text.chars() {
+        let s = if ch == 10 { "Enter" } else { std.text.from_scalar(ch) }
+        if key_info(s) is .Some(_) {
+            c.key(true, s, 0)?
+            c.key(false, s, 0)?
+        } else {
+            c.act("Input.insertText", "{\"text\":${quote(s)}}")?
+        }
+    }
+}
+
+/// A number of CSS pixels typed by the person.
+fn pixels(s: str) -> f64 fails { Fail } {
+    let n = try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => fail Fail { msg: "$s is not a number of pixels" } }
+    // Also refuses NaN and infinity, which Chrome can't read.
+    if !(n > -1000000.0 && n < 1000000.0) { fail Fail { msg: "$s is not a number of pixels" } }
+    n
+}
+
+/// `mousemove`, `mousedown`, `mouseup` and `mousewheel`. Gives what to tell the person.
+fn mouse_command(mut c: Chrome, words: Vec<str>) -> str needs { Wire } fails { Fail } {
+    let cmd = words[0].clone()
+    if cmd == "mousemove" {
+        let x = pixels(words[1])?
+        let y = pixels(words[2])?
+        if x < 0.0 || y < 0.0 { fail Fail { msg: "the pointer can't be at $x $y; 0 0 is the top left corner" } }
+        c.mouse("mouseMoved", x + c.frame_x, y + c.frame_y, "", 0)?
+        return "moved to ${words[1]} ${words[2]}"
+    }
+    if c.held.x < 0.0 { fail Fail { msg: "the pointer is nowhere yet; first run: orlok mousemove X Y, or orlok hover TEXT" } }
+    let x = c.held.x
+    let y = c.held.y
+    if cmd == "mousewheel" {
+        let dx = pixels(words[1])?
+        let dy = pixels(words[2])?
+        c.act("Input.dispatchMouseEvent", "{\"x\":$x,\"y\":$y,\"type\":\"mouseWheel\",\"deltaX\":$dx,\"deltaY\":$dy,\"buttons\":${c.held.buttons},\"modifiers\":${c.held.mods()}}")?
+        // The scroll shows one frame after the page gets the event.
+        c.settle()?
+        return "turned the wheel ${words[1]} ${words[2]}"
+    }
+    let button = if words.len() > 1 { words[1].clone() } else { "left" }
+    let down = cmd == "mousedown"
+    c.mouse(if down { "mousePressed" } else { "mouseReleased" }, x, y, button, 1)?
+    "${if down { "holding" } else { "released" }} the $button button"
+}

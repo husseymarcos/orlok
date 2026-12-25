@@ -66,16 +66,18 @@ fn handle_storage(mut c: Chrome, ask: Ask) needs { World } fails { Fail } {
     }
 }
 
-/// Playwright-compatible `storageState` JSON save/load (cookies + current origin localStorage).
-fn handle_state(mut c: Chrome, ask: Ask) needs { World } fails { Fail } {
+const READ_STORAGE: str = "JSON.stringify(Object.entries(localStorage).map(([name,value])=>({name,value})))"
+
+/// Playwright-compatible `storageState` JSON save/load (cookies + localStorage of every site).
+fn handle_state(mut c: Chrome, ask: Ask, dir: str) needs { World } fails { Fail } {
     if ask.words.len() != 3 { fail Fail { msg: "usage: orlok state save|load FILE.json" } }
     let sub = ask.words[1].clone()
     let file = ask.words[2].clone()
     if sub == "save" {
         let cr = c.call("Network.getAllCookies", "{}")?
         let cookies_json = dig(cr, "cookies").encode()
-        let origin_json = c.eval("JSON.stringify({origin:location.origin,localStorage:Object.entries(localStorage).map(([name,value])=>({name,value}))})")?.as_str() ?? "{\"origin\":\"\",\"localStorage\":[]}"
-        let out = "{\"cookies\":$cookies_json,\"origins\":[$origin_json]}\n"
+        let origins = read_origins(mut c, dir)?
+        let out = "{\"cookies\":$cookies_json,\"origins\":[${std.text.join(origins, ",")}]}\n"
         try { save(file, std.bytes.of_str(out))? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write $file" } }
         say("saved state to $file")
         return
@@ -90,30 +92,55 @@ fn handle_state(mut c: Chrome, ask: Ask) needs { World } fails { Fail } {
             let _ = try c.call("Network.setCookie", ck.encode())
             n_ck = n_ck + 1
         }
-        let cur_origin = c.eval_top("location.origin")?.as_str() ?? ""
-        let origins = dig(doc, "origins")
-        let n_ls = 0u64
-        let oi = 0u64
-        while true {
-            let .Some(orig) = at_index(origins, oi) else { break }
-            if text_of(orig, "origin") == cur_origin {
-                let ls = dig(orig, "localStorage")
-                let li = 0u64
-                while true {
-                    let .Some(item) = at_index(ls, li) else { break }
-                    let k = quote(text_of(item, "name"))
-                    let v = quote(text_of(item, "value"))
-                    let _ = c.eval_top("localStorage.setItem($k,$v)")?
-                    n_ls = n_ls + 1
-                    li = li + 1
-                }
-            }
-            oi = oi + 1
-        }
-        say("loaded $n_ck cookie(s) and $n_ls storage item(s) from $file")
+        let (n_ls, sites) = write_origins(mut c, dig(doc, "origins"), dir)?
+        say("loaded $n_ck cookie(s) and $n_ls storage item(s) for $sites site(s) from $file")
         return
     }
     fail Fail { msg: "usage: orlok state save|load FILE.json" }
+}
+
+/// One `origins` entry for each visited site that has something in localStorage.
+fn read_origins(mut c: Chrome, dir: str) -> Vec<str> needs { World } fails { Fail } {
+    let (b, id) = blank_tab(dir)?
+    defer close_blank(move b, id)
+    // Tabs open right now, in case no daemon has been watching them.
+    for t in page_targets(mut b)? { c.saw(t.1) }
+    drain_chrome(mut c)?
+    flush_sites(mut c, dir)
+    let here = c.eval_top("location.origin")?.as_str() ?? ""
+    let out: Vec<str> = []
+    for site in load_sites(dir) {
+        let got = try { if site == here { c.eval_top(READ_STORAGE)? } else { eval_at(mut b, site, READ_STORAGE)? } } catch {
+            Fail { msg } => { c.notes.push("could not save the storage of $site: $msg"); continue }
+        }
+        let items = got.as_str() ?? "[]"
+        if items != "[]" { out.push("{\"origin\":${quote(site)},\"localStorage\":$items}") }
+    }
+    move out
+}
+
+/// Stores the items of every site at once, before any of its pages can run. Gives how many items and sites.
+fn write_origins(mut c: Chrome, origins: std.json.Value, dir: str) -> (u64, u64) needs { World } fails { Fail } {
+    let items = 0u64
+    let sites = 0u64
+    if at_index(origins, 0) is .None { return (items, sites) }
+    let (b, id) = blank_tab(dir)?
+    defer close_blank(move b, id)
+    let here = c.eval_top("location.origin")?.as_str() ?? ""
+    let i = 0u64
+    while at_index(origins, i) is .Some(entry) {
+        i = i + 1
+        let site = text_of(entry, "origin")
+        let code = "(l=>{for(const i of l)localStorage.setItem(i.name,i.value);return l.length})(${dig(entry, "localStorage").encode()}||[])"
+        let n = try { if site == here { c.eval_top(code)? } else { eval_at(mut b, site, code)? } } catch {
+            Fail { msg } => { c.notes.push("could not load the storage of $site: $msg"); continue }
+        }
+        items = items + (n.as_f64() ?? 0.0).to_u64()
+        sites = sites + 1
+        c.saw(site)
+    }
+    flush_sites(mut c, dir)
+    (items, sites)
 }
 
 /// Persisted extra HTTP headers (`$dir/headers.json`) and one-shot `--header`.
@@ -195,9 +222,6 @@ fn apply_headers(mut c: Chrome, dir: str, one_shot: str) needs { World } fails {
     let _ = c.post("Network.setExtraHTTPHeaders", "{\"headers\":$body}")?
 }
 
-/// What `--phone` says it is: Safari on iOS 26. Sites turn old versions away.
-const PHONE_UA: str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1"
-
 /// Emulation settings persisted in `$dir/emulate.json`.
 fn handle_emulate(mut c: Chrome, ask: Ask, dir: str) needs { World } fails { Fail } {
     let sub = if ask.words.len() > 1 { ask.words[1].clone() } else { "" }
@@ -210,6 +234,14 @@ fn handle_emulate(mut c: Chrome, ask: Ask, dir: str) needs { World } fails { Fai
         let _ = c.call("Emulation.setTouchEmulationEnabled", "{\"enabled\":false}")?
         let _ = c.call("Emulation.setUserAgentOverride", "{\"userAgent\":\"\"}")?
         let _ = c.call("Emulation.setTimezoneOverride", "{\"timezoneId\":\"\"}")?
+        let _ = c.call("Emulation.setLocaleOverride", "{}")?
+        let _ = c.call("Browser.resetPermissions", "{}")?
+        let _ = c.call("Emulation.clearDeviceMetricsOverride", "{}")?
+        let desk = map.get("desk") ?? ""
+        if !desk.is_empty() {
+            resize(mut c, dir, desk)?
+            c.settle()?
+        }
         say("reset emulation")
         return
     }
@@ -229,24 +261,48 @@ fn handle_emulate(mut c: Chrome, ask: Ask, dir: str) needs { World } fails { Fai
         if ask.words.len() != 3 { fail Fail { msg: "usage: orlok emulate ua USER_AGENT" } }
         let _ = map.insert("ua", ask.words[2].clone())
     } else if sub == "phone" {
-        let _ = map.insert("mobile", "1")
-        let _ = map.insert("ua", PHONE_UA.clone())
+        use_device(mut c, dir, "phone", device("phone")?.1)?
+        say("emulating phone")
+        return
+    } else if sub == "reduced-motion" || sub == "forced-colors" || sub == "contrast" {
+        let known: Vec<str> = if sub == "reduced-motion" { ["reduce", "no-preference"] } else if sub == "forced-colors" { ["active", "none"] } else { ["more", "less", "custom", "no-preference"] }
+        let v = if ask.words.len() == 3 { ask.words[2].clone() } else { known[0].clone() }
+        if !known.contains(v) { fail Fail { msg: "usage: orlok emulate $sub ${std.text.join(known, "|")}" } }
+        let _ = map.insert(sub.clone(), move v)
+    } else if sub == "locale" {
+        if ask.words.len() != 3 { fail Fail { msg: "usage: orlok emulate locale es-AR" } }
+        let _ = c.call("Emulation.setLocaleOverride", "{\"locale\":${quote(ask.words[2])}}")?
+        let _ = map.insert("locale", ask.words[2].clone())
+    } else if sub == "permissions" {
+        if ask.words.len() != 3 { fail Fail { msg: "usage: orlok emulate permissions NAME[=granted|denied|prompt],..." } }
+        for one in ask.words[2].split(",") {
+            let p = one.split("=")
+            let name = p[0].trim()
+            let state = if p.len() > 1 { p[1].trim() } else { "granted" }
+            let _ = c.call("Browser.setPermission", permission(name, state))?
+            let _ = map.insert("may $name", move state)
+        }
     } else {
-        fail Fail { msg: "usage: orlok emulate dark|light|print|screen|offline|online|phone|geo LAT,LNG|tz ZONE|ua AGENT|reset" }
+        fail Fail { msg: "usage: orlok emulate dark|light|print|screen|offline|online|phone|geo LAT,LNG|tz ZONE|ua AGENT|reduced-motion|forced-colors|contrast more|locale LOCALE|permissions NAME,...|reset" }
     }
     save_str_map("$dir/emulate.json", map)?
     apply_emulation(mut c, dir)?
     say("emulating $sub")
 }
 
+fn permission(name: str, state: str) -> str { "{\"permission\":{\"name\":${quote(name)}},\"setting\":${quote(state)}}" }
+
 fn apply_emulation(mut c: Chrome, dir: str) needs { World } fails { Fail } {
     let map = load_str_map("$dir/emulate.json")
     if map.is_empty() { return }
     let media = map.get("media") ?? ""
-    let scheme = map.get("scheme") ?? ""
-    if !media.is_empty() || !scheme.is_empty() {
-        let feat = if !scheme.is_empty() { "[{\"name\":\"prefers-color-scheme\",\"value\":${quote(scheme)}}]" } else { "[]" }
-        let _ = c.post("Emulation.setEmulatedMedia", "{\"media\":${quote(media)},\"features\":$feat}")?
+    let feats: Vec<str> = []
+    for (key, feature) in [("scheme", "prefers-color-scheme"), ("reduced-motion", "prefers-reduced-motion"), ("forced-colors", "forced-colors"), ("contrast", "prefers-contrast")] {
+        let v = map.get(key) ?? ""
+        if !v.is_empty() { feats.push("{\"name\":\"$feature\",\"value\":${quote(v)}}") }
+    }
+    if !media.is_empty() || !feats.is_empty() {
+        let _ = c.post("Emulation.setEmulatedMedia", "{\"media\":${quote(media)},\"features\":[${std.text.join(feats, ",")}]}")?
     }
     if (map.get("offline") ?? "") == "1" {
         let _ = c.post("Network.emulateNetworkConditions", "{\"offline\":true,\"latency\":0,\"downloadThroughput\":0,\"uploadThroughput\":0}")?
@@ -265,9 +321,18 @@ fn apply_emulation(mut c: Chrome, dir: str) needs { World } fails { Fail } {
         let _ = c.post("Emulation.setTimezoneOverride", "{\"timezoneId\":${quote(tz)}}")?
     }
     let ua = map.get("ua") ?? ""
-    if !ua.is_empty() {
-        let _ = c.post("Emulation.setUserAgentOverride", "{\"userAgent\":${quote(ua)}}")?
+    let locale = map.get("locale") ?? ""
+    if !locale.is_empty() { let _ = c.post("Emulation.setLocaleOverride", "{\"locale\":${quote(locale)}}")? }
+    if !ua.is_empty() || !locale.is_empty() {
+        // "es-AR" also asks for plain "es", as browsers do.
+        let base = locale.split("-")[0].clone()
+        let lang = if locale.is_empty() { "" } else if base == locale { ",\"acceptLanguage\":${quote(locale)}" } else { ",\"acceptLanguage\":${quote("$locale,$base")}" }
+        let _ = c.post("Emulation.setUserAgentOverride", "{\"userAgent\":${quote(ua)}$lang}")?
     }
+    for e in map.entries() {
+        if e.0.starts_with("may ") { let _ = c.post("Browser.setPermission", permission(e.0.split(" ")[1], e.1))? }
+    }
+    apply_screen(mut c, dir, map)?
     if (map.get("mobile") ?? "") == "1" {
         let _ = c.post("Emulation.setTouchEmulationEnabled", "{\"enabled\":true,\"maxTouchPoints\":5}")?
     }
@@ -288,6 +353,20 @@ fn handle_console(ask: Ask, dir: str) needs { World } fails { Fail } {
         say("cleared console log")
         return
     }
+    let level = if ask.words.len() == 2 { ask.words[1].clone() } else { "" }
+    if !level.is_empty() && level != "error" && level != "warning" { fail Fail { msg: "console takes error, warning or clear, not $level" } }
     let text = try { std.sys.Fs.read_text("$dir/console.log")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
-    if text.is_empty() { say("(no console messages)") } else { say(text.trim()) }
+    let shown = if level.is_empty() { move text } else { only_level(text, level) }
+    if !shown.is_empty() { say(shown.trim()) } else if level.is_empty() { say("(no console messages)") } else { say("(no console ${level}s)") }
+}
+
+/// The messages of one level, with their indented later lines. A failed `console.assert` is an error, as in Chrome.
+fn only_level(text: str, level: str) -> str {
+    let out = ""
+    let keep = false
+    for l in text.split("\n") {
+        if !l.starts_with("  ") { keep = l.starts_with("[$level] ") || (level == "error" && l.starts_with("[assert] ")) }
+        if keep { out = "$out$l\n" }
+    }
+    move out
 }

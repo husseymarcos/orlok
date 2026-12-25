@@ -6,6 +6,7 @@ navigation:
   open URL            open a page (starts Chrome the first time)
   back | forward      go back or forward in history
   reload              reload the current page
+  resize WxH          resize the window without opening the page again
   tabs                list open tabs
   tab N|new|close     switch to tab N, open a new tab, or close a tab
   frame SEL|top       switch into an iframe (css=..., index, or name) or back to top
@@ -16,11 +17,17 @@ interact:
   rightclick TEXT     right-click an element
   hover TEXT          move the pointer over an element
   drag FROM TO        drag FROM onto TO
+  drop TEXT           drop files or data from outside the page (--path, --data)
   type FIELD TEXT     fill in the field with that label or placeholder (--append to keep text)
+  type TEXT           type into whatever has focus, key by key
   select FIELD OPT    choose an option in a <select> dropdown
   check|uncheck TEXT  set a checkbox or radio button on or off
   upload FIELD FILE   upload one or more comma-separated files to a file input
   press KEY           Enter, Escape, Tab, ArrowDown, Control+a, Shift+Tab, ...
+  keydown|keyup KEY   hold a key until keyup, also while clicking (one key: a, Space, Shift, ...)
+  mousemove X Y       move the pointer to a point, in pixels from the top left
+  mousedown|mouseup [BUTTON]  press or release left (default), right or middle at the pointer
+  mousewheel DX DY    turn the wheel over whatever is under the pointer
   scroll TARGET       up, down, top, bottom, or an element to scroll into view
 
 inspect & capture:
@@ -32,16 +39,18 @@ inspect & capture:
   shot FILE.png       save a screenshot (.jpg works too; --el TEXT captures one element)
   pdf FILE.pdf        save the page as a PDF
   downloads           list downloaded files
-  console [clear]     print or clear captured console messages
+  console [error|warning|clear] print console messages, or only one level, or clear them
   network [clear]     print or clear captured network requests
   eval CODE           run JavaScript in the page and print the result
 
 state, emulation & interception:
   cookies [set|clear] list, set, or clear browser cookies
   storage [get|set|clear] read or write localStorage (--session for sessionStorage)
-  state save|load F   save or load Playwright-compatible storageState JSON
+  state save|load F   save or load cookies and localStorage of every site (Playwright storageState JSON)
   header [K V|clear]  persist extra HTTP headers
   emulate MODE [VAL]  dark|light|print|screen|offline|online|phone|geo|tz|ua|reset
+                      reduced-motion, forced-colors, contrast more|less, locale es-AR,
+                      permissions geolocation,camera=denied
   route [add|clear]   mock or abort matching requests (--abort, --status, --body, --type)
   script [add|clear]  run CODE or FILE.js in every page before its own scripts (from the next load)
   clock [MODE]        freeze [TIME], set TIME, advance 30m, or reset the page's date and timers
@@ -51,7 +60,8 @@ state, emulation & interception:
   close               quit Chrome and forget its cookies
 
 options:
-  --phone             emulate a mobile phone (360x740, touch + mobile UA)
+  --phone             emulate a mobile phone (360x740 at 3x, touch + mobile UA; with open)
+  --device NAME       emulate \"iPhone 15\", \"Pixel 8\", \"iPad Air\", ... (with open)
   --size WxH          any other size; the default is 1280x800 (with open)
   --headed            show the browser window (with open)
   --insecure          accept self-signed certificates until close (with open)
@@ -59,12 +69,15 @@ options:
   --shot FILE.png     also save a screenshot after the command
   --el TEXT           capture only this element (with shot / --shot)
   --full              capture the whole page, not just the screen
-  --scale N           pixels per point in screenshots, 1 to 3 (default 1)
+  --scale N           pixels per point in screenshots, 1 to 3 (default: the screen's own)
   --nth N             use match N when several share the same text
   --append            append to existing field text instead of replacing (with type)
+  --follow            go to the tab this opens (with click, dblclick or press)
   --frame SEL         run this command inside iframe SEL
   --session           use sessionStorage instead of localStorage (with storage)
   --header K:V        add a one-shot HTTP header
+  --path FILE         file to drop; repeat for more (with drop)
+  --data TYPE=VALUE   data to drop, such as text/plain=hello; repeat for more (with drop)
   --gone | --url      wait for text to disappear or URL to match (with wait)
   --timeout MS        custom timeout in ms (with wait)
   --abort             abort matching requests (with route add)
@@ -79,6 +92,8 @@ Chrome closes after 15 minutes without a command. ORLOK_IDLE sets the minutes; 0
 
 struct Ask {
     words: Vec<str> = [],
+    paths: Vec<str> = [],
+    data: Vec<str> = [],
     size: str = "",
     shot: str = "",
     el: str = "",
@@ -89,15 +104,17 @@ struct Ask {
     name: str = "main",
     proxy: str = "",
     insecure: bool = false,
-    phone: bool = false,
+    device: str = "",
     full: bool = false,
     headed: bool = false,
     append: bool = false,
+    follow: bool = false,
     session: bool = false,
     gone: bool = false,
     url_wait: bool = false,
     abort: bool = false,
-    scale: u64 = 1,
+    /// 0 keeps the density of the emulated screen.
+    scale: u64 = 0,
     nth: u64 = 0,
     timeout_ms: u64 = 0,
     status: u64 = 0,
@@ -110,7 +127,7 @@ fn parse(args: Vec<str>) -> Ask fails { Fail } {
         let a = args[i].clone()
         if a == "--phone" {
             ask.size = "360x740"
-            ask.phone = true
+            ask.device = "phone"
         } else if a == "--full" {
             ask.full = true
         } else if a == "--headed" {
@@ -119,6 +136,8 @@ fn parse(args: Vec<str>) -> Ask fails { Fail } {
             ask.insecure = true
         } else if a == "--append" {
             ask.append = true
+        } else if a == "--follow" {
+            ask.follow = true
         } else if a == "--session" {
             ask.session = true
         } else if a == "--gone" {
@@ -133,13 +152,16 @@ fn parse(args: Vec<str>) -> Ask fails { Fail } {
                 ask.words.push(args[i].clone())
                 i = i + 1
             }
-        } else if a == "--size" || a == "--shot" || a == "--el" || a == "--frame" || a == "--header" || a == "--body" || a == "--type" || a == "--name" || a == "--scale" || a == "--nth" || a == "--timeout" || a == "--status" || a == "--proxy" {
+        } else if a == "--size" || a == "--shot" || a == "--el" || a == "--frame" || a == "--header" || a == "--body" || a == "--type" || a == "--name" || a == "--device" || a == "--scale" || a == "--nth" || a == "--timeout" || a == "--status" || a == "--path" || a == "--data" || a == "--proxy" {
             i = i + 1
             if i >= args.len() { fail Fail { msg: "$a needs a value" } }
             let v = args[i].clone()
             if a == "--size" {
                 if parse_size(v) is .None { fail Fail { msg: "$v is not a size; try 390x844" } }
                 ask.size = move v
+            } else if a == "--device" {
+                ask.size = device(v)?.1.clone()
+                ask.device = move v
             } else if a == "--shot" {
                 ask.shot = move v
             } else if a == "--el" {
@@ -155,6 +177,10 @@ fn parse(args: Vec<str>) -> Ask fails { Fail } {
             } else if a == "--proxy" {
                 if split_proxy(v) is .None { fail Fail { msg: "--proxy should look like host:8080 or http://user:password@host:8080" } }
                 ask.proxy = move v
+            } else if a == "--path" {
+                ask.paths.push(move v)
+            } else if a == "--data" {
+                ask.data.push(move v)
             } else if a == "--name" {
                 if !good_name(v) { fail Fail { msg: "$v is not a valid name; use letters, digits, - and _" } }
                 ask.name = move v
@@ -242,7 +268,10 @@ fn valid_arity(cmd: str, n: u64) -> bool {
     else if cmd == "header" || cmd == "route" || cmd == "script" || cmd == "clock" { n >= 1 && n <= 3 }
     else if cmd == "storage" || cmd == "auth" { n >= 1 && n <= 4 }
     else if cmd == "cookies" { n >= 1 && n <= 5 }
-    else if cmd == "type" || cmd == "select" || cmd == "drag" || cmd == "upload" || cmd == "state" { n == 3 }
-    else if cmd == "open" || cmd == "click" || cmd == "dblclick" || cmd == "rightclick" || cmd == "hover" || cmd == "check" || cmd == "uncheck" || cmd == "scroll" || cmd == "press" || cmd == "wait" || cmd == "shot" || cmd == "pdf" || cmd == "eval" || cmd == "frame" { n == 2 }
+    else if cmd == "select" || cmd == "drag" || cmd == "upload" || cmd == "state" || cmd == "mousemove" || cmd == "mousewheel" { n == 3 }
+    else if cmd == "type" { n == 2 || n == 3 }
+    else if cmd == "mousedown" || cmd == "mouseup" { n == 1 || n == 2 }
+    else if cmd == "keydown" || cmd == "keyup" { n == 2 }
+    else if cmd == "open" || cmd == "click" || cmd == "dblclick" || cmd == "rightclick" || cmd == "hover" || cmd == "drop" || cmd == "check" || cmd == "uncheck" || cmd == "scroll" || cmd == "press" || cmd == "wait" || cmd == "resize" || cmd == "shot" || cmd == "pdf" || cmd == "eval" || cmd == "frame" { n == 2 }
     else { false }
 }

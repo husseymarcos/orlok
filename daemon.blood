@@ -77,7 +77,7 @@ layer SockStdio(client: std.os.Fd): std.sys.Stdio needs { std.sys.Net } {
 fn absolutize_args(args: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
     let needs_cwd = false
     for a in args {
-        if a == "shot" || a == "--shot" || a == "pdf" || a == "state" || a == "upload" || a == "script" {
+        if a == "shot" || a == "--shot" || a == "pdf" || a == "state" || a == "upload" || a == "--path" || a == "script" {
             needs_cwd = true
             break
         }
@@ -97,12 +97,12 @@ fn absolutize_args(args: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
             i = i + 1
             continue
         }
-        if !after_dd && (a == "--shot" || a == "--size" || a == "--el" || a == "--frame" || a == "--header" || a == "--body" || a == "--type" || a == "--name" || a == "--scale" || a == "--nth" || a == "--timeout" || a == "--status" || a == "--proxy") {
+        if !after_dd && (a == "--shot" || a == "--size" || a == "--el" || a == "--frame" || a == "--header" || a == "--body" || a == "--type" || a == "--name" || a == "--device" || a == "--scale" || a == "--nth" || a == "--timeout" || a == "--status" || a == "--path" || a == "--data" || a == "--proxy") {
             out.push(a.clone())
             i = i + 1
             if i < args.len() {
                 let v = args[i].clone()
-                if a == "--shot" && !v.starts_with("/") { out.push("$cwd/$v") } else { out.push(move v) }
+                if (a == "--shot" || a == "--path") && !v.starts_with("/") { out.push("$cwd/$v") } else { out.push(move v) }
             }
             i = i + 1
             continue
@@ -187,6 +187,15 @@ fn spawn_daemon(dir: str, port: u16, tid: str, dim: str) needs { std.sys.Fs, std
     spawn_self(["_serve", dir.clone(), "$port", tid.clone(), dim.clone()], "$dir/daemon.log")
 }
 
+/// Starts the daemon and waits until it has set up the page and answers.
+/// Emulation belongs to a connection: closing one undoes what another set on the same page. So the
+/// daemon starts after ours is closed, and no other command may connect to the page before it is up.
+fn hand_over(dir: str, port: u16, tid: str, dim: str) needs { World } {
+    spawn_daemon(dir, port, tid, dim)
+    let until = std.sys.Clock.now() + PATIENCE / 2
+    while !there("$dir/orlok.sock") && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(1)) }
+}
+
 /// Runs this same program again in the background.
 fn spawn_self(args: Vec<str>, log: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let exe = try { std.sys.Fs.read_link("/proc/self/exe")? } catch { std.sys.IoError { .. } => {
@@ -214,12 +223,15 @@ fn serve(dir: str, port: u16, tid: str, dim: str) needs { World } fails { Fail }
     let sock = "$dir/orlok.sock"
     let c = Chrome.dial(port, "/devtools/page/$tid")?
     defer Chrome.hang_up(move c)
+    c.page = tid.clone()
     prep_active(mut c, dir, "")?
     let tools = kit()
     let _ = c.post("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quote(tools)}}")?
     // Drain the initial enable responses and install the pre-compiled V8 helper kit.
     let _ = c.eval(tools)?
     c.warm = true
+    let _ = c.post("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quote(STILL)}}")?
+    let _ = c.eval(STILL)?
 
     let _ = try std.sys.Fs.remove(sock)
     let listener = try { std.sys.Unix.listen(sock, 16i32)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not bind $sock" } }
@@ -273,9 +285,14 @@ fn drain_chrome(mut c: Chrome) needs { Wire } fails { Fail } {
 fn handle_client(mut c: Chrome, client: std.os.Fd, dim: str, dir: str) -> bool needs { World } {
     let .Some(args) = read_args(client) else { return true }
     if args.len() == 1 && args[0] == "_quit" {
+        let _ = try drain_chrome(mut c)
+        flush_sites(mut c, dir)
         let _ = try send_pkt(client, 88u8, [0u8])
         return false
     }
+    // Tabs opened before this command are not its doing, and another process may have told about them.
+    let _ = try drain_chrome(mut c)
+    c.opened = []
     let code = 0u8
     let keep = true
     provide { SockStdio(client) } {
@@ -333,5 +350,6 @@ fn handle_client(mut c: Chrome, client: std.os.Fd, dim: str, dir: str) -> bool n
         }
     }
     let _ = try send_pkt(client, 88u8, [code])
+    flush_sites(mut c, dir)
     keep
 }
