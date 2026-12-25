@@ -214,6 +214,61 @@ test "browser: fields are named by all their labels" {
     }
 }
 
+/// Nested open shadow roots, a button named by slotted text, and a dialog around slotted content.
+const SHADOWS: str = r##"<h1>Light</h1><div id=h></div><x-btn>Save <b>draft</b></x-btn><x-dlg><button>Slotted</button></x-dlg><svg width=99 height=20><title>Tip</title><text y=15>Chart</text></svg><script>
+window.log=[];const r=h.attachShadow({mode:"open"});r.innerHTML="<button>Outer</button><div id=n></div>";r.querySelector("button").onclick=()=>log.push("outer");
+const n=r.getElementById("n").attachShadow({mode:"open"});n.innerHTML="<label for=m>Mail</label><input id=m><p>Deep para</p><button class=deep>Nested</button><label>Avatar <input type=file></label><i style='display:none'>Hidden</i>";n.querySelector(".deep").onclick=()=>log.push("nested");
+const put=(name,html)=>customElements.define(name,class extends HTMLElement{constructor(){super();this.attachShadow({mode:"open"}).innerHTML=html}});
+put("x-btn","<button onclick='log.push(\"saved\")'><slot></slot></button>");put("x-dlg","<dialog><h2>Sure?</h2><slot></slot></dialog>");
+</script>"##
+
+fn use_shadows(bin: str, dir: str) -> str needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    let got = try walk_shadows(mut c, dir)
+    let _ = try c.call("Browser.close", "{}")
+    got?
+}
+
+fn walk_shadows(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
+    try { std.sys.write_text("$dir/page.html", SHADOWS)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
+    let _ = open(mut c, "$dir/page.html", "", [], dir)?
+    let look = "(()=>{$EYES$LOOK})()"
+    let first = c.eval(look)?.as_str() ?? ""
+    for q in ["Outer", "Nested", "css=.deep", "Save draft", "Deep para"] {
+        let hit = find(mut c, q, false, "", 0, false)?
+        press_at(mut c, hit)?
+    }
+    fill(mut c, "Mail", "a@b.c", 0, false, false)?
+    do_upload(mut c, "Avatar", "$dir/page.html", 0)?
+    wait_for(mut c, "Deep para", false, false, 1000)?
+    wait_for(mut c, "css=.deep", false, false, 1000)?
+    wait_for(mut c, "Hidden", true, false, 1000)?
+    read_dom(mut c, "css=.deep", false)?
+    let did = c.eval("(()=>{const r=h.shadowRoot.getElementById('n').shadowRoot;return log.join()+' '+r.querySelector('#m').value+' '+r.querySelector('[type=file]').files[0].name})()")?.as_str() ?? ""
+    let read = c.eval("(()=>{${EYES}return flat(words(document.body))})()")?.as_str() ?? ""
+    let _ = c.eval("document.querySelector('x-dlg').shadowRoot.querySelector('dialog').showModal()")?
+    let last = c.eval(look)?.as_str() ?? ""
+    "$first\n--\n$did\n--\n$read\n--\n$last"
+}
+
+test "browser: elements in open shadow roots are found and used" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("ORLOK_CHROME") is .Some(bin) {
+            let tmp = std.r#test.TempDir.new()?
+            let root = tmp.path()
+            let dir = "$root/b"
+            let got = try use_shadows(bin, dir)
+            for _ in 0..100 {
+                if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
+                std.sys.Clock.sleep(std.time.millis(30))
+            }
+            std.r#test.TempDir.close(move tmp)?
+            assert got? == "# Light\n[button] Outer\n[field] Mail\n[button] Nested\n[field] Avatar\n[button] Save draft\n--\nouter,nested,nested,saved a@b.c page.html\n--\nLight Outer Mail Deep para NestedAvatar Save draftChart\n--\n(only the dialog on top)\n# Sure?\n[button] Slotted"
+        }
+    }
+}
+
 /// How long a new tab takes to open `url`.
 fn time_new(bin: str, dir: str, url: str) -> u64 needs { World } fails { Fail } {
     let c = start(bin, dir)?
