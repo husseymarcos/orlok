@@ -486,7 +486,7 @@ test "only events nobody reads are skipped" {
     assert !is_noise(std.bytes.of_str("{"))
 }
 
-/// Clicks a link right after each of five loads and counts the clicks that did not end on the next page.
+/// Clicks a link right after each of 150 loads and counts the clicks that did not end on the next page.
 fn missed_links(bin: str, dir: str) -> u64 needs { World } fails { Fail } {
     let c = start(bin, dir)?
     defer Chrome.hang_up(move c)
@@ -496,7 +496,7 @@ fn missed_links(bin: str, dir: str) -> u64 needs { World } fails { Fail } {
     } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the pages" } }
     let missed = 0u64
     let _ = open(mut c, "$dir/page.html", "", [], dir)?
-    for _ in 0..5 {
+    for _ in 0..150 {
         navigate(mut c, "$dir/page.html", false)?
         let hit = find(mut c, "Next", false, "", 0, false)?
         press_at_async(mut c, hit)?
