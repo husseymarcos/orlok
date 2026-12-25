@@ -97,7 +97,7 @@ fn absolutize_args(args: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
             i = i + 1
             continue
         }
-        if !after_dd && (a == "--shot" || a == "--size" || a == "--el" || a == "--frame" || a == "--header" || a == "--body" || a == "--type" || a == "--name" || a == "--scale" || a == "--nth" || a == "--timeout" || a == "--status") {
+        if !after_dd && (a == "--shot" || a == "--size" || a == "--el" || a == "--frame" || a == "--header" || a == "--body" || a == "--type" || a == "--name" || a == "--device" || a == "--scale" || a == "--nth" || a == "--timeout" || a == "--status") {
             out.push(a.clone())
             i = i + 1
             if i < args.len() {
@@ -182,6 +182,15 @@ fn stop_daemon(dir: str) needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
 /// Spawns the background daemon for `(dir, port, targetId, dim)` asynchronously.
 fn spawn_daemon(dir: str, port: u16, tid: str, dim: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     spawn_self(["_serve", dir.clone(), "$port", tid.clone(), dim.clone()], "$dir/daemon.log")
+}
+
+/// Starts the daemon and waits until it has set up the page and answers.
+/// Emulation belongs to a connection: closing one undoes what another set on the same page. So the
+/// daemon starts after ours is closed, and no other command may connect to the page before it is up.
+fn hand_over(dir: str, port: u16, tid: str, dim: str) needs { World } {
+    spawn_daemon(dir, port, tid, dim)
+    let until = std.sys.Clock.now() + PATIENCE / 2
+    while !there("$dir/orlok.sock") && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(1)) }
 }
 
 /// Runs this same program again in the background.

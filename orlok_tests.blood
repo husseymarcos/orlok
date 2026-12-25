@@ -25,13 +25,16 @@ test "options" {
     assert ask.words.len() == 2
     assert ask.size == "360x740"
     assert ask.shot == "a.png"
+    assert ask.device == "phone"
     assert ask.scale == 2
+    assert parse(["open", "x", "--device", "iphone 15"])?.size == "393x852"
+    assert parse(["open", "x", "--phone", "--size", "400x700"])?.size == "400x700"
     let raw = parse(["type", "Note", "--", "--phone"])?
     assert raw.words[2] == "--phone"
 }
 
 test "bad options are refused" {
-    let all: Vec<Vec<str>> = [["--size", "9"], ["--scale", "4"], ["--nth", "0"], ["--name", "../x"], ["--nope", ""], ["see", "--shot"]]
+    let all: Vec<Vec<str>> = [["--size", "9"], ["--scale", "4"], ["--nth", "0"], ["--name", "../x"], ["--nope", ""], ["--device", "nokia"], ["see", "--shot"]]
     for bad in all {
         assert (try parse(bad)).is_err()
     }
@@ -50,11 +53,13 @@ test "missing answers read as empty" {
     assert text_of(v, "a.x.y") == ""
 }
 
-test "png header dimensions" {
+test "image header dimensions" {
     // 1280 (0x00000500) x 800 (0x00000320)
     let hdr: Vec<u8> = [137u8, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 5, 0, 0, 0, 3, 32]
-    assert png_size(hdr) == .Some((1280u64, 800u64))
-    assert png_size([255u8, 216, 255, 224]) is .None
+    assert image_size(hdr) == .Some((1280u64, 800u64))
+    // The same size in a JPEG, after an unrelated block.
+    assert image_size([255u8, 216, 255, 224, 0, 4, 9, 9, 255, 192, 0, 17, 8, 3, 32, 5, 0, 3]) == .Some((1280u64, 800u64))
+    assert image_size([255u8, 216, 255, 224]) is .None
 }
 
 test "glob matching and batch tokenization" {
@@ -360,6 +365,80 @@ test "browser: a click on a link waits for the next page" {
             }
             std.r#test.TempDir.close(move tmp)?
             assert got? == 0
+        }
+    }
+}
+
+/// Runs `steps` on a new browser that shows `html`, and cleans up after it.
+fn with_page(bin: str, html: str, prefs: bool) -> str needs { World } fails { Fail, std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    let root = tmp.path()
+    let dir = "$root/b"
+    let got = try page_steps(bin, dir, html, prefs)
+    let _ = try shut(dir, false)
+    std.r#test.TempDir.close(move tmp)?
+    got?
+}
+
+fn page_steps(bin: str, dir: str, html: str, prefs: bool) -> str needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    try { std.sys.write_text("$dir/page.html", html)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
+    let _ = open(mut c, "$dir/page.html", "", [], dir)?
+    if prefs { pref_steps(mut c, dir)? } else { phone_steps(mut c, dir)? }
+}
+
+const SCREEN: str = "[innerWidth,screen.width,devicePixelRatio,navigator.maxTouchPoints,navigator.userAgent.includes('iPhone'),window.kept].join()"
+
+fn seen_by(mut c: Chrome, code: str) -> str needs { World } fails { Fail } { c.eval(code)?.as_str() ?? "" }
+
+fn phone_steps(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
+    let ask = parse(["open", "$dir/page.html", "--device", "iPhone 15"])?
+    act_attached(mut c, ask, "", dir)?
+    // No viewport tag: a phone lays the page out at 980 and zooms out. Clicks still have to land.
+    act_attached(mut c, parse(["click", "Far"])?, "", dir)?
+    act_attached(mut c, parse(["shot", "$dir/a.png"])?, "", dir)?
+    act_attached(mut c, parse(["shot", "$dir/b.jpg", "--full", "--scale", "1"])?, "", dir)?
+    let sizes = ""
+    for f in ["a.png", "b.jpg"] {
+        let data = try { std.sys.Fs.read("$dir/$f")? } catch { std.sys.IoError { .. } => fail Fail { msg: "no screenshot" } }
+        let (w, _) = image_size(data) ?? (0, 0)
+        sizes = "$sizes $w"
+    }
+    let phone = seen_by(mut c, SCREEN)?
+    act_attached(mut c, parse(["resize", "500x600"])?, "", dir)?
+    let wide = seen_by(mut c, "screen.width+','+window.kept")?
+    act_attached(mut c, parse(["emulate", "reset"])?, "", dir)?
+    "$phone$sizes|$wide|${seen_by(mut c, SCREEN)?}"
+}
+
+test "browser: a device sets density, layout, touch and size, and reset undoes all of it" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("ORLOK_CHROME") is .Some(bin) {
+            let html = "<button style='position:absolute;left:800px;top:900px' onclick='window.kept=devicePixelRatio'>Far</button>"
+            assert with_page(bin, html, false)? == "980,393,3,5,true,3 1179 393|500,3|1280,1280,1,0,false,3"
+        }
+    }
+}
+
+const PREFS: str = "(async()=>[...['(prefers-color-scheme:dark)','(prefers-reduced-motion:reduce)','(forced-colors:active)','(prefers-contrast:more)'].map(q=>+matchMedia(q).matches),navigator.language,(0.5).toLocaleString(),(await navigator.permissions.query({name:'geolocation'})).state,(await navigator.permissions.query({name:'camera'})).state].join(' '))()"
+
+fn pref_steps(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
+    for line in ["emulate dark", "emulate reduced-motion", "emulate forced-colors", "emulate contrast more", "emulate locale es-AR", "emulate permissions geolocation,camera=denied"] {
+        act_attached(mut c, parse(split_line(line))?, "", dir)?
+    }
+    let on = seen_by(mut c, PREFS)?
+    let bad = (try act_attached(mut c, parse(["emulate", "permissions", "nope"])?, "", dir)).is_err()
+    act_attached(mut c, parse(["emulate", "reset"])?, "", dir)?
+    "$on|$bad|${seen_by(mut c, PREFS)?}"
+}
+
+test "browser: preferences, locale and permissions add up until reset" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("ORLOK_CHROME") is .Some(bin) {
+            let said = with_page(bin, "<h1>Hi</h1>", true)?
+            assert said.starts_with("1 1 1 1 es-AR 0,5 granted denied|true|0 0 0 0 ")
+            assert said.ends_with(" prompt prompt")
         }
     }
 }

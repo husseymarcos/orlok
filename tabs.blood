@@ -39,7 +39,7 @@ fn page_targets(mut c: Chrome) -> Vec<(str, str, str)> needs { Wire } fails { Fa
 
 fn save_tab(dir: str, id: str, dim: str) needs { std.sys.Fs } fails { Fail } {
     let d = if dim.is_empty() { "1280x800" } else { dim.clone() }
-    try { std.sys.write_text("$dir/tab", "$id $d")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write in $dir" } }
+    save_size(dir, id, d)?
     // Switching tabs clears any saved iframe selection.
     let _ = try std.sys.Fs.remove("$dir/frame")
 }
@@ -54,6 +54,7 @@ fn handle_tab(mut c: Chrome, ask: Ask, dir: str, had: Vec<str>) needs { World } 
         let id = text_of(r, "targetId")
         save_tab(dir, id, dim)?
         attach(mut c, id)?
+        apply_emulation(mut c, dir)?
         if ask.words.len() > 2 {
             navigate(mut c, ask.words[2], true)?
         } else {
@@ -99,6 +100,7 @@ fn handle_tab(mut c: Chrome, ask: Ask, dir: str, had: Vec<str>) needs { World } 
     say("tab $n  ${picked.1}  ${picked.2}")
     if !ask.shot.is_empty() {
         attach(mut c, picked.0)?
+        apply_emulation(mut c, dir)?
         capture(mut c, ask.shot, ask.full, ask.scale, dim, ask.el)?
     }
 }
