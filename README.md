@@ -34,8 +34,16 @@ a shadow root.
 
 ## Install
 
-You need [`chrome-headless-shell`](https://googlechromelabs.github.io/chrome-for-testing/). Ready-made programs for Linux (x86_64) and
-macOS (Apple silicon) are on the [releases page](https://github.com/husseymarcos/orlok/releases):
+You need [`chrome-headless-shell`](https://googlechromelabs.github.io/chrome-for-testing/).
+
+**Homebrew (macOS Apple silicon, Linux x86_64):**
+
+```sh
+brew install husseymarcos/tap/orlok
+```
+
+Ready-made programs for Linux (x86_64) and
+macOS (Apple silicon) are also on the [releases page](https://github.com/husseymarcos/orlok/releases):
 
 ```sh
 curl -fsSL https://github.com/husseymarcos/orlok/releases/latest/download/orlok-linux-x86_64.tar.gz | tar -xz orlok   # or orlok-macos-arm64
