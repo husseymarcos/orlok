@@ -454,13 +454,13 @@ fn history_step(mut c: Chrome, delta: i64) needs { World } fails { Fail } {
 }
 
 fn read_dom(mut c: Chrome, target: str, want_html: bool) needs { World } fails { Fail } {
-    let prop = if want_html { "outerHTML" } else { "innerText" }
+    let get = if want_html { "el.outerHTML" } else { "words(el)" }
     if target.is_empty() {
-        let code = if want_html { "document.documentElement.outerHTML" } else { "document.body?.innerText||''" }
+        let code = if want_html { "document.documentElement.outerHTML" } else { "(()=>{${EYES}return words(document.body)||''})()" }
         say(c.eval(code)?.as_str() ?? "")
         return
     }
-    let js = "(q=>{${EYES}let el=null;if(q.startsWith('css='))el=document.querySelector(q.slice(4));else{const low=s=>flat(s).toLowerCase(),want=low(q);const pool=[...document.querySelectorAll(BUTTONS+',h1,h2,h3,p,div,section,article')];el=pool.find(e=>names(e).some(n=>low(n)===want)&&seen(e))||pool.find(e=>low(e.innerText).includes(want)&&seen(e))||null}return el?el.$prop:null})(${quote(target)})"
+    let js = "(q=>{${EYES}let el=null;if(q.startsWith('css='))el=deep(q.slice(4))[0];else{const low=s=>flat(s).toLowerCase(),want=low(q);const pool=deep(BUTTONS+',h1,h2,h3,p,div,section,article');el=pool.find(e=>names(e).some(n=>low(n)===want)&&seen(e))||pool.find(e=>low(words(e)).includes(want)&&seen(e))||null}return el?$get:null})(${quote(target)})"
     let v = c.eval(js)?
     if v is std.json.Value.Null { fail Fail { msg: "can't find \"$target\" on the page" } }
     say(v.as_str() ?? "")
@@ -595,7 +595,7 @@ fn wait_for(mut c: Chrome, text: str, gone: bool, url_wait: bool, timeout_ms: u6
         c.settle()?
         return
     }
-    let code = "(q=>{${EYES}if(q.startsWith('css='))return[...document.querySelectorAll(q.slice(4))].some(seen);return flat(document.body?.innerText).toLowerCase().includes(flat(q).toLowerCase())})(${quote(text)})"
+    let code = "(q=>{${EYES}if(q.startsWith('css='))return deep(q.slice(4)).some(seen);return flat(words(document.body)).toLowerCase().includes(flat(q).toLowerCase())})(${quote(text)})"
     let nap = 5u64
     while true {
         let present = c.eval(code)?.as_bool() ?? false
