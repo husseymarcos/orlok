@@ -26,6 +26,7 @@ test "options" {
     assert ask.size == "360x740"
     assert ask.shot == "a.png"
     assert ask.scale == 2
+    assert parse(["click", "Terms", "--follow"])?.follow
     let raw = parse(["type", "Note", "--", "--phone"])?
     assert raw.words[2] == "--phone"
 }
@@ -422,5 +423,56 @@ test "browser: a click on a link waits for the next page" {
         }
         std.r#test.TempDir.close(move tmp)?
         assert got? == 0
+    }
+}
+
+/// Clicks a plain button, then a link that opens a tab, then follows that tab. Gives how
+/// many tabs each click opened, what is printed, and the page and size after following.
+fn click_away(bin: str, dir: str, rel: str) -> (u64, u64, str, str) needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    try {
+        std.sys.write_text("$dir/two.html", "<title>Two</title>")?
+        std.sys.write_text("$dir/one.html", "<title>One</title><button>Stay</button><a href=two.html target=_blank rel=$rel>Terms</a>")?
+    } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
+    let _ = open(mut c, "$dir/one.html", "900x700", [], dir)?
+    for p in page_targets(mut c)? {
+        if p.1.ends_with("/one.html") { c.page = p.0.clone() }
+    }
+    let seen: Vec<u64> = []
+    for name in ["Stay", "Terms"] {
+        let hit = find(mut c, name, false, "", 0, false)?
+        press_at_async(mut c, hit)?
+        c.settle_fast()?
+        seen.push(c.opened.len())
+    }
+    let opened = c.opened.clone()
+    tell_opened(mut c, false)?
+    let told = if c.notes.is_empty() { "" } else { c.notes[0].clone() }
+    c.opened = move opened
+    follow_opened(mut c, "900x700", dir, false)?
+    let now = c.eval("document.title+' '+innerWidth+'x'+innerHeight")?.as_str() ?? ""
+    let _ = try c.call("Browser.close", "{}")
+    (seen[0], seen[1], told, now)
+}
+
+@tag("browser")
+test "browser: a click tells which tab it opened and can follow it" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        for rel in ["noopener", "opener"] {
+            let tmp = std.r#test.TempDir.new()?
+            let root = tmp.path()
+            let dir = "$root/b"
+            let got = try click_away(bin, dir, rel)
+            let _ = try shut(dir, false)
+            std.r#test.TempDir.close(move tmp)?
+            let (stay, terms, told, now) = got?
+            assert stay == 0
+            assert terms == 1
+            assert told.starts_with("opened tab ")
+            assert told.ends_with("/two.html")
+            assert now == "Two 900x700"
+        }
     }
 }
