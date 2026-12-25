@@ -212,9 +212,10 @@ fn serve(dir: str, port: u16, tid: str, dim: str) needs { World } fails { Fail }
     let c = Chrome.dial(port, "/devtools/page/$tid")?
     defer Chrome.hang_up(move c)
     prep_active(mut c, dir, "")?
-    let _ = c.post("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quote(KIT)}}")?
+    let tools = kit()
+    let _ = c.post("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quote(tools)}}")?
     // Drain the initial enable responses and install the pre-compiled V8 helper kit.
-    let _ = c.eval(KIT)?
+    let _ = c.eval(tools)?
     c.warm = true
 
     let _ = try std.sys.Fs.remove(sock)

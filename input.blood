@@ -3,7 +3,7 @@ namespace orlok
 fn hover_at_async(mut c: Chrome, hit: std.json.Value) needs { std.sys.Net, std.sys.Random } fails { Fail } {
     let x = num_of(hit, "x") + c.frame_x
     let y = num_of(hit, "y") + c.frame_y
-    let _ = c.post("Input.dispatchMouseEvent", "{\"x\":$x,\"y\":$y,\"type\":\"mouseMoved\"}")?
+    c.act("Input.dispatchMouseEvent", "{\"x\":$x,\"y\":$y,\"type\":\"mouseMoved\"}")?
 }
 
 fn hover_at(mut c: Chrome, hit: std.json.Value) needs { Wire } fails { Fail } {
@@ -168,7 +168,7 @@ fn key_info(k: str) -> Option<(u64, str, str)> {
     .None
 }
 
-/// Posts keyDown + keyUp without waiting for their CDP acks (pipelined into settle).
+/// Sends keyDown + keyUp; the next `settle` waits for them.
 fn press_key_async(mut c: Chrome, spec: str) needs { std.sys.Net, std.sys.Random } fails { Fail } {
     let parts = spec.split("+")
     let mods = 0u64
@@ -194,8 +194,8 @@ fn press_key_async(mut c: Chrome, spec: str) needs { std.sys.Net, std.sys.Random
     let raw_text = if (mods & 6) != 0 { "" } else { key.2.clone() }
     let text = quote(raw_text)
     let kind = if raw_text.is_empty() { "rawKeyDown" } else { "keyDown" }
-    let _ = c.post("Input.dispatchKeyEvent", "{\"type\":\"$kind\",\"key\":$kname,\"code\":$code,\"windowsVirtualKeyCode\":$vk,\"modifiers\":$mods,\"text\":$text}")?
-    let _ = c.post("Input.dispatchKeyEvent", "{\"type\":\"keyUp\",\"key\":$kname,\"code\":$code,\"windowsVirtualKeyCode\":$vk,\"modifiers\":$mods}")?
+    c.act("Input.dispatchKeyEvent", "{\"type\":\"$kind\",\"key\":$kname,\"code\":$code,\"windowsVirtualKeyCode\":$vk,\"modifiers\":$mods,\"text\":$text}")?
+    c.act("Input.dispatchKeyEvent", "{\"type\":\"keyUp\",\"key\":$kname,\"code\":$code,\"windowsVirtualKeyCode\":$vk,\"modifiers\":$mods}")?
 }
 
 /// Supports chords like `Control+a`, `Meta+Shift+k`, `Shift+Tab`, `Alt+ArrowLeft`.
