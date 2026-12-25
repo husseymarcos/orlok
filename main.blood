@@ -18,10 +18,15 @@ interact:
   drag FROM TO        drag FROM onto TO
   drop TEXT           drop files or data from outside the page (--path, --data)
   type FIELD TEXT     fill in the field with that label or placeholder (--append to keep text)
+  type TEXT           type into whatever has focus, key by key
   select FIELD OPT    choose an option in a <select> dropdown
   check|uncheck TEXT  set a checkbox or radio button on or off
   upload FIELD FILE   upload one or more comma-separated files to a file input
   press KEY           Enter, Escape, Tab, ArrowDown, Control+a, Shift+Tab, ...
+  keydown|keyup KEY   hold a key until keyup, also while clicking (one key: a, Space, Shift, ...)
+  mousemove X Y       move the pointer to a point, in pixels from the top left
+  mousedown|mouseup [BUTTON]  press or release left (default), right or middle at the pointer
+  mousewheel DX DY    turn the wheel over whatever is under the pointer
   scroll TARGET       up, down, top, bottom, or an element to scroll into view
 
 inspect & capture:
@@ -255,7 +260,10 @@ fn valid_arity(cmd: str, n: u64) -> bool {
     else if cmd == "header" || cmd == "route" { n >= 1 && n <= 3 }
     else if cmd == "storage" { n >= 1 && n <= 4 }
     else if cmd == "cookies" { n >= 1 && n <= 5 }
-    else if cmd == "type" || cmd == "select" || cmd == "drag" || cmd == "upload" || cmd == "state" { n == 3 }
+    else if cmd == "select" || cmd == "drag" || cmd == "upload" || cmd == "state" || cmd == "mousemove" || cmd == "mousewheel" { n == 3 }
+    else if cmd == "type" { n == 2 || n == 3 }
+    else if cmd == "mousedown" || cmd == "mouseup" { n == 1 || n == 2 }
+    else if cmd == "keydown" || cmd == "keyup" { n == 2 }
     else if cmd == "open" || cmd == "click" || cmd == "dblclick" || cmd == "rightclick" || cmd == "hover" || cmd == "drop" || cmd == "check" || cmd == "uncheck" || cmd == "scroll" || cmd == "press" || cmd == "wait" || cmd == "shot" || cmd == "pdf" || cmd == "eval" || cmd == "frame" { n == 2 }
     else { false }
 }

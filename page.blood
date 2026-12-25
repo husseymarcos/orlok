@@ -337,6 +337,8 @@ fn act_attached(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fai
         if needs_nav { c.frame_sel = ""; c.frame_known = true }
     }
     let need_paint = !shot.is_empty()
+    c.held = load_held(dir)
+    let before = c.held.text()
     if cmd == "open" {
         prep_active(mut c, dir, ask.header)?
         let _ = try std.sys.Fs.remove("$dir/frame")
@@ -365,13 +367,13 @@ fn act_attached(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fai
     } else if cmd == "dblclick" {
         prep_active(mut c, dir, ask.header)?
         let hit = find(mut c, arg, false, "", ask.nth, false)?
-        dblclick_at(mut c, hit)?
+        c.clicks(hit, "left", 2)?
         if need_paint { c.settle()? } else { c.settle_fast()? }
         report(mut c, "double-clicked", hit)?
     } else if cmd == "rightclick" {
         prep_active(mut c, dir, ask.header)?
         let hit = find(mut c, arg, false, "", ask.nth, false)?
-        rightclick_at(mut c, hit)?
+        c.clicks(hit, "right", 1)?
         if need_paint { c.settle()? } else { c.settle_fast()? }
         report(mut c, "right-clicked", hit)?
     } else if cmd == "hover" {
@@ -385,6 +387,8 @@ fn act_attached(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fai
         let src = find(mut c, arg, false, "", ask.nth, false)?
         let dst = find(mut c, ask.words[2], false, "", 0, false)?
         drag_between(mut c, src, dst)?
+        c.held.x = num_of(dst, "x") + c.frame_x
+        c.held.y = num_of(dst, "y") + c.frame_y
         if need_paint { c.settle()? } else { c.settle_fast()? }
         say("dragged ${text_of(src, "name")} -> ${text_of(dst, "name")}")
     } else if cmd == "drop" {
@@ -398,6 +402,11 @@ fn act_attached(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fai
     } else if cmd == "uncheck" {
         prep_active(mut c, dir, ask.header)?
         do_check(mut c, arg, false, ask.nth)?
+    } else if cmd == "type" && ask.words.len() == 2 {
+        prep_active(mut c, dir, ask.header)?
+        type_keys(mut c, arg)?
+        if need_paint { c.settle()? } else { c.settle_fast()? }
+        say("typed into the focused element")
     } else if cmd == "type" {
         prep_active(mut c, dir, ask.header)?
         fill(mut c, arg, ask.words[2], ask.nth, ask.append, need_paint)?
@@ -412,6 +421,16 @@ fn act_attached(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fai
         press_key_async(mut c, arg)?
         if need_paint { c.settle()? } else { c.settle_fast()? }
         say("pressed $arg")
+    } else if cmd == "keydown" || cmd == "keyup" {
+        prep_active(mut c, dir, ask.header)?
+        hold_key(mut c, cmd == "keydown", arg)?
+        if need_paint { c.settle()? } else { c.settle_fast()? }
+        say(if cmd == "keydown" { "holding $arg" } else { "released $arg" })
+    } else if cmd == "mousemove" || cmd == "mousedown" || cmd == "mouseup" || cmd == "mousewheel" {
+        prep_active(mut c, dir, ask.header)?
+        let did = mouse_command(mut c, ask.words)?
+        if need_paint { c.settle()? } else { c.settle_fast()? }
+        say(did)
     } else if cmd == "wait" {
         prep_active(mut c, dir, ask.header)?
         wait_for(mut c, arg, ask.gone, ask.url_wait, ask.timeout_ms)?
@@ -449,6 +468,8 @@ fn act_attached(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fai
     } else if !c.opened.is_empty() {
         tell_opened(mut c, cmd.ends_with("click") || cmd == "press")?
     }
+    // After following a tab, `c` is the new one, which starts with nothing held.
+    if c.held.text() != before { save_held(dir, c.held)? }
     if !shot.is_empty() { capture(mut c, shot, ask.full, ask.scale, dim, ask.el)? }
 }
 
@@ -517,6 +538,8 @@ fn open_new(mut c: Chrome, to: str, size: str, had: Vec<str>, dir: str, one_shot
     if id.is_empty() { id = text_of(c.call("Target.createTarget", "{\"url\":\"about:blank\",\"width\":$w,\"height\":$h}")?, "targetId") }
     if old { let _ = try c.call("Target.closeTarget", "{\"targetId\":${quote(had[0])}}") }
     try { std.sys.write_text("$dir/tab", "$id $want")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write in $dir" } }
+    // A new tab starts with nothing held.
+    let _ = try std.sys.Fs.remove("$dir/held")
     load_dialog_policy(mut c, dir)
     attach(mut c, id)?
     apply_headers(mut c, dir, one_shot_header)?
@@ -565,21 +588,7 @@ fn report(mut c: Chrome, did: str, hit: std.json.Value) needs { World } fails { 
 }
 
 fn press_at_async(mut c: Chrome, hit: std.json.Value) needs { std.sys.Net, std.sys.Random } fails { Fail } {
-    let x = num_of(hit, "x") + c.frame_x
-    let y = num_of(hit, "y") + c.frame_y
-    for step in ["\"mouseMoved\"", "\"mousePressed\",\"button\":\"left\",\"clickCount\":1", "\"mouseReleased\",\"button\":\"left\",\"clickCount\":1"] {
-        c.act("Input.dispatchMouseEvent", "{\"x\":$x,\"y\":$y,\"type\":$step}")?
-    }
-}
-
-fn press_at(mut c: Chrome, hit: std.json.Value) needs { Wire } fails { Fail } {
-    let x = num_of(hit, "x") + c.frame_x
-    let y = num_of(hit, "y") + c.frame_y
-    let ids: Vec<u64> = []
-    for step in ["\"mouseMoved\"", "\"mousePressed\",\"button\":\"left\",\"clickCount\":1", "\"mouseReleased\",\"button\":\"left\",\"clickCount\":1"] {
-        ids.push(c.post("Input.dispatchMouseEvent", "{\"x\":$x,\"y\":$y,\"type\":$step}")?)
-    }
-    c.finish(ids)?
+    c.clicks(hit, "left", 1)?
 }
 
 fn fill(mut c: Chrome, field: str, text: str, nth: u64, append: bool, need_paint: bool) needs { World } fails { Fail } {

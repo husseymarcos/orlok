@@ -40,8 +40,9 @@ fn page_targets(mut c: Chrome) -> Vec<(str, str, str)> needs { Wire } fails { Fa
 fn save_tab(dir: str, id: str, dim: str) needs { std.sys.Fs } fails { Fail } {
     let d = if dim.is_empty() { "1280x800" } else { dim.clone() }
     try { std.sys.write_text("$dir/tab", "$id $d")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write in $dir" } }
-    // Switching tabs clears any saved iframe selection.
+    // Switching tabs clears any saved iframe selection, and what was held.
     let _ = try std.sys.Fs.remove("$dir/frame")
+    let _ = try std.sys.Fs.remove("$dir/held")
 }
 
 /// Prints the tabs the page opened, numbered as in `tabs`. Commands whose output is data say it on stderr.
@@ -169,7 +170,7 @@ fn enter_frame(mut c: Chrome, sel: str) needs { Wire } fails { Fail } {
         c.frame_y = 0.0
         return
     }
-    let js = "(q=>{const fs=[...document.querySelectorAll('iframe,frame')];let el=null;if(q.startsWith('css='))el=document.querySelector(q.slice(4));else if(/^\\d+$/.test(q))el=fs[+q-1]||null;else{const l=q.toLowerCase();el=fs.find(f=>(f.name||'').toLowerCase()===l||(f.id||'').toLowerCase()===l||(f.title||'').toLowerCase()===l)||fs.find(f=>((f.name||'')+' '+(f.title||'')+' '+(f.src||'')).toLowerCase().includes(l))||null}if(!el)return null;const r=el.getBoundingClientRect();window.__orlok_f=el;return{x:r.x,y:r.y}})(${quote(sel)})"
+    let js = "(q=>{const fs=[...document.querySelectorAll('iframe,frame')];let el=null;if(q.startsWith('css='))el=document.querySelector(q.slice(4));else if(/^\\d+$/.test(q))el=fs[+q-1]||null;else{const l=q.toLowerCase();el=fs.find(f=>(f.name||'').toLowerCase()===l||(f.id||'').toLowerCase()===l||(f.title||'').toLowerCase()===l)||fs.find(f=>((f.name||'')+' '+(f.title||'')+' '+(f.src||'')).toLowerCase().includes(l))||null}if(!el)return null;const r=el.getBoundingClientRect();window.__orlok_f=el;return{x:r.x+el.clientLeft,y:r.y+el.clientTop}})(${quote(sel)})"
     let rect = c.eval_top(js)?
     if rect is std.json.Value.Null {
         fail Fail { msg: "can't find iframe \"$sel\"" }
