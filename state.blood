@@ -1,20 +1,64 @@
 namespace orlok
 
-/// Lists, sets, or clears browser cookies.
+/// The cookies called `name` (any, if empty) of `domain` and its subdomains (every site, if empty).
+fn cookies_like(mut c: Chrome, name: str, domain: str) -> Vec<std.json.Value> needs { World } fails { Fail } {
+    let arr = dig(c.call("Network.getAllCookies", "{}")?, "cookies")
+    let out: Vec<std.json.Value> = []
+    let i = 0u64
+    while at_index(arr, i) is .Some(ck) {
+        i = i + 1
+        // Chrome puts a dot before domains that include their subdomains.
+        let host = ".${text_of(ck, "domain")}"
+        if (name.is_empty() || text_of(ck, "name") == name) && (domain.is_empty() || host.ends_with(".$domain")) { out.push(move ck) }
+    }
+    move out
+}
+
+fn cookie_line(ck: std.json.Value) -> str {
+    "${text_of(ck, "name")}=${text_of(ck, "value")}  ${text_of(ck, "domain")}${text_of(ck, "path")}"
+}
+
+fn delete_cookies(mut c: Chrome, all: Vec<std.json.Value>) needs { World } fails { Fail } {
+    for ck in all {
+        let part = dig(ck, "partitionKey")
+        let key = if part is std.json.Value.Null { "" } else { ",\"partitionKey\":${part.encode()}" }
+        let _ = c.call("Network.deleteCookies", "{\"name\":${quote(text_of(ck, "name"))},\"domain\":${quote(text_of(ck, "domain"))},\"path\":${quote(text_of(ck, "path"))}$key}")?
+    }
+}
+
+/// Lists, reads, sets, deletes, or clears browser cookies.
 fn handle_cookies(mut c: Chrome, ask: Ask) needs { World } fails { Fail } {
     if ask.words.len() == 1 {
-        let r = c.call("Network.getAllCookies", "{}")?
-        let arr = dig(r, "cookies")
-        let i = 0u64
-        while true {
-            let .Some(ck) = at_index(arr, i) else { break }
-            say("${text_of(ck, "name")}=${text_of(ck, "value")}  ${text_of(ck, "domain")}${text_of(ck, "path")}")
-            i = i + 1
-        }
-        if i == 0 { say("(no cookies)") }
+        let all = cookies_like(mut c, "", ask.domain)?
+        for ck in all { say(cookie_line(ck)) }
+        if all.is_empty() { say("(no cookies)") }
         return
     }
     let sub = ask.words[1].clone()
+    if sub == "get" || sub == "delete" {
+        if ask.words.len() != 3 { fail Fail { msg: "usage: orlok cookies $sub NAME [--domain DOMAIN]" } }
+        let name = ask.words[2].clone()
+        let all = cookies_like(mut c, name, ask.domain)?
+        if all.is_empty() { fail Fail { msg: "no cookie is called $name" } }
+        if sub == "delete" {
+            delete_cookies(mut c, all)?
+            say("deleted ${all.len()} cookie(s)")
+            return
+        }
+        if all.len() > 1 {
+            let lines = ""
+            for ck in all { lines = "$lines\n  ${cookie_line(ck)}" }
+            fail Fail { msg: "${all.len()} cookies are called $name; choose one with --domain$lines" }
+        }
+        say(text_of(all[0], "value"))
+        return
+    }
+    if sub == "clear" && !ask.domain.is_empty() {
+        let all = cookies_like(mut c, "", ask.domain)?
+        delete_cookies(mut c, all)?
+        say("cleared ${all.len()} cookie(s) of ${ask.domain}")
+        return
+    }
     if sub == "clear" {
         let _ = c.call("Network.clearBrowserCookies", "{}")?
         say("cleared cookies")
@@ -26,19 +70,27 @@ fn handle_cookies(mut c: Chrome, ask: Ask) needs { World } fails { Fail } {
         let val = ask.words[3].clone()
         let target = if ask.words.len() >= 5 {
             ask.words[4].clone()
+        } else if !ask.domain.is_empty() {
+            ask.domain.clone()
         } else {
             c.eval_top("location.href")?.as_str() ?? ""
         }
         let scope = if target.contains("://") { "\"url\":${quote(target)}" } else { "\"domain\":${quote(target)},\"path\":\"/\"" }
-        let r = c.call("Network.setCookie", "{\"name\":${quote(name)},\"value\":${quote(val)},$scope}")?
+        if ask.same_site == "None" && !ask.secure { fail Fail { msg: "--same-site None needs --secure" } }
+        let extra = ""
+        if ask.http_only { extra = "$extra,\"httpOnly\":true" }
+        if ask.secure { extra = "$extra,\"secure\":true" }
+        if !ask.same_site.is_empty() { extra = "$extra,\"sameSite\":${quote(ask.same_site)}" }
+        if ask.expires > 0 { extra = "$extra,\"expires\":${ask.expires}" }
+        let r = c.call("Network.setCookie", "{\"name\":${quote(name)},\"value\":${quote(val)},$scope$extra}")?
         if !(dig(r, "success").as_bool() ?? false) { fail Fail { msg: "could not set cookie $name" } }
         say("set cookie $name")
         return
     }
-    fail Fail { msg: "usage: orlok cookies [set NAME VALUE [URL]|clear]" }
+    fail Fail { msg: "usage: orlok cookies [get NAME|set NAME VALUE [URL]|delete NAME|clear] [--domain DOMAIN]" }
 }
 
-/// Reads, sets, or clears localStorage / sessionStorage.
+/// Reads, sets, deletes, or clears localStorage / sessionStorage.
 fn handle_storage(mut c: Chrome, ask: Ask) needs { World } fails { Fail } {
     let store = if ask.session { "sessionStorage" } else { "localStorage" }
     if ask.words.len() == 1 {
@@ -61,8 +113,14 @@ fn handle_storage(mut c: Chrome, ask: Ask) needs { World } fails { Fail } {
         let v = quote(ask.words[3])
         let _ = c.eval("$store.setItem($k,$v)")?
         say("set ${ask.words[2]}")
+    } else if sub == "delete" {
+        if ask.words.len() != 3 { fail Fail { msg: "usage: orlok storage delete KEY" } }
+        let k = quote(ask.words[2])
+        let had = c.eval("(k=>{const had=$store.getItem(k)!==null;$store.removeItem(k);return had})($k)")?
+        if !(had.as_bool() ?? false) { fail Fail { msg: "$store has no ${ask.words[2]}" } }
+        say("deleted ${ask.words[2]}")
     } else {
-        fail Fail { msg: "usage: orlok storage [get KEY|set KEY VALUE|clear] [--session]" }
+        fail Fail { msg: "usage: orlok storage [get KEY|set KEY VALUE|delete KEY|clear] [--session]" }
     }
 }
 

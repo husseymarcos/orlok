@@ -97,7 +97,7 @@ fn absolutize_args(args: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
             i = i + 1
             continue
         }
-        if !after_dd && (a == "--shot" || a == "--size" || a == "--el" || a == "--frame" || a == "--header" || a == "--body" || a == "--type" || a == "--name" || a == "--scale" || a == "--nth" || a == "--timeout" || a == "--status" || a == "--path" || a == "--data") {
+        if !after_dd && (a == "--shot" || a == "--size" || a == "--el" || a == "--frame" || a == "--header" || a == "--body" || a == "--type" || a == "--name" || a == "--scale" || a == "--nth" || a == "--timeout" || a == "--status" || a == "--path" || a == "--data" || a == "--domain" || a == "--same-site" || a == "--expires") {
             out.push(a.clone())
             i = i + 1
             if i < args.len() {
