@@ -84,6 +84,7 @@ median of 9 runs):
 - Chrome closes by itself after 15 minutes without a command, and its cookies go with it. Files it
   downloaded stay until the next `open`. Set `ORLOK_IDLE` to other minutes, or to 0 to keep it open.
   A `--headed` window is never closed for you.
+- An element that is moving is pressed once it stops, or after 5 seconds if it never does.
 - A click that opens a tab prints its number and address. You stay on the old tab unless you add
   `--follow`. Numbers can change when tabs open or close, so check `orlok tabs` before using an old one.
 - `--headed` launches a visible browser window.

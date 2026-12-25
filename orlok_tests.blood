@@ -307,6 +307,48 @@ test "browser: a new tab does not miss the end of a quick page" {
     }
 }
 
+/// Where `find` says to press "Go" in each case, and how many frames it looked at.
+fn aims(bin: str, dir: str, html: str, cases: Vec<str>) -> Vec<str> needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    try { std.sys.write_text("$dir/page.html", html)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
+    let got = try {
+        let _ = open(mut c, "$dir/page.html", "", [], dir)?
+        let _ = find(mut c, "Go", false, "", 0, false)?
+        let out: Vec<str> = []
+        for code in cases {
+            // Long enough for the last case to be forgotten.
+            std.sys.Clock.sleep(std.time.millis(200))
+            let _ = c.eval("frames=0;$code;0")?
+            let hit = find(mut c, "Go", false, "", 0, false)?
+            let x = num_of(hit, "x").to_u64()
+            let looked = num_of(c.eval("({n:frames})")?, "n") > 0.0
+            out.push("$x $looked")
+        }
+        move out
+    }
+    let _ = try c.call("Browser.close", "{}")
+    got?
+}
+
+@tag("browser")
+test "browser: a moving element is pressed where it stops, a still one without waiting for a frame" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        let html = "<style>body{margin:0}button{position:absolute;left:0;top:50px;width:20px;height:20px;padding:0;overflow:hidden}.on{transform:translateX(400px);transition:transform .3s}i{position:absolute;top:200px;width:9px;height:9px;animation:r 1s infinite}@keyframes r{to{transform:rotate(1turn)}}</style><button id=b>Go</button><i></i><script>var frames=0,raf=requestAnimationFrame.bind(window);window.requestAnimationFrame=f=>{frames++;return raf(f)};function slide(){const from=performance.now();(function f(){const p=Math.min((performance.now()-from)/300,1);b.style.left=p*200+'px';if(p<1)raf(f)})()}</script>"
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        // Still beside a spinner, moved by CSS, still again, moved by a script, still again.
+        let got = try aims(bin, "$root/b", html, ["0", "b.className='on'", "0", "slide()", "0"])
+        for _ in 0..100 {
+            if !there("$root/b") || (try std.sys.Fs.remove_tree("$root/b")).is_ok() { break }
+            std.sys.Clock.sleep(std.time.millis(30))
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert got? == ["10 false", "410 true", "410 false", "610 true", "610 false"]
+    }
+}
+
 /// Uses a new browser for `busy_ms` and says how long the watcher let it live, whether it is gone,
 /// and whether a finished download was kept.
 fn outlive(bin: str, dir: str, idle_ms: u64, busy_ms: u64) -> (u64, bool, bool) needs { World } fails { Fail, std.sys.IoError } {
