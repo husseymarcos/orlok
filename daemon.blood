@@ -217,6 +217,8 @@ fn serve(dir: str, port: u16, tid: str, dim: str) needs { World } fails { Fail }
     // Drain the initial enable responses and install the pre-compiled V8 helper kit.
     let _ = c.eval(tools)?
     c.warm = true
+    let _ = c.post("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quote(STILL)}}")?
+    let _ = c.eval(STILL)?
 
     let _ = try std.sys.Fs.remove(sock)
     let listener = try { std.sys.Unix.listen(sock, 16i32)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not bind $sock" } }

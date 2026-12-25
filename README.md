@@ -65,6 +65,7 @@ median of 9 runs):
 - Chrome closes by itself after 15 minutes without a command, and its cookies go with it. Files it
   downloaded stay until the next `open`. Set `ORLOK_IDLE` to other minutes, or to 0 to keep it open.
   A `--headed` window is never closed for you.
+- An element that is moving is pressed once it stops, or after 5 seconds if it never does.
 - `--headed` launches a visible browser window.
 - `alert`, `confirm` and `prompt` boxes are dismissed by default, or configured with `orlok dialog`.
 - Page errors are printed if they happen while a command runs, and console/network activity can be

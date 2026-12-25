@@ -20,6 +20,31 @@ const called=function*(e,dull){for(const s of said(e,dull)){const n=flat(s);if(n
 const names=e=>[...called(e)],first=e=>called(e).next().value;
 "##
 
+/// Waits until an element has kept its place for two frames. Looking at a frame takes about 16 ms, so it
+/// only looks when something could be moving the element: a CSS or Web animation, or a script that wrote
+/// inline styles or a scroll that was under way in the last `RECENT` ms.
+const STILL: str = r##"window.__orlok_still??=(()=>{
+const RECENT=150,PAINT=/^(offset|computedOffset|easing|composite|opacity|visibility|fill|stroke\w*|filter|backdropFilter|background\w*|\w*color|\w*shadow|\w*radius|outline\w*)$/i,FLOW=/width|height|margin|padding|gap|flex|font-?size|grid-?template/i;
+const wrote=new WeakMap();let flow=-1e9;const born=document.readyState==="loading"?-1e9:performance.now();
+new MutationObserver(l=>{const now=performance.now();for(const{target:t}of l){wrote.set(t,now);if(FLOW.test(t.getAttribute("style")))flow=now}}).observe(document,{subtree:true,attributeFilter:["style"]});
+addEventListener("scroll",v=>wrote.set(v.target,performance.now()),{capture:true,passive:true});
+addEventListener("scrollend",v=>wrote.delete(v.target),{capture:true,passive:true});
+const up=e=>{const l=[];for(;e;e=e.assignedSlot||e.parentNode||e.host)l.push(e);return l};
+const animated=line=>line.filter(n=>n.getAnimations&&(n===document||n.host)).flatMap(n=>n.getAnimations()).filter(a=>{
+ const f=a.effect;if(a.playState!=="running"||a.timeline!==document.timeline||!f?.getKeyframes)return false;
+ const mine=!f.pseudoElement&&line.includes(f.target);return f.getKeyframes().some(k=>Object.keys(k).some(p=>mine?!PAINT.test(p):FLOW.test(p)))});
+const mid=e=>{const r=e.getBoundingClientRect();return[r.x+r.width/2,r.y+r.height/2]};
+return async(e,until)=>{
+ const line=up(e),since=performance.now()-RECENT,runs=animated(line);
+ if(!runs.length&&born<since&&flow<since&&!line.some(n=>wrote.get(n)>=since))return;
+ let a=mid(e),same=0;
+ while(same<2&&performance.now()<until){
+  // The timer is for hidden tabs, which draw nothing. On a busy machine a frame can take over 60 ms.
+  await new Promise(r=>{requestAnimationFrame(r);setTimeout(r,300)});
+  const b=mid(e);same=Math.abs(a[0]-b[0])+Math.abs(a[1]-b[1])<.1&&!runs.some(r=>r.pending)?same+1:0;a=b}
+}})();
+"##
+
 /// Finds the best visible match, scrolls to it and says where to press.
 const FIND: str = r##"
 const low=s=>flat(s).toLowerCase(),want=low(q);let hits=[];
@@ -41,7 +66,7 @@ const aim=async e=>{let a=e.getBoundingClientRect();if(a.top<0||a.left<0||a.bott
  const r=e.getBoundingClientRect(),x=Math.min(Math.max(r.x+r.width/2,1),innerWidth-1),y=Math.min(Math.max(r.y+r.height/2,1),innerHeight-1);let t=document.elementFromPoint(x,y);while(t?.shadowRoot?.elementFromPoint(x,y)&&t.shadowRoot.elementFromPoint(x,y)!==t)t=t.shadowRoot.elementFromPoint(x,y);
  return{x,y,rx:r.x,ry:r.y,rw:r.width,rh:r.height,open:!!t&&(e===t||e.contains(t)||t.contains(e)&&t.matches("label")),over:t?(first(t)||t.tagName.toLowerCase()).slice(0,60):""}};
 let clear=[],over="";const all=nth?hits.slice(nth-1,nth):hits.slice(0,20);
-for(const e of all){const p=await aim(e);if(p.open){clear.push([e,p]);break}over=p.over}
+const late=performance.now()+5000;for(const e of all){if(!typing)await __orlok_still(e,late);const p=await aim(e);if(p.open){clear.push([e,p]);break}over=p.over}
 if(!all.length)return{found:hits.length,few:true};
 if(!clear.length)return{found:hits.length,covered:over};
 const[e,p]=clear[0];const off=!!e.disabled||e.getAttribute("aria-disabled")==="true";

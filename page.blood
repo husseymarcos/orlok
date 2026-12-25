@@ -511,7 +511,7 @@ fn find(mut c: Chrome, q: str, typing: bool, val: str, nth: u64, append: bool) -
     let code = if c.warm && c.context_id == 0 {
         "__orlok_kit.find(${quote(q)},$typing,${quote(val)},$nth,$append)"
     } else {
-        "(async(q,typing,val,nth,append)=>{$EYES$FIND})(${quote(q)},$typing,${quote(val)},$nth,$append)"
+        "(async(q,typing,val,nth,append)=>{$EYES$STILL$FIND})(${quote(q)},$typing,${quote(val)},$nth,$append)"
     }
     let until = std.sys.Clock.now() + PATIENCE / 2
     let r = c.eval(code)?
