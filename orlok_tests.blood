@@ -756,14 +756,14 @@ fn pref_steps(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
     let bad = (try act_attached(mut c, parse(["emulate", "permissions", "nope"])?, "", dir)).is_err()
     act_attached(mut c, parse(["emulate", "reset"])?, "", dir)?
     let after = seen_by(mut c, PREFS)?
-    "$on|$bad|${if after == before { "as before" } else { "$before, then $after" }}"
+    "$on|$bad|$before|$after"
 }
 
 @tag("browser")
 test "browser: preferences, locale and permissions add up until reset" {
     provide { std.sys.Host } {
         let bin = browser()
-        assert with_page(bin, "<h1>Hi</h1>", "prefs")? == "1 1 1 1 es-AR 0,5 granted denied|true|as before"
+        assert with_page(bin, "<h1>Hi</h1>", "prefs")? == "1 1 1 1 es-AR 0,5 granted denied|true|0 0 0 0 en-US 0.5 prompt prompt|0 0 0 0 en-US 0.5 prompt prompt"
     }
 }
 
