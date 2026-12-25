@@ -11,8 +11,16 @@ fn pid_of(dir: str) -> u64 needs { std.sys.Fs } {
 fn running(pid: u64) -> bool needs { std.sys.Process, std.sys.Fs } {
     if pid == 0 || (try std.sys.Process.kill(pid, 0i32)).is_err() { return false }
     // Quit, but its parent has not collected it yet. That can last forever in a container.
+    if std.os.target() is .MacOs { return !uncollected(pid) }
     let stat = try { std.sys.Fs.read_text("/proc/$pid/stat")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
     !stat.contains(") Z ")
+}
+
+/// Asks `ps` whether `pid` has quit without being collected, for systems without /proc.
+fn uncollected(pid: u64) -> bool needs { std.sys.Process } {
+    let ps = std.sys.Command { args: ["-o", "stat=", "-p", "$pid"], ..std.sys.command("/bin/ps") }
+    let got = try { std.sys.Process.run_status(ps)? } catch { std.sys.IoError { .. } => return false }
+    got.stdout.trim().starts_with("Z")
 }
 
 /// Notes that the browser of `dir` is in use now, and for `ms` more when a command may wait that long.
