@@ -35,7 +35,7 @@ a shadow root.
 
 ## Install
 
-You need [`chrome-headless-shell`](https://googlechromelabs.github.io/chrome-for-testing/).
+You need [`chrome-headless-shell`](https://googlechromelabs.github.io/chrome-for-testing/) or a current Google Chrome; set `ORLOK_CHROME` to choose which one Orlok drives.
 
 **Homebrew (macOS Apple silicon, Linux x86_64):**
 
@@ -105,8 +105,7 @@ median of 9 runs):
   inspected with `orlok console` and `orlok network`. Both show failed requests with their address.
 - While Chrome is open, other programs on your computer can control it, as with any browser in
   remote debugging mode. `close` quits it and deletes its cookies.
-- Every pull request is tested with `chrome-headless-shell` on Linux (x86_64) and macOS (Apple silicon).
-  Current versions of Google Chrome start but can't open pages yet.
+- Every pull request is tested with `chrome-headless-shell` on Linux (x86_64) and macOS (Apple silicon), and with Google Chrome on Linux.
 
 ## License
 

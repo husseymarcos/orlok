@@ -58,6 +58,8 @@ fn start_browser(bin: str, dir: str, headed: bool, size: str) -> Chrome needs { 
     if !headed {
         args.push("--headless")
         args.push("--window-size=${size.replace("x", ",")}")
+        // Google Chrome says the screen is 800x600 otherwise. In chrome-headless-shell it is the window's size.
+        args.push("--screen-info={$size}")
     }
     for f in ["--remote-debugging-port=0", "--user-data-dir=$dir/profile", "--no-first-run", "--no-default-browser-check", "--disable-background-networking", "--disable-sync", "--disable-extensions", "--disable-component-update", "--disable-default-apps", "--disable-breakpad", "--allow-pre-commit-input", "--mute-audio", "--hide-scrollbars", "--password-store=basic", "--use-mock-keychain"] {
         args.push(f.clone())
@@ -94,13 +96,23 @@ fn start_browser(bin: str, dir: str, headed: bool, size: str) -> Chrome needs { 
             let c = try Chrome.dial(d.0, d.1)
             if move c is .Ok(live) {
                 let _ = try live.call("Browser.setDownloadBehavior", "{\"behavior\":\"allow\",\"downloadPath\":${quote("$dir/downloads")},\"eventsEnabled\":true}")
-                if !headed { live.blank = size.clone() }
+                // If the first tab can't have the size, `open` makes another one and says why.
+                if (try size_first(mut live, headed, size)).is_ok() { live.blank = size.clone() }
                 return move live
             }
         }
         std.sys.Clock.sleep(std.time.millis(5))
     }
     fail Fail { msg: "Chrome did not start; its log is $log (in containers, set ORLOK_NO_SANDBOX=1)" }
+}
+
+/// Gives the tab Chrome starts with its size. `--window-size` does that alone in chrome-headless-shell.
+fn size_first(mut c: Chrome, headed: bool, size: str) needs { Wire } fails { Fail } {
+    if !headed && !windowed(mut c)? { return }
+    let (w, h) = parse_size(size) ?? (1280, 800)
+    let pages = page_targets(mut c)?
+    if pages.is_empty() { fail Fail { msg: "Chrome has no tab yet" } }
+    fit(mut c, pages[pages.len() - 1].0, w, h)?
 }
 
 fn enable_async(mut c: Chrome) needs { std.sys.Net, std.sys.Random } fails { Fail } {
@@ -554,7 +566,7 @@ fn new_tab(mut c: Chrome, size: str, had: Vec<str>, dir: str) -> str needs { Wor
         for t in page_targets(mut c)? { id = t.0.clone() }
     }
     c.blank = ""
-    if id.is_empty() { id = text_of(c.call("Target.createTarget", "{\"url\":\"about:blank\",\"width\":$w,\"height\":$h}")?, "targetId") }
+    if id.is_empty() { id = create_tab(mut c, w, h)? }
     if old { let _ = try c.call("Target.closeTarget", "{\"targetId\":${quote(had[0])}}") }
     save_size(dir, id, want)?
     // A new tab starts with nothing held.
