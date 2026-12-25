@@ -188,6 +188,7 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
             list_tabs(mut c, active)?
         } else {
             handle_tab(mut c, ask, dir, had)?
+            flush_sites(mut c, dir)
             let after = try { std.sys.Fs.read_text("$dir/tab")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
             let nw = after.split(" ")
             if nw.len() == 2 { spawn_daemon(dir, info.0, nw[0], nw[1]) }
@@ -205,6 +206,7 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
             act_attached(mut c, ask, had[1].clone(), dir)?
             flush_logs(dir, c.logs)
             flush_net_log(dir, c.net_log)
+            flush_sites(mut c, dir)
             for dl in c.downloads { say("downloaded $dir/downloads/$dl") }
             for n in c.notes { std.sys.Stdio.eprintln(n) }
             if !there("$dir/orlok.sock") { spawn_daemon(dir, info.0, tid, had[1]) }
@@ -239,6 +241,7 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
     if !ask.shot.is_empty() { capture(mut c, ask.shot, ask.full, ask.scale, dim, ask.el)? }
     flush_logs(dir, c.logs)
     flush_net_log(dir, c.net_log)
+    flush_sites(mut c, dir)
     for n in c.notes { std.sys.Stdio.eprintln(n) }
     if door(dir) is .Some(info) {
         let after = try { std.sys.Fs.read_text("$dir/tab")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
@@ -275,7 +278,7 @@ fn act_attached(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fai
     if cmd == "dialog" { handle_dialog(ask, dir)?; return }
     if cmd == "cookies" { handle_cookies(mut c, ask)?; return }
     if cmd == "storage" { handle_storage(mut c, ask)?; return }
-    if cmd == "state" { handle_state(mut c, ask)?; return }
+    if cmd == "state" { handle_state(mut c, ask, dir)?; return }
     if cmd == "header" { handle_header(mut c, ask, dir)?; return }
     if cmd == "emulate" { handle_emulate(mut c, ask, dir)?; return }
     if cmd == "frame" {

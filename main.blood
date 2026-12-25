@@ -39,7 +39,7 @@ inspect & capture:
 state, emulation & interception:
   cookies [set|clear] list, set, or clear browser cookies
   storage [get|set|clear] read or write localStorage (--session for sessionStorage)
-  state save|load F   save or load Playwright-compatible storageState JSON
+  state save|load F   save or load cookies and localStorage of every site (Playwright storageState JSON)
   header [K V|clear]  persist extra HTTP headers
   emulate MODE [VAL]  dark|light|print|screen|offline|online|phone|geo|tz|ua|reset
   route [add|clear]   mock or abort matching requests (--abort, --status, --body, --type)
