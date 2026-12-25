@@ -1,0 +1,65 @@
+name: Test
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-24.04
+            chrome: linux64
+          - name: macos-arm64
+            os: macos-15
+            chrome: mac-arm64
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    env:
+      BLOOD_VERSION: 0.0.22
+      CHROME_VERSION: 158.0.8127.88
+      # Ubuntu does not let a downloaded browser set up its sandbox.
+      ORLOK_NO_SANDBOX: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Blood
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Install chrome-headless-shell
+        run: |
+          name=chrome-headless-shell-${{ matrix.chrome }}
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/chrome.zip" "https://storage.googleapis.com/chrome-for-testing-public/$CHROME_VERSION/${{ matrix.chrome }}/$name.zip"
+          unzip -q "$RUNNER_TEMP/chrome.zip" -d "$RUNNER_TEMP"
+          "$RUNNER_TEMP/$name/chrome-headless-shell" --version
+          echo "ORLOK_CHROME=$RUNNER_TEMP/$name/chrome-headless-shell" >> "$GITHUB_ENV"
+      - run: blood check
+      - name: Test without a browser
+        run: ORLOK_CHROME= ./test.sh
+      - name: Test with a browser
+        run: |
+          blood test --tag browser --list
+          ./test.sh --slowest 20
+      - name: Build
+        run: blood build orlok.main --release -o ./orlok
+      - name: Try the built program
+        run: .github/smoke.sh ./orlok
+      - name: Pack
+        run: tar -czf "orlok-${{ matrix.name }}.tar.gz" orlok LICENSE README.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: orlok-${{ matrix.name }}
+          path: orlok-${{ matrix.name }}.tar.gz
+          if-no-files-found: error

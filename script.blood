@@ -7,121 +7,120 @@ const SETTLED: str = r##"(async()=>{if(document.readyState!=="complete")return""
 const SETTLED_FAST: str = r##"(async()=>{if(document.readyState!=="complete")return"";await new Promise(r=>setTimeout(r,0));return location.href+"\n"+document.title})()"##
 
 /// Shared by every lookup: what a person would call an element, and whether they can see it.
+/// Reading text is the slow part on a big page, so `first` stops at the first name.
+/// `deep` is querySelectorAll that also looks inside open shadow roots, `up` is the parent on screen
+/// (through slots and shadow roots), and `words` is innerText with shadow and slotted text in place.
 const EYES: str = r##"
 const flat=s=>(s||"").replace(/\s+/g," ").trim();
 const seen=e=>{const r=e.getBoundingClientRect();return r.width>1&&r.height>1&&e.checkVisibility({visibilityProperty:true,opacityProperty:true})};
+// The document and each open shadow root, with the elements in it that have a shadow root.
+let kin;const roots=()=>{if(!kin){kin=new Map();const scan=r=>{const l=r===document?r.getElementsByTagName("*"):r.querySelectorAll("*"),hosts=[];kin.set(r,hosts);for(let i=0,n=l.length;i<n;i++)if(l[i].shadowRoot){hosts.push(l[i]);scan(l[i].shadowRoot)}};scan(document)}return kin};
+const deep=sel=>{const out=[],walk=r=>{const l=r.querySelectorAll(sel);let i=0;for(const h of roots().get(r)){let a=i,b=l.length;while(a<b){const m=a+b>>1;if(h.compareDocumentPosition(l[m])&4)b=m;else a=m+1}while(i<a)out.push(l[i++]);walk(h.shadowRoot)}while(i<l.length)out.push(l[i++])};walk(document);return out};
+const up=e=>e.assignedSlot||e.parentElement||e.parentNode?.host;
+const inside=(o,e)=>{while(e&&e!==o)e=up(e);return!!e};
+let mix;const mixed=e=>{if(!mix){mix=new Set();for(const[r,hosts]of roots())for(const h of r===document?hosts:[...hosts,...r.querySelectorAll("slot")])for(let p=h;p&&!mix.has(p);p=up(p))mix.add(p)}return mix.has(e)};
+const spelt=new Map(),words=e=>{if(!e||!mixed(e))return e?.innerText;if(!spelt.has(e))spelt.set(e,spell(e));return spelt.get(e)};
+const spell=e=>{const shown=getComputedStyle(e).visibility==="visible",slotted=e.tagName==="SLOT"?e.assignedNodes():[];let out="",cut=false;
+ for(const k of slotted.length?slotted:(e.shadowRoot||e).childNodes){
+  let t="",block=false;
+  if(k.nodeType===3)t=shown?k.data.replace(/\s+/g," "):"";
+  else if(k.nodeType===1&&!/^(title|desc|metadata)$/.test(k.tagName)){const d=getComputedStyle(k).display;if(d==="none")continue;block=!/^(inline|contents)/.test(d);t=k.tagName==="BR"?"\n":words(k)??spell(k)}
+  if(!t||(cut||!out)&&!t.trim())continue;
+  if(out&&(block||cut)){out=out.trimEnd()+"\n";t=t.trimStart()}
+  out+=t;cut=block}
+ return out};
 const FIELDS="input:not([type=hidden]):not([type=submit]):not([type=button]),textarea,select,[contenteditable=true],[contenteditable='']";
 const BUTTONS="a,button,summary,label,input,textarea,select,[role=button],[role=link],[role=menuitem],[role=tab],[role=option],[role=switch],[role=checkbox],[role=radio],[onclick],[tabindex='0']";
-const by=e=>flat((e.getAttribute("aria-labelledby")||"").split(/\s+/).map(i=>i&&document.getElementById(i)?.textContent).join(" "));
-let tagged;const tags=()=>{if(!tagged){tagged=new Map();for(const l of document.querySelectorAll("label")){const c=l.control;if(c)tagged.set(c,[...(tagged.get(c)||[]),l])}}return tagged};
-const names=e=>[e.getAttribute("aria-label"),by(e),...(tags().get(e)||[]).map(l=>l.innerText),e.placeholder,e.matches("input[type=submit],input[type=button]")?e.value:"",e.matches(FIELDS)?"":e.innerText,e.title,e.getAttribute("alt")||e.querySelector?.("img[alt]")?.alt,e.name].map(flat).filter(Boolean);
+const by=e=>flat((e.getAttribute("aria-labelledby")||"").split(/\s+/).map(i=>i&&e.getRootNode().getElementById?.(i)?.textContent).join(" "));
+let tagged;const tags=()=>{if(!tagged){tagged=new Map();for(const l of deep("label")){const c=l.control;if(c)tagged.set(c,[...(tagged.get(c)||[]),l])}}return tagged};
+const said=function*(e,dull){yield e.getAttribute("aria-label");if(e.hasAttribute("aria-labelledby"))yield by(e);for(const l of tags().get(e)||[])yield words(l);yield e.placeholder;if(e.matches("input[type=submit],input[type=button]"))yield e.value;if(!dull?.(e)&&!e.matches(FIELDS))yield words(e);yield e.title;yield e.getAttribute("alt")||e.querySelector?.("img[alt]")?.alt;yield e.name};
+const called=function*(e,dull){for(const s of said(e,dull)){const n=flat(s);if(n)yield n}};
+const names=e=>[...called(e)],first=e=>called(e).next().value;
+"##
+
+/// Waits until an element has kept its place for two frames. Looking at a frame takes about 16 ms, so it
+/// only looks when something could be moving the element: a CSS or Web animation, or a script that wrote
+/// inline styles or a scroll that was under way in the last `RECENT` ms.
+const STILL: str = r##"window.__orlok_still??=(()=>{
+const RECENT=150,PAINT=/^(offset|computedOffset|easing|composite|opacity|visibility|fill|stroke\w*|filter|backdropFilter|background\w*|\w*color|\w*shadow|\w*radius|outline\w*)$/i,FLOW=/width|height|margin|padding|gap|flex|font-?size|grid-?template/i;
+const wrote=new WeakMap();let flow=-1e9;const born=document.readyState==="loading"?-1e9:performance.now();
+new MutationObserver(l=>{const now=performance.now();for(const{target:t}of l){wrote.set(t,now);if(FLOW.test(t.getAttribute("style")))flow=now}}).observe(document,{subtree:true,attributeFilter:["style"]});
+addEventListener("scroll",v=>wrote.set(v.target,performance.now()),{capture:true,passive:true});
+addEventListener("scrollend",v=>wrote.delete(v.target),{capture:true,passive:true});
+const up=e=>{const l=[];for(;e;e=e.assignedSlot||e.parentNode||e.host)l.push(e);return l};
+const animated=line=>line.filter(n=>n.getAnimations&&(n===document||n.host)).flatMap(n=>n.getAnimations()).filter(a=>{
+ const f=a.effect;if(a.playState!=="running"||a.timeline!==document.timeline||!f?.getKeyframes)return false;
+ const mine=!f.pseudoElement&&line.includes(f.target);return f.getKeyframes().some(k=>Object.keys(k).some(p=>mine?!PAINT.test(p):FLOW.test(p)))});
+const mid=e=>{const r=e.getBoundingClientRect();return[r.x+r.width/2,r.y+r.height/2]};
+return async(e,until)=>{
+ const line=up(e),since=performance.now()-RECENT,runs=animated(line);
+ if(!runs.length&&born<since&&flow<since&&!line.some(n=>wrote.get(n)>=since))return;
+ let a=mid(e),same=0;
+ while(same<2&&performance.now()<until){
+  // The timer is for hidden tabs, which draw nothing. On a busy machine a frame can take over 60 ms.
+  await new Promise(r=>{requestAnimationFrame(r);setTimeout(r,300)});
+  const b=mid(e);same=Math.abs(a[0]-b[0])+Math.abs(a[1]-b[1])<.1&&!runs.some(r=>r.pending)?same+1:0;a=b}
+}})();
 "##
 
 /// Finds the best visible match, scrolls to it and says where to press.
 const FIND: str = r##"
 const low=s=>flat(s).toLowerCase(),want=low(q);let hits=[];
-if(q.startsWith("css=")){hits=[...document.querySelectorAll(q.slice(4))].filter(seen)}
+if(q.startsWith("css=")){hits=deep(q.slice(4)).filter(seen)}
 else{
- const pool=[...document.querySelectorAll(typing?FIELDS:BUTTONS)].filter(seen);
- const pick=t=>pool.filter(e=>names(e).some(n=>t(low(n))));
- hits=pick(n=>n===want);if(!hits.length)hits=pick(n=>n.startsWith(want));if(!hits.length)hits=pick(n=>n.includes(want));
- if(!hits.length&&!typing){const any=[...document.body.querySelectorAll("*")].filter(e=>seen(e)&&low(e.innerText).includes(want));hits=any.filter(e=>!any.some(o=>o!==e&&e.contains(o)))}
- hits=hits.filter(e=>!hits.some(o=>o!==e&&e.contains(o)));
+ // Plain text that can't match is ruled out without asking for layout. Beyond ASCII, CSS capitals can change the letters.
+ const dull=e=>{if(e.childElementCount||!e.firstChild||e.shadowRoot)return false;const t=e.textContent;return!/[^\x00-\x7f]/.test(t)&&!low(t).includes(want)};
+ const rank=e=>{let best=0;for(const n of called(e,dull)){const l=low(n);if(l===want)return 3;best=Math.max(best,l.startsWith(want)?2:l.includes(want)?1:0)}return best};
+ let best=1;
+ for(const e of deep(typing?FIELDS:BUTTONS)){const r=rank(e);if(r<best||!seen(e))continue;if(r>best){best=r;hits=[]}hits.push(e)}
+ // Any other text: a box without it has nothing inside to look at, unless it has no layout of its own.
+ if(!hits.length&&!typing){const walk=p=>{if(p.shadowRoot)walk(p.shadowRoot);for(const e of p.children){const t=words(e),has=low(t).includes(want);if(!has&&t!==undefined&&getComputedStyle(e).display!=="contents")continue;if(has&&seen(e))hits.push(e);walk(e)}};walk(document.body)}
+ // Keep the innermost.
+ const outer=new Set();for(const e of hits)for(let p=up(e);p&&!outer.has(p);p=up(p))outer.add(p);
+ hits=hits.filter(e=>!outer.has(e));
 }
 if(!hits.length)return{found:0};
 const frame=()=>new Promise(r=>{requestAnimationFrame(r);setTimeout(r,60)});
 const aim=async e=>{let a=e.getBoundingClientRect();if(a.top<0||a.left<0||a.bottom>innerHeight||a.right>innerWidth){e.scrollIntoView({block:"center",inline:"nearest",behavior:"instant"});a=e.getBoundingClientRect();for(let i=0;i<30;i++){await frame();const b=e.getBoundingClientRect();if(Math.abs(a.x-b.x)+Math.abs(a.y-b.y)<.5)break;a=b}}
- const r=e.getBoundingClientRect(),x=Math.min(Math.max(r.x+r.width/2,1),innerWidth-1),y=Math.min(Math.max(r.y+r.height/2,1),innerHeight-1);let t=document.elementFromPoint(x,y);while(t?.shadowRoot?.elementFromPoint(x,y)&&t.shadowRoot.elementFromPoint(x,y)!==t)t=t.shadowRoot.elementFromPoint(x,y);
- return{x,y,rx:r.x,ry:r.y,rw:r.width,rh:r.height,open:!!t&&(e===t||e.contains(t)||t.contains(e)&&t.matches("label")),over:t?(names(t)[0]||t.tagName.toLowerCase()).slice(0,60):""}};
+ const r=e.getBoundingClientRect(),x=Math.min(Math.max(r.x+r.width/2,1),innerWidth-1),y=Math.min(Math.max(r.y+r.height/2,1),innerHeight-1);let t=document.elementFromPoint(x,y);for(let n=t;n;n=n.shadowRoot?.elementsFromPoint(x,y).find(o=>o.getRootNode()===n.shadowRoot))t=n;
+ return{x,y,rx:r.x,ry:r.y,rw:r.width,rh:r.height,open:!!t&&(inside(e,t)||t.matches("label")&&inside(t,e)),over:t?(first(t)||t.tagName.toLowerCase()).slice(0,60):""}};
 let clear=[],over="";const all=nth?hits.slice(nth-1,nth):hits.slice(0,20);
-for(const e of all){const p=await aim(e);if(p.open){clear.push([e,p]);break}over=p.over}
+const late=performance.now()+5000;for(const e of all){if(!typing)await __orlok_still(e,late);const p=await aim(e);if(p.open){clear.push([e,p]);break}over=p.over}
 if(!all.length)return{found:hits.length,few:true};
 if(!clear.length)return{found:hits.length,covered:over};
 const[e,p]=clear[0];const off=!!e.disabled||e.getAttribute("aria-disabled")==="true";
 let how="";
 if(typing&&!off){
- const tell=()=>{e.dispatchEvent(new Event("input",{bubbles:true}));e.dispatchEvent(new Event("change",{bubbles:true}))};
+ const tell=()=>{e.dispatchEvent(new Event("input",{bubbles:true,composed:true}));e.dispatchEvent(new Event("change",{bubbles:true}))};
  if(e.tagName==="SELECT"){const l=s=>flat(s).toLowerCase(),o=[...e.options].find(o=>l(o.text)===l(val)||o.value===val)||[...e.options].find(o=>l(o.text).includes(l(val)));if(!o)how="no option";else{e.value=o.value;tell();how="done"}}
  else if(/^(date|time|month|week|datetime-local|color|range)$/.test(e.type)){Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(e,val);tell();how="done"}
  else if(/^(checkbox|radio|file)$/.test(e.type)){how="not text"}
  else{e.focus();if(!append){if(e.select)e.select();else getSelection().selectAllChildren(e)}else if(e.setSelectionRange){const n=e.value.length;e.setSelectionRange(n,n)}how="keys"}
 }
-return{found:hits.length,x:p.x,y:p.y,rx:p.rx,ry:p.ry,rw:p.rw,rh:p.rh,checked:!!e.checked||e.getAttribute("aria-checked")==="true",name:(names(e)[0]||e.tagName.toLowerCase()).slice(0,80),off,how,tag:e.tagName.toLowerCase(),kind:e.type||""};
+return{found:hits.length,x:p.x,y:p.y,rx:p.rx,ry:p.ry,rw:p.rw,rh:p.rh,checked:!!e.checked||e.getAttribute("aria-checked")==="true",name:(first(e)||e.tagName.toLowerCase()).slice(0,80),off,how,tag:e.tagName.toLowerCase(),kind:e.type||""};
 "##
 
 /// What is on screen, as short lines an agent can act on.
 const LOOK: str = r##"
-const out=[],done=new Set();
-const top=[...document.querySelectorAll("dialog,[role=dialog],[role=alertdialog]")].filter(d=>seen(d)&&(d.matches(":modal")||d.getAttribute("aria-modal")==="true")).at(-1);
+const out=[],done=new Set();let more=0;
+const written=e=>{for(let c=e.firstChild;c;c=c.nextSibling)if(c.nodeType===3&&/\S/.test(c.data))return true;return false};
+const top=deep("dialog,[role=dialog],[role=alertdialog]").filter(d=>seen(d)&&(d.matches(":modal")||d.getAttribute("aria-modal")==="true")).at(-1);
 if(top)out.push("(only the dialog on top)");
-for(const e of (top||document).querySelectorAll("h1,h2,h3,[role=alert],[role=status],"+BUTTONS)){
- if(!seen(e)||e.matches("label")||done.has(e))continue;done.add(e);
+for(const e of deep("h1,h2,h3,[role=alert],[role=status],"+BUTTONS)){
+ if(top&&(e===top||!inside(top,e))||!seen(e)||e.matches("label")||done.has(e))continue;done.add(e);
  const head=e.matches("h1,h2,h3"),say=e.matches("[role=alert],[role=status]"),field=e.matches(FIELDS);
- if(!head&&!field&&e.parentElement?.closest("a,button"))continue;
- const n=(names(e)[0]||"").slice(0,80);if(!n&&!field)continue;
+ if(!head&&!field){let p=up(e);while(p&&!p.matches("a,button"))p=up(p);if(p)continue}
+ // Past the last line shown only the count matters.
+ if(out.length>=200&&(field||written(e))){more++;continue}
+ const n=(first(e)||"").slice(0,80);if(!n&&!field)continue;
  const kind=head?"#":say?"!":field?(e.type==="checkbox"||e.type==="radio"?"[check]":"[field]"):e.tagName==="A"?"[link]":"[button]";
  const now=field?(/checkbox|radio/.test(e.type)?(e.checked?" = on":" = off"):e.type==="password"?(e.value?" = ***":""):e.tagName==="SELECT"?" = "+flat(e.selectedOptions[0]?.text):e.value?" = "+flat(e.value).slice(0,60):""):"";
  out.push(kind+" "+(n||"(no name)")+now+(e.disabled?" (disabled)":""));
 }
-return out.slice(0,200).join("\n")+(out.length>200?"\n... "+(out.length-200)+" more":"");
+return out.slice(0,200).join("\n")+(out.length+more>200?"\n... "+(out.length+more-200)+" more":"");
 "##
 
-/// Pre-compiled helper kit installed once per document in V8 by the daemon.
-const KIT: str = r##"window.__orlok_kit={find:async(q,typing,val,nth,append)=>{
-const flat=s=>(s||"").replace(/\s+/g," ").trim();
-const seen=e=>{const r=e.getBoundingClientRect();return r.width>1&&r.height>1&&e.checkVisibility({visibilityProperty:true,opacityProperty:true})};
-const FIELDS="input:not([type=hidden]):not([type=submit]):not([type=button]),textarea,select,[contenteditable=true],[contenteditable='']";
-const BUTTONS="a,button,summary,label,input,textarea,select,[role=button],[role=link],[role=menuitem],[role=tab],[role=option],[role=switch],[role=checkbox],[role=radio],[onclick],[tabindex='0']";
-const by=e=>flat((e.getAttribute("aria-labelledby")||"").split(/\s+/).map(i=>i&&document.getElementById(i)?.textContent).join(" "));
-let tagged;const tags=()=>{if(!tagged){tagged=new Map();for(const l of document.querySelectorAll("label")){const c=l.control;if(c)tagged.set(c,[...(tagged.get(c)||[]),l])}}return tagged};
-const names=e=>[e.getAttribute("aria-label"),by(e),...(tags().get(e)||[]).map(l=>l.innerText),e.placeholder,e.matches("input[type=submit],input[type=button]")?e.value:"",e.matches(FIELDS)?"":e.innerText,e.title,e.getAttribute("alt")||e.querySelector?.("img[alt]")?.alt,e.name].map(flat).filter(Boolean);
-const low=s=>flat(s).toLowerCase(),want=low(q);let hits=[];
-if(q.startsWith("css=")){hits=[...document.querySelectorAll(q.slice(4))].filter(seen)}
-else{
- const pool=[...document.querySelectorAll(typing?FIELDS:BUTTONS)].filter(seen);
- const pick=t=>pool.filter(e=>names(e).some(n=>t(low(n))));
- hits=pick(n=>n===want);if(!hits.length)hits=pick(n=>n.startsWith(want));if(!hits.length)hits=pick(n=>n.includes(want));
- if(!hits.length&&!typing){const any=[...document.body.querySelectorAll("*")].filter(e=>seen(e)&&low(e.innerText).includes(want));hits=any.filter(e=>!any.some(o=>o!==e&&e.contains(o)))}
- hits=hits.filter(e=>!hits.some(o=>o!==e&&e.contains(o)));
+/// `FIND` and `LOOK` as functions, installed once per document by the daemon.
+fn kit() -> str {
+    "window.__orlok_kit={find:async(q,typing,val,nth,append)=>{$EYES$FIND},look:()=>{${EYES}return location.href+\"\\n\"+document.title+\"\\n\"+(()=>{$LOOK})()}};1"
 }
-if(!hits.length)return{found:0};
-const frame=()=>new Promise(r=>{requestAnimationFrame(r);setTimeout(r,60)});
-const aim=async e=>{let a=e.getBoundingClientRect();if(a.top<0||a.left<0||a.bottom>innerHeight||a.right>innerWidth){e.scrollIntoView({block:"center",inline:"nearest",behavior:"instant"});a=e.getBoundingClientRect();for(let i=0;i<30;i++){await frame();const b=e.getBoundingClientRect();if(Math.abs(a.x-b.x)+Math.abs(a.y-b.y)<.5)break;a=b}}
- const r=e.getBoundingClientRect(),x=Math.min(Math.max(r.x+r.width/2,1),innerWidth-1),y=Math.min(Math.max(r.y+r.height/2,1),innerHeight-1);let t=document.elementFromPoint(x,y);while(t?.shadowRoot?.elementFromPoint(x,y)&&t.shadowRoot.elementFromPoint(x,y)!==t)t=t.shadowRoot.elementFromPoint(x,y);
- return{x,y,rx:r.x,ry:r.y,rw:r.width,rh:r.height,open:!!t&&(e===t||e.contains(t)||t.contains(e)&&t.matches("label")),over:t?(names(t)[0]||t.tagName.toLowerCase()).slice(0,60):""}};
-let clear=[],over="";const all=nth?hits.slice(nth-1,nth):hits.slice(0,20);
-for(const e of all){const p=await aim(e);if(p.open){clear.push([e,p]);break}over=p.over}
-if(!all.length)return{found:hits.length,few:true};
-if(!clear.length)return{found:hits.length,covered:over};
-const[e,p]=clear[0];const off=!!e.disabled||e.getAttribute("aria-disabled")==="true";
-let how="";
-if(typing&&!off){
- const tell=()=>{e.dispatchEvent(new Event("input",{bubbles:true}));e.dispatchEvent(new Event("change",{bubbles:true}))};
- if(e.tagName==="SELECT"){const l=s=>flat(s).toLowerCase(),o=[...e.options].find(o=>l(o.text)===l(val)||o.value===val)||[...e.options].find(o=>l(o.text).includes(l(val)));if(!o)how="no option";else{e.value=o.value;tell();how="done"}}
- else if(/^(date|time|month|week|datetime-local|color|range)$/.test(e.type)){Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(e,val);tell();how="done"}
- else if(/^(checkbox|radio|file)$/.test(e.type)){how="not text"}
- else{e.focus();if(!append){if(e.select)e.select();else getSelection().selectAllChildren(e)}else if(e.setSelectionRange){const n=e.value.length;e.setSelectionRange(n,n)}how="keys"}
-}
-return{found:hits.length,x:p.x,y:p.y,rx:p.rx,ry:p.ry,rw:p.rw,rh:p.rh,checked:!!e.checked||e.getAttribute("aria-checked")==="true",name:(names(e)[0]||e.tagName.toLowerCase()).slice(0,80),off,how,tag:e.tagName.toLowerCase(),kind:e.type||""};
-},look:()=>{
-const flat=s=>(s||"").replace(/\s+/g," ").trim();
-const seen=e=>{const r=e.getBoundingClientRect();return r.width>1&&r.height>1&&e.checkVisibility({visibilityProperty:true,opacityProperty:true})};
-const FIELDS="input:not([type=hidden]):not([type=submit]):not([type=button]),textarea,select,[contenteditable=true],[contenteditable='']";
-const BUTTONS="a,button,summary,label,input,textarea,select,[role=button],[role=link],[role=menuitem],[role=tab],[role=option],[role=switch],[role=checkbox],[role=radio],[onclick],[tabindex='0']";
-const by=e=>flat((e.getAttribute("aria-labelledby")||"").split(/\s+/).map(i=>i&&document.getElementById(i)?.textContent).join(" "));
-let tagged;const tags=()=>{if(!tagged){tagged=new Map();for(const l of document.querySelectorAll("label")){const c=l.control;if(c)tagged.set(c,[...(tagged.get(c)||[]),l])}}return tagged};
-const names=e=>[e.getAttribute("aria-label"),by(e),...(tags().get(e)||[]).map(l=>l.innerText),e.placeholder,e.matches("input[type=submit],input[type=button]")?e.value:"",e.matches(FIELDS)?"":e.innerText,e.title,e.getAttribute("alt")||e.querySelector?.("img[alt]")?.alt,e.name].map(flat).filter(Boolean);
-const out=[],done=new Set();
-const top=[...document.querySelectorAll("dialog,[role=dialog],[role=alertdialog]")].filter(d=>seen(d)&&(d.matches(":modal")||d.getAttribute("aria-modal")==="true")).at(-1);
-if(top)out.push("(only the dialog on top)");
-for(const e of (top||document).querySelectorAll("h1,h2,h3,[role=alert],[role=status],"+BUTTONS)){
- if(!seen(e)||e.matches("label")||done.has(e))continue;done.add(e);
- const head=e.matches("h1,h2,h3"),say=e.matches("[role=alert],[role=status]"),field=e.matches(FIELDS);
- if(!head&&!field&&e.parentElement?.closest("a,button"))continue;
- const n=(names(e)[0]||"").slice(0,80);if(!n&&!field)continue;
- const kind=head?"#":say?"!":field?(e.type==="checkbox"||e.type==="radio"?"[check]":"[field]"):e.tagName==="A"?"[link]":"[button]";
- const now=field?(/checkbox|radio/.test(e.type)?(e.checked?" = on":" = off"):e.type==="password"?(e.value?" = ***":""):e.tagName==="SELECT"?" = "+flat(e.selectedOptions[0]?.text):e.value?" = "+flat(e.value).slice(0,60):""):"";
- out.push(kind+" "+(n||"(no name)")+now+(e.disabled?" (disabled)":""));
-}
-return location.href+"\n"+document.title+"\n"+out.slice(0,200).join("\n")+(out.length>200?"\n... "+(out.length-200)+" more":"");
-}};1"##

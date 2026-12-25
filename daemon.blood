@@ -211,13 +211,15 @@ fn serve(dir: str, port: u16, tid: str, dim: str) needs { World } fails { Fail }
     let sock = "$dir/orlok.sock"
     let c = Chrome.dial(port, "/devtools/page/$tid")?
     defer Chrome.hang_up(move c)
+    c.page = tid.clone()
     prep_active(mut c, dir, "")?
-    let _ = c.post("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quote(KIT)}}")?
+    let tools = kit()
+    let _ = c.post("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quote(tools)}}")?
     // Drain the initial enable responses and install the pre-compiled V8 helper kit.
-    let _ = c.eval(KIT)?
+    let _ = c.eval(tools)?
     c.warm = true
-    // Reports the address of every tab, so `state save` also knows pop-ups and tabs in the background.
-    let _ = c.call("Target.setDiscoverTargets", "{\"discover\":true}")?
+    let _ = c.post("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quote(STILL)}}")?
+    let _ = c.eval(STILL)?
 
     let _ = try std.sys.Fs.remove(sock)
     let listener = try { std.sys.Unix.listen(sock, 16i32)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not bind $sock" } }
@@ -276,6 +278,9 @@ fn handle_client(mut c: Chrome, client: std.os.Fd, dim: str, dir: str) -> bool n
         let _ = try send_pkt(client, 88u8, [0u8])
         return false
     }
+    // Tabs opened before this command are not its doing, and another process may have told about them.
+    let _ = try drain_chrome(mut c)
+    c.opened = []
     let code = 0u8
     let keep = true
     provide { SockStdio(client) } {
