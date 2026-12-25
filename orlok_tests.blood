@@ -747,8 +747,10 @@ test "browser: a device sets density, layout, touch and size, and reset undoes a
 const PREFS: str = "(async()=>[...['(prefers-color-scheme:dark)','(prefers-reduced-motion:reduce)','(forced-colors:active)','(prefers-contrast:more)'].map(q=>+matchMedia(q).matches),navigator.language,(0.5).toLocaleString(),(await navigator.permissions.query({name:'geolocation'})).state,(await navigator.permissions.query({name:'camera'})).state].join(' '))()"
 
 fn pref_steps(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
-    // The computer running this may itself ask for less motion, for example.
+    // The computer running this may itself ask for less motion, as GitHub's Macs do.
     let before = seen_by(mut c, PREFS)?
+    act_attached(mut c, parse(split_line("emulate reduced-motion no-preference"))?, "", dir)?
+    let moving = seen_by(mut c, "''+matchMedia('(prefers-reduced-motion:no-preference)').matches")?
     for line in ["emulate dark", "emulate reduced-motion", "emulate forced-colors", "emulate contrast more", "emulate locale es-AR", "emulate permissions geolocation,camera=denied"] {
         act_attached(mut c, parse(split_line(line))?, "", dir)?
     }
@@ -756,14 +758,14 @@ fn pref_steps(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
     let bad = (try act_attached(mut c, parse(["emulate", "permissions", "nope"])?, "", dir)).is_err()
     act_attached(mut c, parse(["emulate", "reset"])?, "", dir)?
     let after = seen_by(mut c, PREFS)?
-    "$on|$bad|$before|$after"
+    "$moving|$on|$bad|${if after == before { "as before" } else { "$before, then $after" }}"
 }
 
 @tag("browser")
 test "browser: preferences, locale and permissions add up until reset" {
     provide { std.sys.Host } {
         let bin = browser()
-        assert with_page(bin, "<h1>Hi</h1>", "prefs")? == "1 1 1 1 es-AR 0,5 granted denied|true|0 0 0 0 en-US 0.5 prompt prompt|0 0 0 0 en-US 0.5 prompt prompt"
+        assert with_page(bin, "<h1>Hi</h1>", "prefs")? == "true|1 1 1 1 es-AR 0,5 granted denied|true|as before"
     }
 }
 
