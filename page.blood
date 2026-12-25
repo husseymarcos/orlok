@@ -107,6 +107,8 @@ fn enable_async(mut c: Chrome) needs { std.sys.Net, std.sys.Random } fails { Fai
     let _ = c.post("Page.enable", "{}")?
     let _ = c.post("Network.enable", "{}")?
     let _ = c.post("Target.setDiscoverTargets", "{\"discover\":true,\"filter\":[{\"type\":\"page\"}]}")?
+    // Before Runtime.enable, so that `sync_id` also covers the messages Log.enable replays.
+    let _ = c.post("Log.enable", "{}")?
     c.sync_id = c.post("Runtime.enable", "{}")?
     c.notes = []
 }
@@ -212,6 +214,7 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
             act_attached(mut c, ask, had[1].clone(), dir)?
             flush_logs(dir, c.logs)
             flush_net_log(dir, c.net_log)
+            save_str_map("$dir/requests.json", c.requests)?
             for dl in c.downloads { say("downloaded $dir/downloads/$dl") }
             for n in c.notes { std.sys.Stdio.eprintln(n) }
             if !there("$dir/orlok.sock") { spawn_daemon(dir, info.0, c.page, had[1]) }
@@ -246,6 +249,7 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
     if !ask.shot.is_empty() { capture(mut c, ask.shot, ask.full, ask.scale, dim, ask.el)? }
     flush_logs(dir, c.logs)
     flush_net_log(dir, c.net_log)
+    save_str_map("$dir/requests.json", c.requests)?
     for n in c.notes { std.sys.Stdio.eprintln(n) }
     if door(dir) is .Some(info) {
         let after = try { std.sys.Fs.read_text("$dir/tab")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
@@ -261,6 +265,8 @@ fn prep_active(mut c: Chrome, dir: str, one_shot_header: str) needs { World } fa
         return
     }
     load_dialog_policy(mut c, dir)
+    // Requests that the last connection saw start can still fail on this one.
+    c.requests = load_str_map("$dir/requests.json")
     enable_async(mut c)?
     let _ = c.post("Browser.setDownloadBehavior", "{\"behavior\":\"allow\",\"downloadPath\":${quote("$dir/downloads")},\"eventsEnabled\":true}")?
     apply_headers(mut c, dir, one_shot_header)?

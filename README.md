@@ -29,7 +29,7 @@ a shadow root.
 
 - **Navigation & tabs:** `open`, `back`, `forward`, `reload`, `tabs`, `tab N|new|close`, `frame SEL|top`
 - **Interaction:** `click` (`--follow` goes to the tab it opens), `dblclick`, `rightclick`, `hover`, `drag`, `type` (`--append`), `select`, `check`/`uncheck`, `upload`, `press` (supports chords like `Control+a`, `Shift+Tab`), `scroll`
-- **Inspection & capture:** `see`, `url`, `title`, `text`, `html`, `wait` (`--gone`, `--url`, `--timeout`), `shot` (`--full`, `--scale`, `--el`), `pdf`, `downloads`, `console`, `network`, `eval`
+- **Inspection & capture:** `see`, `url`, `title`, `text`, `html`, `wait` (`--gone`, `--url`, `--timeout`), `shot` (`--full`, `--scale`, `--el`), `pdf`, `downloads`, `console` (`error|warning|clear`), `network`, `eval`
 - **State, emulation & mocking:** `cookies`, `storage` (`--session`), `state save|load`, `header`, `emulate` (`dark|light|print|screen|offline|phone|geo|tz|ua`), `route` (mock/abort requests), `dialog`, `batch` (multi-step stdin over one connection), `close`
 
 ## Install
@@ -90,7 +90,7 @@ median of 9 runs):
 - `--headed` launches a visible browser window.
 - `alert`, `confirm` and `prompt` boxes are dismissed by default, or configured with `orlok dialog`.
 - Page errors are printed if they happen while a command runs, and console/network activity can be
-  inspected with `orlok console` and `orlok network`.
+  inspected with `orlok console` and `orlok network`. Both show failed requests with their address.
 - While Chrome is open, other programs on your computer can control it, as with any browser in
   remote debugging mode. `close` quits it and deletes its cookies.
 - Every pull request is tested with `chrome-headless-shell` on Linux (x86_64) and macOS (Apple silicon).
