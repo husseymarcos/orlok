@@ -106,6 +106,7 @@ fn start_browser(bin: str, dir: str, headed: bool, size: str) -> Chrome needs { 
 fn enable_async(mut c: Chrome) needs { std.sys.Net, std.sys.Random } fails { Fail } {
     let _ = c.post("Page.enable", "{}")?
     let _ = c.post("Network.enable", "{}")?
+    let _ = c.post("Target.setDiscoverTargets", "{\"discover\":true,\"filter\":[{\"type\":\"page\"}]}")?
     c.sync_id = c.post("Runtime.enable", "{}")?
     c.notes = []
 }
@@ -155,7 +156,7 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
     // The daemon does not switch a page to phone mode, only `open_new` does.
     let turns_phone = ask.phone && (load_str_map("$dir/emulate.json").get("mobile") ?? "") != "1"
     // Ultra-fast path: proxy to the persistent Unix-socket daemon BEFORE touching any files on disk.
-    let use_daemon = cmd != "close" && cmd != "downloads" && cmd != "tabs" && cmd != "tab" && cmd != "batch" && !(cmd == "open" && (ask.headed || !ask.size.is_empty()))
+    let use_daemon = cmd != "close" && cmd != "downloads" && cmd != "tabs" && cmd != "tab" && cmd != "batch" && !ask.follow && !(cmd == "open" && (ask.headed || !ask.size.is_empty()))
     if use_daemon {
         if try_daemon(dir, raw_args) is .Some(code) { return code }
     }
@@ -207,12 +208,13 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
         let tid = had[0].clone()
         if (try Chrome.dial(info.0, "/devtools/page/$tid")) is .Ok(c) {
             defer Chrome.hang_up(move c)
+            c.page = tid.clone()
             act_attached(mut c, ask, had[1].clone(), dir)?
             flush_logs(dir, c.logs)
             flush_net_log(dir, c.net_log)
             for dl in c.downloads { say("downloaded $dir/downloads/$dl") }
             for n in c.notes { std.sys.Stdio.eprintln(n) }
-            if !there("$dir/orlok.sock") { spawn_daemon(dir, info.0, tid, had[1]) }
+            if !there("$dir/orlok.sock") { spawn_daemon(dir, info.0, c.page, had[1]) }
             return 0u8
         }
     }
@@ -270,6 +272,7 @@ fn act_attached(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fai
     let cmd = ask.words[0].clone()
     let arg = if ask.words.len() > 1 { ask.words[1].clone() } else { "" }
     let shot = ask.shot.clone()
+    if ask.follow && cmd != "click" && cmd != "dblclick" && cmd != "press" { fail Fail { msg: "--follow works with click, dblclick and press" } }
     if cmd == "batch" {
         handle_batch(mut c, dim, dir)?
         return
@@ -426,6 +429,11 @@ fn act_attached(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fai
         if !c.warm && there("$dir/emulate.json") { apply_emulation(mut c, dir)? }
         shot = move arg
     }
+    if ask.follow {
+        follow_opened(mut c, dim, dir, need_paint)?
+    } else if !c.opened.is_empty() {
+        tell_opened(mut c, cmd.ends_with("click") || cmd == "press")?
+    }
     if !shot.is_empty() { capture(mut c, shot, ask.full, ask.scale, dim, ask.el)? }
 }
 
@@ -446,13 +454,13 @@ fn history_step(mut c: Chrome, delta: i64) needs { World } fails { Fail } {
 }
 
 fn read_dom(mut c: Chrome, target: str, want_html: bool) needs { World } fails { Fail } {
-    let prop = if want_html { "outerHTML" } else { "innerText" }
+    let get = if want_html { "el.outerHTML" } else { "words(el)" }
     if target.is_empty() {
-        let code = if want_html { "document.documentElement.outerHTML" } else { "document.body?.innerText||''" }
+        let code = if want_html { "document.documentElement.outerHTML" } else { "(()=>{${EYES}return words(document.body)||''})()" }
         say(c.eval(code)?.as_str() ?? "")
         return
     }
-    let js = "(q=>{${EYES}let el=null;if(q.startsWith('css='))el=document.querySelector(q.slice(4));else{const low=s=>flat(s).toLowerCase(),want=low(q);const pool=[...document.querySelectorAll(BUTTONS+',h1,h2,h3,p,div,section,article')];el=pool.find(e=>names(e).some(n=>low(n)===want)&&seen(e))||pool.find(e=>low(e.innerText).includes(want)&&seen(e))||null}return el?el.$prop:null})(${quote(target)})"
+    let js = "(q=>{${EYES}let el=null;if(q.startsWith('css='))el=deep(q.slice(4))[0];else{const low=s=>flat(s).toLowerCase(),want=low(q);const pool=deep(BUTTONS+',h1,h2,h3,p,div,section,article');el=pool.find(e=>names(e).some(n=>low(n)===want)&&seen(e))||pool.find(e=>low(words(e)).includes(want)&&seen(e))||null}return el?$get:null})(${quote(target)})"
     let v = c.eval(js)?
     if v is std.json.Value.Null { fail Fail { msg: "can't find \"$target\" on the page" } }
     say(v.as_str() ?? "")
@@ -587,7 +595,7 @@ fn wait_for(mut c: Chrome, text: str, gone: bool, url_wait: bool, timeout_ms: u6
         c.settle()?
         return
     }
-    let code = "(q=>{${EYES}if(q.startsWith('css='))return[...document.querySelectorAll(q.slice(4))].some(seen);return flat(document.body?.innerText).toLowerCase().includes(flat(q).toLowerCase())})(${quote(text)})"
+    let code = "(q=>{${EYES}if(q.startsWith('css='))return deep(q.slice(4)).some(seen);return flat(words(document.body)).toLowerCase().includes(flat(q).toLowerCase())})(${quote(text)})"
     let nap = 5u64
     while true {
         let present = c.eval(code)?.as_bool() ?? false

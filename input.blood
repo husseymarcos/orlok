@@ -98,7 +98,7 @@ fn do_select(mut c: Chrome, field: str, option: str, nth: u64) needs { World } f
 }
 
 fn do_upload(mut c: Chrome, field: str, files_arg: str, nth: u64) needs { World } fails { Fail } {
-    let js = "(q,nth)=>{${EYES}let hits=[];if(q.startsWith('css='))hits=[...document.querySelectorAll(q.slice(4))];else{const all=[...document.querySelectorAll('input[type=file]')];const low=s=>flat(s).toLowerCase(),want=low(q);hits=all.filter(e=>names(e).some(n=>low(n)===want));if(!hits.length)hits=all.filter(e=>names(e).some(n=>low(n).includes(want)));if(!hits.length&&all.length===1&&(want===''||want==='file'))hits=all}const el=nth?hits[nth-1]:hits[0];if(!el)return null;window.__orlok_up=el;return names(el)[0]||el.name||'file'}"
+    let js = "(q,nth)=>{${EYES}let hits=[];if(q.startsWith('css='))hits=deep(q.slice(4));else{const all=deep('input[type=file]');const low=s=>flat(s).toLowerCase(),want=low(q);hits=all.filter(e=>names(e).some(n=>low(n)===want));if(!hits.length)hits=all.filter(e=>names(e).some(n=>low(n).includes(want)));if(!hits.length&&all.length===1&&(want===''||want==='file'))hits=all}const el=nth?hits[nth-1]:hits[0];if(!el)return null;window.__orlok_up=el;return names(el)[0]||el.name||'file'}"
     let found = c.eval("($js)(${quote(field)},$nth)")?
     if found is std.json.Value.Null { fail Fail { msg: "can't find file input \"$field\"" } }
     let name = found.as_str() ?? "file"

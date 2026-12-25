@@ -57,6 +57,7 @@ options:
   --scale N           pixels per point in screenshots, 1 to 3 (default 1)
   --nth N             use match N when several share the same text
   --append            append to existing field text instead of replacing (with type)
+  --follow            go to the tab this opens (with click, dblclick or press)
   --frame SEL         run this command inside iframe SEL
   --session           use sessionStorage instead of localStorage (with storage)
   --header K:V        add a one-shot HTTP header
@@ -86,6 +87,7 @@ struct Ask {
     full: bool = false,
     headed: bool = false,
     append: bool = false,
+    follow: bool = false,
     session: bool = false,
     gone: bool = false,
     url_wait: bool = false,
@@ -110,6 +112,8 @@ fn parse(args: Vec<str>) -> Ask fails { Fail } {
             ask.headed = true
         } else if a == "--append" {
             ask.append = true
+        } else if a == "--follow" {
+            ask.follow = true
         } else if a == "--session" {
             ask.session = true
         } else if a == "--gone" {

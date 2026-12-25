@@ -26,6 +26,7 @@ test "options" {
     assert ask.size == "360x740"
     assert ask.shot == "a.png"
     assert ask.scale == 2
+    assert parse(["click", "Terms", "--follow"])?.follow
     let raw = parse(["type", "Note", "--", "--phone"])?
     assert raw.words[2] == "--phone"
 }
@@ -188,29 +189,90 @@ fn look_at(bin: str, dir: str, html: str, code: str) -> (str, u64) needs { World
     (said?.as_str() ?? "", took)
 }
 
-// The tests below need a browser: they check nothing unless ORLOK_CHROME is set.
+/// The browser for the tests tagged "browser". Without one they fail here, so that they never pass
+/// unchecked; `./test.sh` skips them instead.
+fn browser() -> str needs { std.sys.Env, std.r#test.Asserts } {
+    let bin = std.sys.Env.var("ORLOK_CHROME") ?? ""
+    std.r#test.assert_msg(!bin.is_empty(), "set ORLOK_CHROME to a browser, or run ./test.sh to skip the browser tests")
+    move bin
+}
 
+@tag("browser")
 test "browser: a request that never ends holds a page for STUCK, not PATIENCE" {
     provide { std.sys.Host } {
-        if std.sys.Env.var("ORLOK_CHROME") is .Some(bin) {
-            // Connections are accepted by the system and never answered.
-            let mute = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port: 0u16 }, std.sys.ListenOptions {})?
-            defer std.sys.Net.close_quiet(move mute)
-            let port = std.sys.Net.local_port(mute)?
-            let (_, took) = visit(bin, "<script>fetch('http://127.0.0.1:$port')</script>", "''")?
-            assert took >= STUCK
-            assert took < PATIENCE / 2
-        }
+        let bin = browser()
+        // Connections are accepted by the system and never answered.
+        let mute = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port: 0u16 }, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move mute)
+        let port = std.sys.Net.local_port(mute)?
+        let (_, took) = visit(bin, "<script>fetch('http://127.0.0.1:$port')</script>", "''")?
+        assert took >= STUCK
+        assert took < PATIENCE / 2
     }
 }
 
+@tag("browser")
 test "browser: fields are named by all their labels" {
     provide { std.sys.Host } {
-        if std.sys.Env.var("ORLOK_CHROME") is .Some(bin) {
-            let html = "<label for=a>Mail</label><label for=a>Address</label><input id=a><label>Agree <input type=checkbox></label><button>Go</button>"
-            let (said, _) = visit(bin, html, "(()=>{$EYES return [...document.querySelectorAll('input,button')].map(e=>names(e).join('+')).join('|')})()")?
-            assert said == "Mail+Address|Agree|Go"
+        let bin = browser()
+        let html = "<label for=a>Mail</label><label for=a>Address</label><input id=a><label>Agree <input type=checkbox></label><button>Go</button>"
+        let (said, _) = visit(bin, html, "(()=>{$EYES return [...document.querySelectorAll('input,button')].map(e=>names(e).join('+')).join('|')})()")?
+        assert said == "Mail+Address|Agree|Go"
+    }
+}
+
+/// Nested open shadow roots, a button named by slotted text, and a dialog around slotted content.
+const SHADOWS: str = r##"<h1>Light</h1><div id=h></div><x-btn>Save <b>draft</b></x-btn><x-dlg><button>Slotted</button></x-dlg><svg width=99 height=20><title>Tip</title><text y=15>Chart</text></svg><script>
+window.log=[];const r=h.attachShadow({mode:"open"});r.innerHTML="<button>Outer</button><div id=n></div>";r.querySelector("button").onclick=()=>log.push("outer");
+const n=r.getElementById("n").attachShadow({mode:"open"});n.innerHTML="<label for=m>Mail</label><input id=m><p>Deep para</p><button class=deep>Nested</button><label>Avatar <input type=file></label><i style='display:none'>Hidden</i>";n.querySelector(".deep").onclick=()=>log.push("nested");
+const put=(name,html)=>customElements.define(name,class extends HTMLElement{constructor(){super();this.attachShadow({mode:"open"}).innerHTML=html}});
+put("x-btn","<button onclick='log.push(\"saved\")'><slot></slot></button>");put("x-dlg","<dialog><h2>Sure?</h2><slot></slot></dialog>");
+</script>"##
+
+fn use_shadows(bin: str, dir: str) -> str needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    let got = try walk_shadows(mut c, dir)
+    let _ = try c.call("Browser.close", "{}")
+    got?
+}
+
+fn walk_shadows(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
+    try { std.sys.write_text("$dir/page.html", SHADOWS)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
+    let _ = open(mut c, "$dir/page.html", "", [], dir)?
+    let look = "(()=>{$EYES$LOOK})()"
+    let first = c.eval(look)?.as_str() ?? ""
+    for q in ["Outer", "Nested", "css=.deep", "Save draft", "Deep para"] {
+        let hit = find(mut c, q, false, "", 0, false)?
+        press_at(mut c, hit)?
+    }
+    fill(mut c, "Mail", "a@b.c", 0, false, false)?
+    do_upload(mut c, "Avatar", "$dir/page.html", 0)?
+    wait_for(mut c, "Deep para", false, false, 1000)?
+    wait_for(mut c, "css=.deep", false, false, 1000)?
+    wait_for(mut c, "Hidden", true, false, 1000)?
+    read_dom(mut c, "css=.deep", false)?
+    let did = c.eval("(()=>{const r=h.shadowRoot.getElementById('n').shadowRoot;return log.join()+' '+r.querySelector('#m').value+' '+r.querySelector('[type=file]').files[0].name})()")?.as_str() ?? ""
+    let read = c.eval("(()=>{${EYES}return flat(words(document.body))})()")?.as_str() ?? ""
+    let _ = c.eval("document.querySelector('x-dlg').shadowRoot.querySelector('dialog').showModal()")?
+    let last = c.eval(look)?.as_str() ?? ""
+    "$first\n--\n$did\n--\n$read\n--\n$last"
+}
+
+@tag("browser")
+test "browser: elements in open shadow roots are found and used" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let dir = "$root/b"
+        let got = try use_shadows(bin, dir)
+        for _ in 0..100 {
+            if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
+            std.sys.Clock.sleep(std.time.millis(30))
         }
+        std.r#test.TempDir.close(move tmp)?
+        assert got? == "# Light\n[button] Outer\n[field] Mail\n[button] Nested\n[field] Avatar\n[button] Save draft\n--\nouter,nested,nested,saved a@b.c page.html\n--\nLight Outer Mail Deep para NestedAvatar Save draftChart\n--\n(only the dialog on top)\n# Sure?\n[button] Slotted"
     }
 }
 
@@ -226,21 +288,21 @@ fn time_new(bin: str, dir: str, url: str) -> u64 needs { World } fails { Fail } 
     took
 }
 
+@tag("browser")
 test "browser: a new tab does not miss the end of a quick page" {
     provide { std.sys.Host } {
-        if std.sys.Env.var("ORLOK_CHROME") is .Some(bin) {
-            for url in ["about:blank", "about:version"] {
-                let tmp = std.r#test.TempDir.new()?
-                let root = tmp.path()
-                let dir = "$root/b"
-                let got = try time_new(bin, dir, url)
-                for _ in 0..100 {
-                    if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
-                    std.sys.Clock.sleep(std.time.millis(30))
-                }
-                std.r#test.TempDir.close(move tmp)?
-                assert got? < STUCK
+        let bin = browser()
+        for url in ["about:blank", "about:version"] {
+            let tmp = std.r#test.TempDir.new()?
+            let root = tmp.path()
+            let dir = "$root/b"
+            let got = try time_new(bin, dir, url)
+            for _ in 0..100 {
+                if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
+                std.sys.Clock.sleep(std.time.millis(30))
             }
+            std.r#test.TempDir.close(move tmp)?
+            assert got? < STUCK
         }
     }
 }
@@ -269,21 +331,21 @@ fn aims(bin: str, dir: str, html: str, cases: Vec<str>) -> Vec<str> needs { Worl
     got?
 }
 
+@tag("browser")
 test "browser: a moving element is pressed where it stops, a still one without waiting for a frame" {
     provide { std.sys.Host } {
-        if std.sys.Env.var("ORLOK_CHROME") is .Some(bin) {
-            let html = "<style>body{margin:0}button{position:absolute;left:0;top:50px;width:20px;height:20px;padding:0;overflow:hidden}.on{transform:translateX(400px);transition:transform .3s}i{position:absolute;top:200px;width:9px;height:9px;animation:r 1s infinite}@keyframes r{to{transform:rotate(1turn)}}</style><button id=b>Go</button><i></i><script>var frames=0,raf=requestAnimationFrame.bind(window);window.requestAnimationFrame=f=>{frames++;return raf(f)};function slide(){const from=performance.now();(function f(){const p=Math.min((performance.now()-from)/300,1);b.style.left=p*200+'px';if(p<1)raf(f)})()}</script>"
-            let tmp = std.r#test.TempDir.new()?
-            let root = tmp.path()
-            // Still beside a spinner, moved by CSS, still again, moved by a script, still again.
-            let got = try aims(bin, "$root/b", html, ["0", "b.className='on'", "0", "slide()", "0"])
-            for _ in 0..100 {
-                if !there("$root/b") || (try std.sys.Fs.remove_tree("$root/b")).is_ok() { break }
-                std.sys.Clock.sleep(std.time.millis(30))
-            }
-            std.r#test.TempDir.close(move tmp)?
-            assert got? == ["10 false", "410 true", "410 false", "610 true", "610 false"]
+        let bin = browser()
+        let html = "<style>body{margin:0}button{position:absolute;left:0;top:50px;width:20px;height:20px;padding:0;overflow:hidden}.on{transform:translateX(400px);transition:transform .3s}i{position:absolute;top:200px;width:9px;height:9px;animation:r 1s infinite}@keyframes r{to{transform:rotate(1turn)}}</style><button id=b>Go</button><i></i><script>var frames=0,raf=requestAnimationFrame.bind(window);window.requestAnimationFrame=f=>{frames++;return raf(f)};function slide(){const from=performance.now();(function f(){const p=Math.min((performance.now()-from)/300,1);b.style.left=p*200+'px';if(p<1)raf(f)})()}</script>"
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        // Still beside a spinner, moved by CSS, still again, moved by a script, still again.
+        let got = try aims(bin, "$root/b", html, ["0", "b.className='on'", "0", "slide()", "0"])
+        for _ in 0..100 {
+            if !there("$root/b") || (try std.sys.Fs.remove_tree("$root/b")).is_ok() { break }
+            std.sys.Clock.sleep(std.time.millis(30))
         }
+        std.r#test.TempDir.close(move tmp)?
+        assert got? == ["10 false", "410 true", "410 false", "610 true", "610 false"]
     }
 }
 
@@ -304,22 +366,22 @@ fn outlive(bin: str, dir: str, idle_ms: u64, busy_ms: u64) -> (u64, bool, bool) 
     (took, gone, kept)
 }
 
+@tag("browser")
 test "browser: an unused browser closes, a waiting command holds it, downloads stay" {
     provide { std.sys.Host } {
-        if std.sys.Env.var("ORLOK_CHROME") is .Some(bin) {
-            let tmp = std.r#test.TempDir.new()?
-            let root = tmp.path()
-            let unused: Option<(u64, bool, bool)> = try outlive(bin, "$root/a", 400, 0)
-            let waiting: Option<(u64, bool, bool)> = try outlive(bin, "$root/b", 400, 1000)
-            std.r#test.TempDir.close(move tmp)?
-            let .Some((took, gone, kept)) = unused else { fail Fail { msg: "could not watch an unused browser" } }
-            assert took >= 400
-            assert took < 5000
-            assert gone
-            assert kept
-            let .Some((held, _, _)) = waiting else { fail Fail { msg: "could not watch a waiting browser" } }
-            assert held >= 1400
-        }
+        let bin = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let unused: Option<(u64, bool, bool)> = try outlive(bin, "$root/a", 400, 0)
+        let waiting: Option<(u64, bool, bool)> = try outlive(bin, "$root/b", 400, 1000)
+        std.r#test.TempDir.close(move tmp)?
+        let .Some((took, gone, kept)) = unused else { fail Fail { msg: "could not watch an unused browser" } }
+        assert took >= 400
+        assert took < 5000
+        assert gone
+        assert kept
+        let .Some((held, _, _)) = waiting else { fail Fail { msg: "could not watch a waiting browser" } }
+        assert held >= 1400
     }
 }
 
@@ -334,15 +396,15 @@ fn spared(bin: str, dir: str) -> bool needs { World } fails { Fail } {
     alive
 }
 
+@tag("browser")
 test "browser: a watcher leaves a browser that is not its own" {
     provide { std.sys.Host } {
-        if std.sys.Env.var("ORLOK_CHROME") is .Some(bin) {
-            let tmp = std.r#test.TempDir.new()?
-            let root = tmp.path()
-            let alive = try spared(bin, "$root/b")
-            std.r#test.TempDir.close(move tmp)?
-            assert alive?
-        }
+        let bin = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let alive = try spared(bin, "$root/b")
+        std.r#test.TempDir.close(move tmp)?
+        assert alive?
     }
 }
 
@@ -389,19 +451,70 @@ fn missed_links(bin: str, dir: str) -> u64 needs { World } fails { Fail } {
     missed
 }
 
+@tag("browser")
 test "browser: a click on a link waits for the next page" {
     provide { std.sys.Host } {
-        if std.sys.Env.var("ORLOK_CHROME") is .Some(bin) {
+        let bin = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let dir = "$root/b"
+        let got = try missed_links(bin, dir)
+        for _ in 0..100 {
+            if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
+            std.sys.Clock.sleep(std.time.millis(30))
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert got? == 0
+    }
+}
+
+/// Clicks a plain button, then a link that opens a tab, then follows that tab. Gives how
+/// many tabs each click opened, what is printed, and the page and size after following.
+fn click_away(bin: str, dir: str, rel: str) -> (u64, u64, str, str) needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    try {
+        std.sys.write_text("$dir/two.html", "<title>Two</title>")?
+        std.sys.write_text("$dir/one.html", "<title>One</title><button>Stay</button><a href=two.html target=_blank rel=$rel>Terms</a>")?
+    } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
+    let _ = open(mut c, "$dir/one.html", "900x700", [], dir)?
+    for p in page_targets(mut c)? {
+        if p.1.ends_with("/one.html") { c.page = p.0.clone() }
+    }
+    let seen: Vec<u64> = []
+    for name in ["Stay", "Terms"] {
+        let hit = find(mut c, name, false, "", 0, false)?
+        press_at_async(mut c, hit)?
+        c.settle_fast()?
+        seen.push(c.opened.len())
+    }
+    let opened = c.opened.clone()
+    tell_opened(mut c, false)?
+    let told = if c.notes.is_empty() { "" } else { c.notes[0].clone() }
+    c.opened = move opened
+    follow_opened(mut c, "900x700", dir, false)?
+    let now = c.eval("document.title+' '+innerWidth+'x'+innerHeight")?.as_str() ?? ""
+    let _ = try c.call("Browser.close", "{}")
+    (seen[0], seen[1], told, now)
+}
+
+@tag("browser")
+test "browser: a click tells which tab it opened and can follow it" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        for rel in ["noopener", "opener"] {
             let tmp = std.r#test.TempDir.new()?
             let root = tmp.path()
             let dir = "$root/b"
-            let got = try missed_links(bin, dir)
-            for _ in 0..100 {
-                if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
-                std.sys.Clock.sleep(std.time.millis(30))
-            }
+            let got = try click_away(bin, dir, rel)
+            let _ = try shut(dir, false)
             std.r#test.TempDir.close(move tmp)?
-            assert got? == 0
+            let (stay, terms, told, now) = got?
+            assert stay == 0
+            assert terms == 1
+            assert told.starts_with("opened tab ")
+            assert told.ends_with("/two.html")
+            assert now == "Two 900x700"
         }
     }
 }

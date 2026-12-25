@@ -22,23 +22,34 @@ orlok close
 Chrome stays open between commands, so the page, the login and the form you were filling in are
 still there. Elements are found by the text a person would read, and clicks and typing go
 through Chrome's real input, not a script. Each command waits for the page to finish loading.
+Open shadow roots are searched too, by text and by `css=`; one selector can't cross from a page into
+a shadow root.
 
 ## Commands
 
 - **Navigation & tabs:** `open`, `back`, `forward`, `reload`, `tabs`, `tab N|new|close`, `frame SEL|top`
-- **Interaction:** `click`, `dblclick`, `rightclick`, `hover`, `drag`, `type` (`--append`), `select`, `check`/`uncheck`, `upload`, `press` (supports chords like `Control+a`, `Shift+Tab`), `scroll`
+- **Interaction:** `click` (`--follow` goes to the tab it opens), `dblclick`, `rightclick`, `hover`, `drag`, `type` (`--append`), `select`, `check`/`uncheck`, `upload`, `press` (supports chords like `Control+a`, `Shift+Tab`), `scroll`
 - **Inspection & capture:** `see`, `url`, `title`, `text`, `html`, `wait` (`--gone`, `--url`, `--timeout`), `shot` (`--full`, `--scale`, `--el`), `pdf`, `downloads`, `console`, `network`, `eval`
 - **State, emulation & mocking:** `cookies`, `storage` (`--session`), `state save|load`, `header`, `emulate` (`dark|light|print|screen|offline|phone|geo|tz|ua`), `route` (mock/abort requests), `dialog`, `batch` (multi-step stdin over one connection), `close`
 
 ## Install
 
-You need [Blood](https://blood-lang.org) 0.0.19+ and Chrome, Chromium or `chrome-headless-shell`.
+You need [`chrome-headless-shell`](https://googlechromelabs.github.io/chrome-for-testing/). Ready-made programs for Linux (x86_64) and
+macOS (Apple silicon) are on the [releases page](https://github.com/husseymarcos/orlok/releases):
+
+```sh
+curl -fsSL https://github.com/husseymarcos/orlok/releases/latest/download/orlok-linux-x86_64.tar.gz | tar -xz orlok   # or orlok-macos-arm64
+```
+
+To build it yourself, install [Blood](https://blood-lang.org) 0.0.19+:
 
 ```sh
 git clone https://github.com/husseymarcos/orlok
 cd orlok
 blood build orlok.main --release -o ./orlok
 ```
+
+`./test.sh` runs the tests. Set `ORLOK_CHROME` to include the ones that need a browser.
 
 Orlok looks for the browser in your `PATH` and in Playwright's downloads. Set `ORLOK_CHROME`
 to use another one. Run `orlok` alone to see every command and option.
@@ -66,13 +77,16 @@ median of 9 runs):
   downloaded stay until the next `open`. Set `ORLOK_IDLE` to other minutes, or to 0 to keep it open.
   A `--headed` window is never closed for you.
 - An element that is moving is pressed once it stops, or after 5 seconds if it never does.
+- A click that opens a tab prints its number and address. You stay on the old tab unless you add
+  `--follow`. Numbers can change when tabs open or close, so check `orlok tabs` before using an old one.
 - `--headed` launches a visible browser window.
 - `alert`, `confirm` and `prompt` boxes are dismissed by default, or configured with `orlok dialog`.
 - Page errors are printed if they happen while a command runs, and console/network activity can be
   inspected with `orlok console` and `orlok network`.
 - While Chrome is open, other programs on your computer can control it, as with any browser in
   remote debugging mode. `close` quits it and deletes its cookies.
-- Only tested on Linux with `chrome-headless-shell`.
+- Every pull request is tested with `chrome-headless-shell` on Linux (x86_64) and macOS (Apple silicon).
+  Current versions of Google Chrome start but can't open pages yet.
 
 ## License
 
