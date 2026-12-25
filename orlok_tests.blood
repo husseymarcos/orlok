@@ -84,6 +84,27 @@ test "key chords and new CLI options" {
     assert w.timeout_ms == 2500
 }
 
+test "what is held survives the file, and a broken file holds nothing" {
+    let h = read_held(Held { x: 1.5, y: 20.0, buttons: 5, keys: ["ShiftLeft", "KeyA"] }.text())
+    assert h.x == 1.5
+    assert h.y == 20.0
+    assert h.buttons == 5
+    assert h.keys == ["ShiftLeft", "KeyA"]
+    assert h.mods() == 8
+    assert read_held("").x < 0.0
+    assert read_held("x").keys.is_empty()
+}
+
+test "signs are not mistaken for the arrow or editing keys that share their character code" {
+    assert key_info(".") == .Some((190u64, "Period", ".", "."))
+    assert key_info("(") == .Some((57u64, "Digit9", "(", "("))
+    assert key_info("Space") == .Some((32u64, "Space", " ", " "))
+    assert key_info("é") is .None
+    assert shifted("a") == "A"
+    assert shifted("1") == "!"
+    assert shifted("Enter") == "Enter"
+}
+
 fn event(s: str) -> std.json.Value fails { std.json.Bad } { std.json.decode_value_bytes(std.bytes.of_str(s), 20)? }
 
 fn sent(mut loading: Set<str>, id: str, kind: str) fails { std.json.Bad } {
@@ -253,7 +274,8 @@ fn walk_shadows(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
     let first = c.eval(look)?.as_str() ?? ""
     for q in ["Outer", "Nested", "css=.deep", "Save draft", "Deep para"] {
         let hit = find(mut c, q, false, "", 0, false)?
-        press_at(mut c, hit)?
+        press_at_async(mut c, hit)?
+        c.settle_fast()?
     }
     fill(mut c, "Mail", "a@b.c", 0, false, false)?
     do_upload(mut c, "Avatar", "$dir/page.html", 0)?
@@ -329,6 +351,96 @@ test "browser: drop brings files and data from outside" {
         assert said == "over,drop:x=y:z,inside"
         assert refused is .None
         assert missing is .None
+    }
+}
+
+/// Runs every step over its own connection, as separate commands do, and gives what `code` returns.
+fn apart(bin: str, dir: str, html: str, steps: Vec<Vec<str>>, code: str) -> str needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    let said = try {
+        try { std.sys.write_text("$dir/page.html", html)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
+        let _ = open(mut c, "$dir/page.html", "", [], dir)?
+        let .Some(info) = door(dir) else { fail Fail { msg: "no browser" } }
+        let tab = try { std.sys.Fs.read_text("$dir/tab")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+        for s in steps {
+            let ask = parse(s)?
+            let one = Chrome.dial(info.0, "/devtools/page/${tab.split(" ")[0]}")?
+            let did = try act_attached(mut one, ask, "1280x800", dir)
+            Chrome.hang_up(move one)
+            did?
+        }
+        c.eval(code)?.as_str() ?? ""
+    }
+    let _ = try c.call("Browser.close", "{}")
+    said?
+}
+
+/// Runs `apart` in a folder of its own.
+fn commands(bin: str, html: str, steps: Vec<Vec<str>>, code: str) -> str needs { World } fails { Fail, std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    let root = tmp.path()
+    let dir = "$root/b"
+    let got = try apart(bin, dir, html, steps, code)
+    for _ in 0..100 {
+        if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+    std.r#test.TempDir.close(move tmp)?
+    got?
+}
+
+const CANVAS: str = r##"<body style="margin:0"><canvas id=c width=300 height=200 style="display:block"></canvas><div id=box style="width:200px;height:100px;overflow:auto"><div style="height:900px">Panel</div></div><input aria-label=Name id=i>
+<script>const log=[],mods=e=>(e.shiftKey?"S":"")+(e.ctrlKey?"C":"");
+for(const t of["keydown","keyup"])addEventListener(t,e=>log.push([t,e.key,e.code,mods(e)+(e.repeat?"r":"")].join(" ")));
+for(const t of["mousemove","mousedown","mouseup","click"])c.addEventListener(t,e=>log.push([t,e.clientX,e.clientY,e.button,e.buttons,mods(e)].join(" ")));
+</script>"##
+
+@tag("browser")
+test "browser: a held key reaches the commands after it" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        let steps: Vec<Vec<str>> = [["keydown", "Shift"], ["keydown", "w"], ["keydown", "w"], ["keyup", "w"], ["click", "css=#c"], ["keyup", "Shift"], ["press", "Space"]]
+        let said = commands(bin, CANVAS, steps, "log.join()")?
+        assert said == "keydown Shift ShiftLeft S,keydown W KeyW S,keydown W KeyW Sr,keyup W KeyW S,mousemove 150 100 0 0 S,mousedown 150 100 0 1 S,mouseup 150 100 0 0 S,click 150 100 0 0 S,keyup Shift ShiftLeft ,keydown   Space ,keyup   Space "
+    }
+}
+
+@tag("browser")
+test "browser: a held button and the pointer stay for the commands after them" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        let steps: Vec<Vec<str>> = [["mousemove", "50", "60"], ["mousedown"], ["mousemove", "80", "90"], ["mouseup"], ["mousedown", "right"], ["mouseup", "right"]]
+        let said = commands(bin, CANVAS, steps, "log.join()")?
+        assert said == "mousemove 50 60 0 0 ,mousedown 50 60 0 1 ,mousemove 80 90 0 1 ,mouseup 80 90 0 0 ,click 80 90 0 0 ,mousedown 80 90 2 2 ,mouseup 80 90 2 0 "
+    }
+}
+
+@tag("browser")
+test "browser: the wheel scrolls what is under the pointer" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        let said = commands(bin, CANVAS, [["mousemove", "50", "250"], ["mousewheel", "0", "120"]], "box.scrollTop+' '+scrollY")?
+        assert said == "120 0"
+    }
+}
+
+@tag("browser")
+test "browser: inside a frame, points count from the frame's own corner" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        let html = "<iframe style='margin:30px;border:5px solid' srcdoc='<script>onmousedown=e=>parent.at=e.clientX+\" \"+e.clientY</script>'></iframe>"
+        let said = commands(bin, html, [["frame", "1"], ["mousemove", "10", "20"], ["mousedown", "left"]], "window.at||''")?
+        assert said == "10 20"
+    }
+}
+
+@tag("browser")
+test "browser: typing without a field goes to what has focus" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        let said = commands(bin, CANVAS, [["click", "Name"], ["type", "Hi (5.) é"]], "i.value+log.length")?
+        assert said == "Hi (5.) é16"
     }
 }
 
