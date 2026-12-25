@@ -248,6 +248,7 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
     }
     let arg = ask.words[1].clone()
     let dim = open_new(mut c, arg, ask.size, had, dir, ask.header)?
+    c.part = ask.part.clone()
     if !ask.shot.is_empty() { capture(mut c, ask.shot, ask.full, ask.scale, dim, ask.el)? }
     flush_logs(dir, c.logs)
     flush_net_log(dir, c.net_log)
@@ -279,6 +280,8 @@ fn prep_active(mut c: Chrome, dir: str, one_shot_header: str) needs { World } fa
 
 fn act_attached(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails { Fail } {
     let cmd = ask.words[0].clone()
+    c.part = ask.part.clone()
+    if !c.part.is_empty() && ask.el.is_empty() && (ask.words.len() < 2 || !TAKES_TEXT.contains(cmd)) { fail Fail { msg: "--in works with commands that take TEXT and with --el" } }
     let arg = if ask.words.len() > 1 { ask.words[1].clone() } else { "" }
     let shot = ask.shot.clone()
     if ask.follow && cmd != "click" && cmd != "dblclick" && cmd != "press" { fail Fail { msg: "--follow works with click, dblclick and press" } }
@@ -472,9 +475,9 @@ fn read_dom(mut c: Chrome, target: str, want_html: bool) needs { World } fails {
         say(c.eval(code)?.as_str() ?? "")
         return
     }
-    let js = "(q=>{${EYES}let el=null;if(q.startsWith('css='))el=deep(q.slice(4))[0];else{const low=s=>flat(s).toLowerCase(),want=low(q);const pool=deep(BUTTONS+',h1,h2,h3,p,div,section,article');el=pool.find(e=>names(e).some(n=>low(n)===want)&&seen(e))||pool.find(e=>low(words(e)).includes(want)&&seen(e))||null}return el?$get:null})(${quote(target)})"
+    let js = "(()=>{${EYES}${SEEK}const el=seek(${quote(target)},'read',${quote(c.part)})[0];return el?$get:null})()"
     let v = c.eval(js)?
-    if v is std.json.Value.Null { fail Fail { msg: "can't find \"$target\" on the page" } }
+    if v is std.json.Value.Null { fail Fail { msg: "can't find ${c.named(target)} on the page" } }
     say(v.as_str() ?? "")
 }
 
@@ -527,11 +530,16 @@ fn open(mut c: Chrome, to: str, size: str, had: Vec<str>, dir: str) -> str needs
     open_new(mut c, to, size, had, dir, "")?
 }
 
+/// TEXT and the part it was looked for in, for messages.
+fn Chrome.named(c: Chrome, q: str) -> str {
+    if c.part.is_empty() { "\"$q\"" } else { "\"$q\" in \"${c.part}\"" }
+}
+
 fn find(mut c: Chrome, q: str, typing: bool, val: str, nth: u64, append: bool) -> std.json.Value needs { World } fails { Fail } {
     let code = if c.warm && c.context_id == 0 {
-        "__orlok_kit.find(${quote(q)},$typing,${quote(val)},$nth,$append)"
+        "__orlok_kit.find(${quote(q)},$typing,${quote(val)},$nth,$append,${quote(c.part)})"
     } else {
-        "(async(q,typing,val,nth,append)=>{$EYES$STILL$FIND})(${quote(q)},$typing,${quote(val)},$nth,$append)"
+        "(async(q,typing,val,nth,append,part)=>{$EYES$SEEK$STILL$FIND})(${quote(q)},$typing,${quote(val)},$nth,$append,${quote(c.part)})"
     }
     let until = std.sys.Clock.now() + PATIENCE / 2
     let r = c.eval(code)?
@@ -542,11 +550,11 @@ fn find(mut c: Chrome, q: str, typing: bool, val: str, nth: u64, append: bool) -
     }
     let n = num_of(r, "found").to_u64()
     let over = text_of(r, "covered")
-    if n == 0 { fail Fail { msg: "can't find \"$q\" on the page; run: orlok see" } }
-    if dig(r, "few").as_bool() ?? false { fail Fail { msg: "only $n match \"$q\"" } }
+    if n == 0 { fail Fail { msg: "can't find ${c.named(q)} on the page; run: orlok see" } }
+    if dig(r, "few").as_bool() ?? false { fail Fail { msg: "only $n match ${c.named(q)}" } }
     if num_of(r, "x") == 0.0 { fail Fail { msg: "\"$q\" is covered by \"$over\"" } }
     if dig(r, "off").as_bool() ?? false { fail Fail { msg: "\"$q\" is disabled" } }
-    if n > 1 && nth == 0 { c.notes.push("$n things match \"$q\"; used the first one that isn't covered (--nth picks another)") }
+    if n > 1 && nth == 0 { c.notes.push("$n things match ${c.named(q)}; used the first one that isn't covered (--nth picks another)") }
     move r
 }
 
@@ -607,7 +615,8 @@ fn wait_for(mut c: Chrome, text: str, gone: bool, url_wait: bool, timeout_ms: u6
         c.settle()?
         return
     }
-    let code = "(q=>{${EYES}if(q.startsWith('css='))return deep(q.slice(4)).some(seen);return flat(words(document.body)).toLowerCase().includes(flat(q).toLowerCase())})(${quote(text)})"
+    // Plain text can run across elements, so it is looked up in the text of the page or of the part.
+    let code = "((q,part)=>{${EYES}${SEEK}if(/^(css|role|testid|label|placeholder|text)=/.test(q))return!!seek(q,'wait',part).length;return(part?parts(part):[document.body]).some(e=>low(words(e)).includes(low(q)))})(${quote(text)},${quote(c.part)})"
     let nap = 5u64
     while true {
         let present = c.eval(code)?.as_bool() ?? false
