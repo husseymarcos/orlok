@@ -188,29 +188,35 @@ fn look_at(bin: str, dir: str, html: str, code: str) -> (str, u64) needs { World
     (said?.as_str() ?? "", took)
 }
 
-// The tests below need a browser: they check nothing unless ORLOK_CHROME is set.
+/// The browser for the tests tagged "browser". Without one they fail here, so that they never pass
+/// unchecked; `./test.sh` skips them instead.
+fn browser() -> str needs { std.sys.Env, std.r#test.Asserts } {
+    let bin = std.sys.Env.var("ORLOK_CHROME") ?? ""
+    std.r#test.assert_msg(!bin.is_empty(), "set ORLOK_CHROME to a browser, or run ./test.sh to skip the browser tests")
+    move bin
+}
 
+@tag("browser")
 test "browser: a request that never ends holds a page for STUCK, not PATIENCE" {
     provide { std.sys.Host } {
-        if std.sys.Env.var("ORLOK_CHROME") is .Some(bin) {
-            // Connections are accepted by the system and never answered.
-            let mute = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port: 0u16 }, std.sys.ListenOptions {})?
-            defer std.sys.Net.close_quiet(move mute)
-            let port = std.sys.Net.local_port(mute)?
-            let (_, took) = visit(bin, "<script>fetch('http://127.0.0.1:$port')</script>", "''")?
-            assert took >= STUCK
-            assert took < PATIENCE / 2
-        }
+        let bin = browser()
+        // Connections are accepted by the system and never answered.
+        let mute = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port: 0u16 }, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move mute)
+        let port = std.sys.Net.local_port(mute)?
+        let (_, took) = visit(bin, "<script>fetch('http://127.0.0.1:$port')</script>", "''")?
+        assert took >= STUCK
+        assert took < PATIENCE / 2
     }
 }
 
+@tag("browser")
 test "browser: fields are named by all their labels" {
     provide { std.sys.Host } {
-        if std.sys.Env.var("ORLOK_CHROME") is .Some(bin) {
-            let html = "<label for=a>Mail</label><label for=a>Address</label><input id=a><label>Agree <input type=checkbox></label><button>Go</button>"
-            let (said, _) = visit(bin, html, "(()=>{$EYES return [...document.querySelectorAll('input,button')].map(e=>names(e).join('+')).join('|')})()")?
-            assert said == "Mail+Address|Agree|Go"
-        }
+        let bin = browser()
+        let html = "<label for=a>Mail</label><label for=a>Address</label><input id=a><label>Agree <input type=checkbox></label><button>Go</button>"
+        let (said, _) = visit(bin, html, "(()=>{$EYES return [...document.querySelectorAll('input,button')].map(e=>names(e).join('+')).join('|')})()")?
+        assert said == "Mail+Address|Agree|Go"
     }
 }
 
@@ -226,21 +232,21 @@ fn time_new(bin: str, dir: str, url: str) -> u64 needs { World } fails { Fail } 
     took
 }
 
+@tag("browser")
 test "browser: a new tab does not miss the end of a quick page" {
     provide { std.sys.Host } {
-        if std.sys.Env.var("ORLOK_CHROME") is .Some(bin) {
-            for url in ["about:blank", "about:version"] {
-                let tmp = std.r#test.TempDir.new()?
-                let root = tmp.path()
-                let dir = "$root/b"
-                let got = try time_new(bin, dir, url)
-                for _ in 0..100 {
-                    if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
-                    std.sys.Clock.sleep(std.time.millis(30))
-                }
-                std.r#test.TempDir.close(move tmp)?
-                assert got? < STUCK
+        let bin = browser()
+        for url in ["about:blank", "about:version"] {
+            let tmp = std.r#test.TempDir.new()?
+            let root = tmp.path()
+            let dir = "$root/b"
+            let got = try time_new(bin, dir, url)
+            for _ in 0..100 {
+                if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
+                std.sys.Clock.sleep(std.time.millis(30))
             }
+            std.r#test.TempDir.close(move tmp)?
+            assert got? < STUCK
         }
     }
 }
@@ -262,22 +268,22 @@ fn outlive(bin: str, dir: str, idle_ms: u64, busy_ms: u64) -> (u64, bool, bool) 
     (took, gone, kept)
 }
 
+@tag("browser")
 test "browser: an unused browser closes, a waiting command holds it, downloads stay" {
     provide { std.sys.Host } {
-        if std.sys.Env.var("ORLOK_CHROME") is .Some(bin) {
-            let tmp = std.r#test.TempDir.new()?
-            let root = tmp.path()
-            let unused: Option<(u64, bool, bool)> = try outlive(bin, "$root/a", 400, 0)
-            let waiting: Option<(u64, bool, bool)> = try outlive(bin, "$root/b", 400, 1000)
-            std.r#test.TempDir.close(move tmp)?
-            let .Some((took, gone, kept)) = unused else { fail Fail { msg: "could not watch an unused browser" } }
-            assert took >= 400
-            assert took < 5000
-            assert gone
-            assert kept
-            let .Some((held, _, _)) = waiting else { fail Fail { msg: "could not watch a waiting browser" } }
-            assert held >= 1400
-        }
+        let bin = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let unused: Option<(u64, bool, bool)> = try outlive(bin, "$root/a", 400, 0)
+        let waiting: Option<(u64, bool, bool)> = try outlive(bin, "$root/b", 400, 1000)
+        std.r#test.TempDir.close(move tmp)?
+        let .Some((took, gone, kept)) = unused else { fail Fail { msg: "could not watch an unused browser" } }
+        assert took >= 400
+        assert took < 5000
+        assert gone
+        assert kept
+        let .Some((held, _, _)) = waiting else { fail Fail { msg: "could not watch a waiting browser" } }
+        assert held >= 1400
     }
 }
 
@@ -292,15 +298,15 @@ fn spared(bin: str, dir: str) -> bool needs { World } fails { Fail } {
     alive
 }
 
+@tag("browser")
 test "browser: a watcher leaves a browser that is not its own" {
     provide { std.sys.Host } {
-        if std.sys.Env.var("ORLOK_CHROME") is .Some(bin) {
-            let tmp = std.r#test.TempDir.new()?
-            let root = tmp.path()
-            let alive = try spared(bin, "$root/b")
-            std.r#test.TempDir.close(move tmp)?
-            assert alive?
-        }
+        let bin = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let alive = try spared(bin, "$root/b")
+        std.r#test.TempDir.close(move tmp)?
+        assert alive?
     }
 }
 
