@@ -384,6 +384,9 @@ fn act_attached(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fai
         drag_between(mut c, src, dst)?
         if need_paint { c.settle()? } else { c.settle_fast()? }
         say("dragged ${text_of(src, "name")} -> ${text_of(dst, "name")}")
+    } else if cmd == "drop" {
+        prep_active(mut c, dir, ask.header)?
+        do_drop(mut c, arg, ask.paths, ask.data, ask.nth)?
     } else if cmd == "scroll" {
         do_scroll(mut c, arg)?
     } else if cmd == "check" {

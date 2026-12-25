@@ -36,7 +36,20 @@ fn rightclick_at(mut c: Chrome, hit: std.json.Value) needs { Wire } fails { Fail
     c.finish(ids)?
 }
 
+/// Remembers in `window.__orlok_drag` whether the page starts a drag and takes a drop.
+const DRAG_WATCH: str = "(()=>{const d=window.__orlok_drag={};addEventListener('dragstart',e=>d.start=e,{once:true,capture:true});addEventListener('drop',()=>d.drop=true,{once:true,capture:true})})()"
+
 fn drag_between(mut c: Chrome, src: std.json.Value, dst: std.json.Value) needs { Wire } fails { Fail } {
+    let _ = c.eval(DRAG_WATCH)?
+    c.drag_data = ""
+    let _ = c.call("Input.setInterceptDrags", "{\"enabled\":true}")?
+    let done = try drag_mouse(mut c, src, dst)
+    // Left on, it would swallow the drags of someone using a --headed window.
+    let _ = try c.call("Input.setInterceptDrags", "{\"enabled\":false}")
+    done?
+}
+
+fn drag_mouse(mut c: Chrome, src: std.json.Value, dst: std.json.Value) needs { Wire } fails { Fail } {
     let x1 = num_of(src, "x") + c.frame_x
     let y1 = num_of(src, "y") + c.frame_y
     let x2 = num_of(dst, "x") + c.frame_x
@@ -45,16 +58,76 @@ fn drag_between(mut c: Chrome, src: std.json.Value, dst: std.json.Value) needs {
         c.post("Input.dispatchMouseEvent", "{\"x\":$x1,\"y\":$y1,\"type\":\"mouseMoved\"}")?,
         c.post("Input.dispatchMouseEvent", "{\"x\":$x1,\"y\":$y1,\"type\":\"mousePressed\",\"button\":\"left\",\"clickCount\":1,\"buttons\":1}")?,
     ]
-    let steps = 5u64
-    for i in 1..steps {
-        let t = i.to_f64() / steps.to_f64()
-        let mx = x1 + (x2 - x1) * t
-        let my = y1 + (y2 - y1) * t
-        ids.push(c.post("Input.dispatchMouseEvent", "{\"x\":$mx,\"y\":$my,\"type\":\"mouseMoved\",\"buttons\":1}")?)
+    for p in path_between(x1, y1, x2, y2) {
+        ids.push(c.post("Input.dispatchMouseEvent", "{\"x\":${p.0},\"y\":${p.1},\"type\":\"mouseMoved\",\"button\":\"left\",\"buttons\":1}")?)
     }
-    ids.push(c.post("Input.dispatchMouseEvent", "{\"x\":$x2,\"y\":$y2,\"type\":\"mouseMoved\",\"buttons\":1}")?)
-    ids.push(c.post("Input.dispatchMouseEvent", "{\"x\":$x2,\"y\":$y2,\"type\":\"mouseReleased\",\"button\":\"left\",\"clickCount\":1}")?)
     c.finish(ids)?
+    // Once the page starts an HTML5 drag, Chrome ignores the mouse and wants drag events instead.
+    if c.eval("(d=>!!d?.start&&!d.start.defaultPrevented)(window.__orlok_drag)")?.as_bool() ?? false {
+        let until = std.sys.Clock.now() + PATIENCE / 5
+        while c.drag_data.is_empty() {
+            let .Some(m) = c.next(until)? else { break }
+            if m.get_view("id") is .None { c.note(m)? }
+        }
+    }
+    if c.drag_data.is_empty() {
+        let _ = c.call("Input.dispatchMouseEvent", "{\"x\":$x2,\"y\":$y2,\"type\":\"mouseReleased\",\"button\":\"left\",\"clickCount\":1}")?
+        return
+    }
+    let data = c.drag_data.clone()
+    if !drop_data(mut c, data, x1, y1, x2, y2)? { c.notes.push("${text_of(dst, "name")} did not accept the drop") }
+}
+
+fn path_between(x1: f64, y1: f64, x2: f64, y2: f64) -> Vec<(f64, f64)> {
+    let out: Vec<(f64, f64)> = []
+    for i in 1..5 {
+        let t = i.to_f64() / 5.0
+        out.push((x1 + (x2 - x1) * t, y1 + (y2 - y1) * t))
+    }
+    out.push((x2, y2))
+    move out
+}
+
+/// Carries `data` (CDP `DragData`) from one point to another and drops it. False means the page refused it.
+fn drop_data(mut c: Chrome, data: str, x1: f64, y1: f64, x2: f64, y2: f64) -> bool needs { Wire } fails { Fail } {
+    let _ = c.call("Input.dispatchDragEvent", "{\"type\":\"dragEnter\",\"x\":$x1,\"y\":$y1,\"data\":$data}")?
+    for p in path_between(x1, y1, x2, y2) {
+        let _ = c.call("Input.dispatchDragEvent", "{\"type\":\"dragOver\",\"x\":${p.0},\"y\":${p.1},\"data\":$data}")?
+    }
+    let _ = c.call("Input.dispatchDragEvent", "{\"type\":\"drop\",\"x\":$x2,\"y\":$y2,\"data\":$data}")?
+    // A page that is already gone took the drop.
+    let took = try { c.eval("window.__orlok_drag?!!window.__orlok_drag.drop:true")? } catch { Fail { .. } => std.json.Value.Null }
+    took.as_bool() ?? true
+}
+
+/// Drops files and text on an element as if they came from another program.
+fn do_drop(mut c: Chrome, target: str, paths: Vec<str>, data: Vec<str>, nth: u64) needs { World } fails { Fail } {
+    if paths.is_empty() && data.is_empty() { fail Fail { msg: "nothing to drop; add --path FILE or --data TYPE=VALUE" } }
+    let files = ""
+    for p in paths {
+        if !there(p) { fail Fail { msg: "file not found: $p" } }
+        let abs = try { std.sys.Fs.resolve(p)? } catch { std.sys.IoError { .. } => fail Fail { msg: "file not found: $p" } }
+        if !files.is_empty() { files = "$files," }
+        files = "$files${quote(abs)}"
+    }
+    let items = ""
+    for d in data {
+        let parts = d.split("=")
+        if parts.len() < 2 || !parts[0].contains("/") { fail Fail { msg: "--data can't be $d; try text/plain=hello" } }
+        let value = d[parts[0].len() + 1..d.len()]
+        if !items.is_empty() { items = "$items," }
+        items = "$items{\"mimeType\":${quote(parts[0])},\"data\":${quote(value)}}"
+    }
+    let hit = find(mut c, target, false, "", nth, false)?
+    let name = text_of(hit, "name")
+    let x = num_of(hit, "x") + c.frame_x
+    let y = num_of(hit, "y") + c.frame_y
+    let _ = c.eval(DRAG_WATCH)?
+    if !drop_data(mut c, "{\"items\":[$items],\"files\":[$files],\"dragOperationsMask\":1}", x, y, x, y)? {
+        fail Fail { msg: "$name did not accept the drop" }
+    }
+    c.settle()?
+    say("dropped ${paths.len() + data.len()} item(s) on $name")
 }
 
 fn do_scroll(mut c: Chrome, target: str) needs { World } fails { Fail } {
