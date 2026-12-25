@@ -69,7 +69,8 @@ options:
   --name NAME         a separate browser with its own cookies
 
 TEXT can also be a selector: css=#save
-Set ORLOK_CHROME to choose the browser, and ORLOK_NO_SANDBOX=1 inside containers."
+Set ORLOK_CHROME to choose the browser, and ORLOK_NO_SANDBOX=1 inside containers.
+Chrome closes after 15 minutes without a command. ORLOK_IDLE sets the minutes; 0 keeps it open."
 
 struct Ask {
     words: Vec<str> = [],
@@ -198,6 +199,10 @@ pub fn main() -> u8 {
             if raw.len() == 5 && raw[0] == "_serve" {
                 let port = (std.num.parse_u64(raw[2]) ?? 0).to_u16()
                 serve(raw[1], port, raw[3], raw[4])?
+                return 0u8
+            }
+            if raw.len() == 4 && raw[0] == "_watch" {
+                watch(raw[1], std.num.parse_u64(raw[2]) ?? 0, std.num.parse_u64(raw[3]) ?? 0)?
                 return 0u8
             }
             let ask = parse(raw)?

@@ -244,3 +244,62 @@ test "browser: a new tab does not miss the end of a quick page" {
         }
     }
 }
+
+/// Uses a new browser for `busy_ms` and says how long the watcher let it live, whether it is gone,
+/// and whether a finished download was kept.
+fn outlive(bin: str, dir: str, idle_ms: u64, busy_ms: u64) -> (u64, bool, bool) needs { World } fails { Fail, std.sys.IoError } {
+    Chrome.hang_up(move start(bin, dir)?)
+    let pid = pid_of(dir)
+    std.sys.write_text("$dir/downloads/a.txt", "a")?
+    touch(dir, busy_ms)
+    let began = std.sys.Clock.now()
+    let watched = try watch(dir, pid, idle_ms)
+    let took = (std.sys.Clock.now() - began) / MS
+    let gone = door(dir) is .None && !there("$dir/profile")
+    let kept = there("$dir/downloads/a.txt")
+    let _ = try shut(dir, false)
+    watched?
+    (took, gone, kept)
+}
+
+test "browser: an unused browser closes, a waiting command holds it, downloads stay" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("ORLOK_CHROME") is .Some(bin) {
+            let tmp = std.r#test.TempDir.new()?
+            let root = tmp.path()
+            let unused: Option<(u64, bool, bool)> = try outlive(bin, "$root/a", 400, 0)
+            let waiting: Option<(u64, bool, bool)> = try outlive(bin, "$root/b", 400, 1000)
+            std.r#test.TempDir.close(move tmp)?
+            let .Some((took, gone, kept)) = unused else { fail Fail { msg: "could not watch an unused browser" } }
+            assert took >= 400
+            assert took < 5000
+            assert gone
+            assert kept
+            let .Some((held, _, _)) = waiting else { fail Fail { msg: "could not watch a waiting browser" } }
+            assert held >= 1400
+        }
+    }
+}
+
+/// Whether a browser survives a watcher that was started for another one.
+fn spared(bin: str, dir: str) -> bool needs { World } fails { Fail } {
+    Chrome.hang_up(move start(bin, dir)?)
+    let pid = pid_of(dir)
+    let watched = try watch(dir, pid + 1, 0)
+    let alive = door(dir) is .Some(_) && running(pid)
+    shut(dir, false)?
+    watched?
+    alive
+}
+
+test "browser: a watcher leaves a browser that is not its own" {
+    provide { std.sys.Host } {
+        if std.sys.Env.var("ORLOK_CHROME") is .Some(bin) {
+            let tmp = std.r#test.TempDir.new()?
+            let root = tmp.path()
+            let alive = try spared(bin, "$root/b")
+            std.r#test.TempDir.close(move tmp)?
+            assert alive?
+        }
+    }
+}
