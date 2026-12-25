@@ -26,7 +26,8 @@ through Chrome's real input, not a script. Each command waits for the page to fi
 ## Commands
 
 - **Navigation & tabs:** `open`, `back`, `forward`, `reload`, `tabs`, `tab N|new|close`, `frame SEL|top`
-- **Interaction:** `click`, `dblclick`, `rightclick`, `hover`, `drag`, `type` (`--append`), `select`, `check`/`uncheck`, `upload`, `press` (supports chords like `Control+a`, `Shift+Tab`), `scroll`
+- **Interaction:** `click`, `dblclick`, `rightclick`, `hover`, `drag`, `type` (`--append`; without a field it types into whatever has focus), `select`, `check`/`uncheck`, `upload`, `press` (supports chords like `Control+a`, `Shift+Tab`), `scroll`
+- **Keyboard & mouse:** `keydown`/`keyup KEY`, `mousemove X Y`, `mousedown`/`mouseup [left|right|middle]`, `mousewheel DX DY`, for canvas apps, games and maps
 - **Inspection & capture:** `see`, `url`, `title`, `text`, `html`, `wait` (`--gone`, `--url`, `--timeout`), `shot` (`--full`, `--scale`, `--el`), `pdf`, `downloads`, `console`, `network`, `eval`
 - **State, emulation & mocking:** `cookies`, `storage` (`--session`), `state save|load`, `header`, `emulate` (`dark|light|print|screen|offline|phone|geo|tz|ua`), `route` (mock/abort requests), `dialog`, `batch` (multi-step stdin over one connection), `close`
 
@@ -65,6 +66,10 @@ median of 9 runs):
 - Chrome closes by itself after 15 minutes without a command, and its cookies go with it. Files it
   downloaded stay until the next `open`. Set `ORLOK_IDLE` to other minutes, or to 0 to keep it open.
   A `--headed` window is never closed for you.
+- `keydown` and `mousedown` hold until `keyup` and `mouseup`, also for the commands in between:
+  `keydown Shift`, then `click`, is a Shift-click. `mousewheel` and `mousedown` act where the last
+  `mousemove`, `hover` or `click` left the pointer. A new tab starts with nothing held.
+- For elements with `draggable=true`, use `drag`: Chrome stops sending mouse events once such a drag starts.
 - `--headed` launches a visible browser window.
 - `alert`, `confirm` and `prompt` boxes are dismissed by default, or configured with `orlok dialog`.
 - Page errors are printed if they happen while a command runs, and console/network activity can be
