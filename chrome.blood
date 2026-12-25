@@ -520,12 +520,13 @@ fn Chrome.settle_mode(mut c: Chrome, paint: bool) needs { Wire } fails { Fail } 
                 }
             }
         }
-        let info = try { c.eval_top(check_js)? } catch { Fail { .. } => std.json.Value.Null }
-        // Chrome holds input back until a new page first paints, so the check can overtake the click.
+        // The page can answer the check before it handles a click sent earlier, even when Chrome reports
+        // the click first. So the check is only sent once the click has landed.
         if c.input.len() > 0 {
             c.land()?
             continue
         }
+        let info = try { c.eval_top(check_js)? } catch { Fail { .. } => std.json.Value.Null }
         let s = info.as_str() ?? ""
         if !s.is_empty() && c.loaded && c.loading.len() == 0 && c.downloading.len() == 0 {
             let parts = s.split("\n")
