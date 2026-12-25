@@ -258,20 +258,20 @@ fn walk_shadows(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
     "$first\n--\n$did\n--\n$read\n--\n$last"
 }
 
+@tag("browser")
 test "browser: elements in open shadow roots are found and used" {
     provide { std.sys.Host } {
-        if std.sys.Env.var("ORLOK_CHROME") is .Some(bin) {
-            let tmp = std.r#test.TempDir.new()?
-            let root = tmp.path()
-            let dir = "$root/b"
-            let got = try use_shadows(bin, dir)
-            for _ in 0..100 {
-                if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
-                std.sys.Clock.sleep(std.time.millis(30))
-            }
-            std.r#test.TempDir.close(move tmp)?
-            assert got? == "# Light\n[button] Outer\n[field] Mail\n[button] Nested\n[field] Avatar\n[button] Save draft\n--\nouter,nested,nested,saved a@b.c page.html\n--\nLight Outer Mail Deep para NestedAvatar Save draftChart\n--\n(only the dialog on top)\n# Sure?\n[button] Slotted"
+        let bin = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let dir = "$root/b"
+        let got = try use_shadows(bin, dir)
+        for _ in 0..100 {
+            if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
+            std.sys.Clock.sleep(std.time.millis(30))
         }
+        std.r#test.TempDir.close(move tmp)?
+        assert got? == "# Light\n[button] Outer\n[field] Mail\n[button] Nested\n[field] Avatar\n[button] Save draft\n--\nouter,nested,nested,saved a@b.c page.html\n--\nLight Outer Mail Deep para NestedAvatar Save draftChart\n--\n(only the dialog on top)\n# Sure?\n[button] Slotted"
     }
 }
 
