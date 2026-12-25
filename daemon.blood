@@ -273,6 +273,8 @@ fn drain_chrome(mut c: Chrome) needs { Wire } fails { Fail } {
 fn handle_client(mut c: Chrome, client: std.os.Fd, dim: str, dir: str) -> bool needs { World } {
     let .Some(args) = read_args(client) else { return true }
     if args.len() == 1 && args[0] == "_quit" {
+        let _ = try drain_chrome(mut c)
+        flush_sites(mut c, dir)
         let _ = try send_pkt(client, 88u8, [0u8])
         return false
     }
@@ -338,5 +340,6 @@ fn handle_client(mut c: Chrome, client: std.os.Fd, dim: str, dir: str) -> bool n
         }
     }
     let _ = try send_pkt(client, 88u8, [code])
+    flush_sites(mut c, dir)
     keep
 }

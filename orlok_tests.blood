@@ -519,6 +519,63 @@ test "browser: a click tells which tab it opened and can follow it" {
     }
 }
 
+test "the site of an address" {
+    assert origin_of("http://localhost:3000/a?b=http://c.d/") == "http://localhost:3000"
+    assert origin_of("https://me:pw@a.b/") == "https://a.b"
+    assert origin_of("file:///tmp/a.html") == "file://"
+    assert origin_of("about:blank") == ""
+    assert origin_of("data:text/html,http://a.b/") == ""
+}
+
+/// Loads state for two sites before opening either. Gives the title each page set from localStorage
+/// as it loaded, how many items and sites were loaded, and the origins saved from about:blank.
+fn carry(bin: str, dir: str, state: std.json.Value) -> (str, u64, u64, str) needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    let got = try carry_in(mut c, dir, state)
+    let _ = try c.call("Browser.close", "{}")
+    got?
+}
+
+fn carry_in(mut c: Chrome, dir: str, state: std.json.Value) -> (str, u64, u64, str) needs { World } fails { Fail } {
+    let page = "<script>document.title=localStorage.who;localStorage.seen=1</script>"
+    save_routes(dir, [RouteRule { pattern: "*.test*", abort: false, status: 200, content_type: "text/html", body: page }])?
+    let _ = open(mut c, "about:blank", "", [], dir)?
+    let (items, sites) = write_origins(mut c, state, dir)?
+    let titles = ""
+    for url in ["http://one.test/", "http://two.test:81/", "http://new.test/"] {
+        navigate(mut c, url, false)?
+        titles = "$titles${c.page_title};"
+    }
+    navigate(mut c, "about:blank", false)?
+    (titles, items, sites, std.text.join(read_origins(mut c, dir)?, "\n"))
+}
+
+@tag("browser")
+test "browser: state reaches sites that are not open yet, and every visited site is saved" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        let state = event("[{\"origin\":\"http://one.test\",\"localStorage\":[{\"name\":\"who\",\"value\":\"a\\\"1\"},{\"name\":\"k\",\"value\":\"v\"}]},{\"origin\":\"http://two.test:81\",\"localStorage\":[{\"name\":\"who\",\"value\":\"b2\"}]}]")?
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let dir = "$root/b"
+        let got = try carry(bin, dir, state)
+        for _ in 0..100 {
+            if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
+            std.sys.Clock.sleep(std.time.millis(30))
+        }
+        std.r#test.TempDir.close(move tmp)?
+        let (titles, items, sites, saved) = got?
+        assert titles == "a\"1;b2;undefined;"
+        assert items == 3
+        assert sites == 2
+        assert saved.contains("{\"origin\":\"http://one.test\",")
+        assert saved.contains("{\"name\":\"who\",\"value\":\"a\\\"1\"}")
+        assert saved.contains("{\"origin\":\"http://two.test:81\",")
+        assert saved.contains("{\"origin\":\"http://new.test\",\"localStorage\":[{\"name\":\"seen\",\"value\":\"1\"}]}")
+    }
+}
+
 test "a console level keeps the later lines of its messages only" {
     let text = "[log] a\n[error] b\n  [warning] c\n[warning] d\n[assert] e\n"
     assert only_level(text, "error") == "[error] b\n  [warning] c\n[assert] e\n"
