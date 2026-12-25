@@ -32,7 +32,7 @@ through Chrome's real input, not a script. Each command waits for the page to fi
 
 ## Install
 
-You need Chrome, Chromium or `chrome-headless-shell`. Ready-made programs for Linux (x86_64) and
+You need [`chrome-headless-shell`](https://googlechromelabs.github.io/chrome-for-testing/). Ready-made programs for Linux (x86_64) and
 macOS (Apple silicon) are on the [releases page](https://github.com/husseymarcos/orlok/releases):
 
 ```sh
@@ -80,7 +80,8 @@ median of 9 runs):
   inspected with `orlok console` and `orlok network`.
 - While Chrome is open, other programs on your computer can control it, as with any browser in
   remote debugging mode. `close` quits it and deletes its cookies.
-- Every pull request is tested with Google Chrome on Linux (x86_64) and macOS (Apple silicon).
+- Every pull request is tested with `chrome-headless-shell` on Linux (x86_64) and macOS (Apple silicon).
+  Current versions of Google Chrome start but can't open pages yet.
 
 ## License
 
