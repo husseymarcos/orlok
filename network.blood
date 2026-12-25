@@ -228,6 +228,7 @@ fn handle_batch(mut c: Chrome, dim: str, dir: str) needs { World } fails { Fail 
         let sub = parse(tokens)?
         let cmd = if sub.words.is_empty() { "" } else { sub.words[0].clone() }
         if !valid_arity(cmd, sub.words.len()) { fail Fail { msg: "invalid batch command: $line" } }
+        touch(dir, sub.timeout_ms)
         act_attached(mut c, sub, dim, dir)?
     }
 }

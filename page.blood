@@ -111,9 +111,44 @@ fn attach(mut c: Chrome, target: str) needs { Wire } fails { Fail } {
     enable_async(mut c)?
 }
 
+/// Quits the browser of `dir` and deletes its files, except finished downloads when `keep_downloads`.
+fn shut(dir: str, keep_downloads: bool) needs { World } fails { Fail } {
+    let d = door(dir)
+    stop_daemon(dir)
+    if d is .Some(info) {
+        if (try Chrome.dial(info.0, info.1)) is .Ok(c) {
+            let _ = try c.call("Browser.close", "{}")
+            Chrome.hang_up(move c)
+        }
+    }
+    // Chrome writes its last files while quitting, and would bring the folder back.
+    let pid = pid_of(dir)
+    let until = std.sys.Clock.now() + PATIENCE
+    while running(pid) && std.sys.Clock.now() < until {
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    let kept = if keep_downloads { try { std.sys.Fs.list("$dir/downloads")? } catch { std.sys.IoError { .. } => [] } } else { [] }
+    for _ in 0..100 {
+        if !there(dir) { return }
+        try {
+            if kept.is_empty() {
+                std.sys.Fs.remove_tree(dir)?
+            } else {
+                for e in std.sys.Fs.list(dir)? {
+                    if e.name != "downloads" { std.sys.Fs.remove_tree("$dir/${e.name}")? }
+                }
+            }
+            return
+        } catch { std.sys.IoError { .. } => std.sys.Clock.sleep(std.time.millis(30)) }
+    }
+    fail Fail { msg: "Chrome closed, but $dir could not be deleted" }
+}
+
 fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
     let cmd = ask.words[0].clone()
     let dir = home(ask.name)?
+    // The daemon does not switch a page to phone mode, only `open_new` does.
+    let turns_phone = ask.phone && (load_str_map("$dir/emulate.json").get("mobile") ?? "") != "1"
     // Ultra-fast path: proxy to the persistent Unix-socket daemon BEFORE touching any files on disk.
     let use_daemon = cmd != "close" && cmd != "downloads" && cmd != "tabs" && cmd != "tab" && cmd != "batch" && !(cmd == "open" && (ask.headed || !ask.size.is_empty()))
     if use_daemon {
@@ -121,24 +156,8 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
     }
     let d = door(dir)
     if cmd == "close" {
-        stop_daemon(dir)
-        if d is .Some(info) {
-            if (try Chrome.dial(info.0, info.1)) is .Ok(c) {
-                let _ = try c.call("Browser.close", "{}")
-                Chrome.hang_up(move c)
-            }
-        }
-        // Chrome writes its last files while quitting, and would bring the folder back.
-        let pid = std.num.parse_u64(try { std.sys.Fs.read_text("$dir/pid")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "0" }) ?? 0
-        let until = std.sys.Clock.now() + PATIENCE
-        while pid > 0 && (try std.sys.Process.kill(pid, 0i32)).is_ok() && std.sys.Clock.now() < until {
-            std.sys.Clock.sleep(std.time.millis(5))
-        }
-        for _ in 0..100 {
-            if !there(dir) { return 0u8 }
-            try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { .. } => std.sys.Clock.sleep(std.time.millis(30)) }
-        }
-        fail Fail { msg: "Chrome closed, but $dir could not be deleted" }
+        shut(dir, false)?
+        return 0u8
     }
     if cmd == "downloads" {
         let dl = "$dir/downloads"
@@ -147,10 +166,11 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
         if items.is_empty() { say("(no downloads)") }
         return 0u8
     }
+    touch(dir, ask.timeout_ms)
     // `tab` holds the open tab and its size: "TARGET 360x740".
     let saved = try { std.sys.Fs.read_text("$dir/tab")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
     let had = saved.split(" ")
-    if cmd == "open" && !ask.headed && !ask.size.is_empty() && had.len() == 2 && ask.size == had[1] {
+    if cmd == "open" && !ask.headed && !turns_phone && !ask.size.is_empty() && had.len() == 2 && ask.size == had[1] {
         if try_daemon(dir, raw_args) is .Some(code) { return code }
     }
     if cmd == "console" { handle_console(ask, dir)?; return 0u8 }
@@ -159,7 +179,7 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
     if cmd == "dialog" { handle_dialog(ask, dir)?; return 0u8 }
     // Browser-level commands (`tabs`, `tab`) talk to the browser WebSocket.
     if cmd == "tabs" || cmd == "tab" {
-        let .Some(info) = d else { fail Fail { msg: "nothing is open; start with: orlok open URL" } }
+        let .Some(info) = d else { fail Fail { msg: NOTHING_OPEN } }
         if cmd == "tab" { stop_daemon(dir) }
         let c = Chrome.dial(info.0, info.1)?
         defer Chrome.hang_up(move c)
@@ -176,9 +196,9 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
         return 0u8
     }
     // Fast path: connect directly to the tab's WebSocket to skip Target.attachToTarget.
-    let can_direct = d is .Some(_) && had.len() == 2 && (cmd != "open" || ask.size.is_empty() || ask.size == had[1])
+    let can_direct = d is .Some(_) && !turns_phone && had.len() == 2 && (cmd != "open" || ask.size.is_empty() || ask.size == had[1])
     if can_direct {
-        let .Some(info) = d else { fail Fail { msg: "nothing is open; start with: orlok open URL" } }
+        let .Some(info) = d else { fail Fail { msg: NOTHING_OPEN } }
         let tid = had[0].clone()
         if (try Chrome.dial(info.0, "/devtools/page/$tid")) is .Ok(c) {
             defer Chrome.hang_up(move c)
@@ -197,18 +217,21 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
         .None => .None,
     }
     let c = if move live is .Some(c) { move c } else {
-        if cmd != "open" { fail Fail { msg: "nothing is open; start with: orlok open URL" } }
-        start_browser(find_browser()?, dir, ask.headed)?
+        if cmd != "open" { fail Fail { msg: NOTHING_OPEN } }
+        let fresh = start_browser(find_browser()?, dir, ask.headed)?
+        // Someone may be using a visible window by hand, so only hidden ones close by themselves.
+        if !ask.headed { spawn_watcher(dir) }
+        move fresh
     }
     defer Chrome.hang_up(move c)
     if cmd != "open" {
-        if had.len() != 2 { fail Fail { msg: "nothing is open; start with: orlok open URL" } }
+        if had.len() != 2 { fail Fail { msg: NOTHING_OPEN } }
         fail Fail { msg: "that tab is gone; start again with: orlok open URL" }
     }
     if ask.phone {
         let em = load_str_map("$dir/emulate.json")
         let _ = em.insert("mobile", "1")
-        let _ = em.insert("ua", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1")
+        let _ = em.insert("ua", PHONE_UA.clone())
         save_str_map("$dir/emulate.json", em)?
     }
     let arg = ask.words[1].clone()

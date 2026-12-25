@@ -195,6 +195,9 @@ fn apply_headers(mut c: Chrome, dir: str, one_shot: str) needs { World } fails {
     let _ = c.post("Network.setExtraHTTPHeaders", "{\"headers\":$body}")?
 }
 
+/// What `--phone` says it is: Safari on iOS 26. Sites turn old versions away.
+const PHONE_UA: str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1"
+
 /// Emulation settings persisted in `$dir/emulate.json`.
 fn handle_emulate(mut c: Chrome, ask: Ask, dir: str) needs { World } fails { Fail } {
     let sub = if ask.words.len() > 1 { ask.words[1].clone() } else { "" }
@@ -205,6 +208,8 @@ fn handle_emulate(mut c: Chrome, ask: Ask, dir: str) needs { World } fails { Fai
         let _ = c.call("Network.emulateNetworkConditions", "{\"offline\":false,\"latency\":0,\"downloadThroughput\":-1,\"uploadThroughput\":-1}")?
         let _ = c.call("Emulation.clearGeolocationOverride", "{}")?
         let _ = c.call("Emulation.setTouchEmulationEnabled", "{\"enabled\":false}")?
+        let _ = c.call("Emulation.setUserAgentOverride", "{\"userAgent\":\"\"}")?
+        let _ = c.call("Emulation.setTimezoneOverride", "{\"timezoneId\":\"\"}")?
         say("reset emulation")
         return
     }
@@ -225,7 +230,7 @@ fn handle_emulate(mut c: Chrome, ask: Ask, dir: str) needs { World } fails { Fai
         let _ = map.insert("ua", ask.words[2].clone())
     } else if sub == "phone" {
         let _ = map.insert("mobile", "1")
-        let _ = map.insert("ua", "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1")
+        let _ = map.insert("ua", PHONE_UA.clone())
     } else {
         fail Fail { msg: "usage: orlok emulate dark|light|print|screen|offline|online|phone|geo LAT,LNG|tz ZONE|ua AGENT|reset" }
     }

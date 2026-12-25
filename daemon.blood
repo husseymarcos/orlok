@@ -181,6 +181,11 @@ fn stop_daemon(dir: str) needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
 
 /// Spawns the background daemon for `(dir, port, targetId, dim)` asynchronously.
 fn spawn_daemon(dir: str, port: u16, tid: str, dim: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    spawn_self(["_serve", dir.clone(), "$port", tid.clone(), dim.clone()], "$dir/daemon.log")
+}
+
+/// Runs this same program again in the background.
+fn spawn_self(args: Vec<str>, log: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let exe = try { std.sys.Fs.read_link("/proc/self/exe")? } catch { std.sys.IoError { .. } => {
         match std.sys.Env.arg0_bytes() {
             .Some(b) => try { std.text.from_utf8_slice(b.view_of())? } catch { std.Malformed { .. } => "" },
@@ -188,9 +193,8 @@ fn spawn_daemon(dir: str, port: u16, tid: str, dim: str) needs { std.sys.Fs, std
         }
     } }
     if exe.is_empty() { return }
-    let args: Vec<str> = ["_serve", dir.clone(), "$port", tid.clone(), dim.clone()]
-    if (try std.sys.spawn_io(std.sys.Command { args: move args, ..std.sys.command(exe) }, std.sys.SpawnOptions {
-        stdin: .Null, stdout: .Null, stderr: .File { path: "$dir/daemon.log" }, own_group: false, reset_sigpipe: true, detached: true,
+    if (try std.sys.spawn_io(std.sys.Command { args: args.clone(), ..std.sys.command(exe) }, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .File { path: log.clone() }, own_group: false, reset_sigpipe: true, detached: true,
     })) is .Ok(child) {
         match move std.sys.IoChild.detach(move child) {
             .Ok(_) => {}
@@ -273,6 +277,7 @@ fn handle_client(mut c: Chrome, client: std.os.Fd, dim: str, dir: str) -> bool n
     provide { SockStdio(client) } {
         try {
             let ask = parse(args)?
+            touch(dir, ask.timeout_ms)
             let cmd = if ask.words.is_empty() { "" } else { ask.words[0].clone() }
             if cmd == "console" {
                 let _ = try drain_chrome(mut c)
