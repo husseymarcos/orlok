@@ -22,8 +22,11 @@ orlok close
 Chrome stays open between commands, so the page, the login and the form you were filling in are
 still there. Elements are found by the text a person would read, and clicks and typing go
 through Chrome's real input, not a script. Each command waits for the page to finish loading.
-Open shadow roots are searched too, by text and by `css=`; one selector can't cross from a page into
-a shadow root.
+Wherever text works, so do `role=button[name="Go"]`, `label=Email`, `placeholder=Search`,
+`testid=pay`, exact `text="Go"` or a pattern like `text=/^go$/i`, and `css=#save`. Add
+`--in "Order summary"` to look only inside one part of the page, such as a section or a table row.
+Open shadow roots and the selected iframe are searched too; one `css=` selector can't cross from
+a page into a shadow root.
 
 ## Commands
 
@@ -61,7 +64,7 @@ orlok open example.com --proxy user:made-up-password@proxy.test:8080
 
 ## Install
 
-You need [`chrome-headless-shell`](https://googlechromelabs.github.io/chrome-for-testing/).
+You need [`chrome-headless-shell`](https://googlechromelabs.github.io/chrome-for-testing/) or a current Google Chrome; set `ORLOK_CHROME` to choose which one Orlok drives.
 
 **Homebrew (macOS Apple silicon, Linux x86_64):**
 
@@ -140,8 +143,7 @@ median of 9 runs):
   Video runs through the persistent daemon connection, so it keeps recording between commands.
 - While Chrome is open, other programs on your computer can control it, as with any browser in
   remote debugging mode. `close` quits it and deletes its cookies.
-- Every pull request is tested with `chrome-headless-shell` on Linux (x86_64) and macOS (Apple silicon).
-  Current versions of Google Chrome start but can't open pages yet.
+- Every pull request is tested with `chrome-headless-shell` on Linux (x86_64) and macOS (Apple silicon), and with Google Chrome on Linux.
 
 ## License
 

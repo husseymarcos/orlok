@@ -30,6 +30,10 @@ test "options" {
     assert parse(["open", "x", "--device", "iphone 15"])?.size == "393x852"
     assert parse(["open", "x", "--phone", "--size", "400x700"])?.size == "400x700"
     assert parse(["click", "Terms", "--follow"])?.follow
+    assert parse(["click", "Pay", "--in", "Order summary"])?.part == "Order summary"
+    provide { std.sys.Host } {
+        assert absolutize_args(["upload", "--in", "Form", "Photo", "/a.png"])[4] == "/a.png"
+    }
     let raw = parse(["type", "Note", "--", "--phone"])?
     assert raw.words[2] == "--phone"
 }
@@ -790,6 +794,40 @@ test "browser: a followed tab keeps the device and its size, and reset still und
     }
 }
 
+/// Opens a page, shoots it, resizes and shoots again. Gives both screenshot sizes.
+fn shot_sizes(bin: str, dir: str) -> (u64, u64, u64, u64) needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    try { std.sys.write_text("$dir/page.html", "<h1>Hi</h1>")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
+    let _ = open(mut c, "$dir/page.html", "", [], dir)?
+    act_attached(mut c, parse(["shot", "$dir/a.png"])?, "", dir)?
+    let a = try { std.sys.Fs.read("$dir/a.png")? } catch { std.sys.IoError { .. } => fail Fail { msg: "no screenshot" } }
+    act_attached(mut c, parse(["resize", "900x700"])?, "", dir)?
+    act_attached(mut c, parse(["shot", "$dir/b.png"])?, "", dir)?
+    let b = try { std.sys.Fs.read("$dir/b.png")? } catch { std.sys.IoError { .. } => fail Fail { msg: "no screenshot" } }
+    let _ = try c.call("Browser.close", "{}")
+    let (w, h) = image_size(a) ?? (0, 0)
+    let (w2, h2) = image_size(b) ?? (0, 0)
+    (w, h, w2, h2)
+}
+
+@tag("browser")
+test "browser: the page and its screenshot have the requested size" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let dir = "$root/b"
+        let got = try shot_sizes(bin, dir)
+        sweep(move tmp, "$root/b")?
+        let (w, h, w2, h2) = got?
+        assert w == 1280
+        assert h == 800
+        assert w2 == 900
+        assert h2 == 700
+    }
+}
+
 test "the site of an address" {
     assert origin_of("http://localhost:3000/a?b=http://c.d/") == "http://localhost:3000"
     assert origin_of("https://me:pw@a.b/") == "https://a.b"
@@ -914,6 +952,12 @@ test "proxy addresses, lengths of time and options that prepare a page" {
 
 /// Forgets a test's browser folder; Chrome may still be writing its last files.
 fn sweep(move tmp: std.r#test.TempDir, dir: str) needs { World } fails { std.sys.IoError } {
+    // Chrome writes its last files while quitting, and would bring the folder back (see shut).
+    let pid = pid_of(dir)
+    let until = std.sys.Clock.now() + PATIENCE
+    while running(pid) && std.sys.Clock.now() < until {
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
     for _ in 0..100 {
         if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
         std.sys.Clock.sleep(std.time.millis(30))
@@ -1127,6 +1171,105 @@ test "browser: a followed tab gets the script and the clock when it loads again"
     provide { std.sys.Host } {
         let bin = browser()
         assert with_page(bin, "<a href=two.html target=_blank>Terms</a>", "kept")? == "Two mine 2030-01-01T00:00:00.000Z"
+    }
+}
+
+/// Names, roles and test ids that look alike, in cards, a table, a shadow root and an iframe. A click logs `id`.
+const PARTED: str = r##"<title>t</title><main><h1>Shop</h1>
+<div><div><h2>Cart</h2></div><p>2 items</p><button id=cart>Pay</button><label>Email <input id=mail></label></div>
+<div><div><h2>Order summary</h2><p>Total 12</p></div><p>Ships today</p><button id=sum data-testid=pay>Pay</button><label>Email <input id=bill placeholder="Your address"></label></div>
+<h2>Empty</h2>
+<table><tr><td>Invoice 41</td><td><a href=# id=i41>Delete</a></td></tr><tr><td>Invoice 42</td><td><a href=# id=i42>Delete</a></td></tr></table>
+<section aria-label=Tools><button id=google>Google</button><button id=go>Go</button><button id=low>go</button><a href=# id=link>Go</a><i role=button id=fake>Goal</i><button role=tab id=tab>Goal</button><b data-testid=pay-2 id=two>x</b><button id=x aria-label=Close>Go away</button></section>
+<label>Photo <input type=file hidden data-testid=photo></label><label>Scan <input type=file hidden></label><p>role=none</p></main><div id=host></div>
+<script>window.log=[];addEventListener("click",e=>{const t=e.composedPath()[0];log.push(t.id||t.tagName);e.preventDefault()},true);
+host.attachShadow({mode:"open"}).innerHTML="<section><h3>Deep</h3><button id=deep data-testid=in-shadow>Pay</button></section>"</script>
+<iframe name=f srcdoc="<h2>Inner</h2><section><h3>Order summary</h3><button data-testid=pay onclick='parent.log.push(`frame`)'>Pay</button></section>" width=300 height=150></iframe>"##
+
+/// Runs each command on `PARTED` and gives what it clicked or filled, or its error.
+fn seek_all(mut c: Chrome, dir: str, cases: Vec<Vec<str>>) -> Vec<str> needs { World } fails { Fail } {
+    try { std.sys.write_text("$dir/page.html", PARTED)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
+    let _ = open(mut c, "$dir/page.html", "", [], dir)?
+    let out: Vec<str> = []
+    for words in cases {
+        let _ = c.eval_top("log=[];mail.value=bill.value='';document.querySelectorAll('[type=file]').forEach(e=>e.value='');0")?
+        c.notes = []
+        try {
+            act_attached(mut c, parse(words)?, "1280x800", dir)?
+            let did = c.eval_top("[...log,mail.value&&'mail',bill.value&&'bill',[...document.querySelectorAll('[type=file]')].map(e=>e.files[0]?.name).join('')].filter(Boolean).join()")?.as_str() ?? ""
+            out.push(if c.notes.is_empty() { move did } else { "$did +" })
+        } catch { Fail { msg } => out.push(move msg) }
+    }
+    move out
+}
+
+@tag("browser")
+test "browser: elements are found by role, label, placeholder, test id, exact text and pattern, in one part of the page" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let dir = "$root/b"
+        let cases: Vec<(Vec<str>, str)> = [
+            // Plain text stays loose, and other words before "=" mean nothing.
+            (["click", "goo"], "google"),
+            (["click", "role=none"], "can't find"),
+            (["click", "text=role=none"], "P"),
+            (["click", "role=button[name=\"Go\"]"], "go"),
+            (["click", "role=button[name=goog]"], "google"),
+            (["click", "role=button[name=/^goa/i]"], "fake"),
+            (["click", "role=tab"], "tab"),
+            (["click", "role=link[name=\"Go\"]"], "link"),
+            (["click", "role=button[name=\"Go away\"]", "--in", "Empty"], "can't find"),
+            (["click", "role=button[name=Close]"], "x"),
+            (["click", "text=\"go\""], "low"),
+            (["click", "text=/^GOOG/i"], "google"),
+            (["click", "text=\"Total 12\""], "P"),
+            (["click", "text=/(/"], "Invalid regular expression"),
+            (["click", "testid=pay"], "sum"),
+            (["click", "testid=/^pay-/"], "two"),
+            (["click", "testid=in-shadow"], "deep"),
+            (["type", "label=Email", "a", "--in", "Order summary"], "bill"),
+            (["type", "Email", "a", "--in", "Cart"], "mail"),
+            (["type", "placeholder=address", "a"], "bill"),
+            (["type", "role=textbox[name=Email]", "a", "--nth", "2"], "bill"),
+            (["upload", "testid=photo", "$dir/page.html"], "page.html"),
+            (["click", "Pay", "--in", "Order summary"], "sum"),
+            (["click", "Pay", "--in", "Cart"], "cart"),
+            (["click", "Pay", "--in", "Deep"], "deep"),
+            (["click", "Pay", "--in", "css=#host"], "deep"),
+            (["click", "Pay", "--in", "Empty"], "can't find \"Pay\" in \"Empty\""),
+            (["click", "css=a", "--in", "Invoice 42"], "i42"),
+            (["click", "Delete", "--in", "role=row[name=/42/]"], "i42"),
+            (["click", "text=\"Go\"", "--in", "Tools"], "go +"),
+            (["wait", "testid=pay"], ""),
+            (["wait", "Ships today", "--in", "Order summary"], ""),
+            (["wait", "Ships today", "--in", "Cart", "--gone"], ""),
+            (["text", "role=heading", "--in", "Order summary"], ""),
+            (["click", "Pay", "--in", "Order summary", "--frame", "f"], "frame"),
+            (["click", "testid=pay", "--frame", "f"], "frame"),
+            (["see", "--in", "Cart"], "--in works with"),
+        ]
+        let asked: Vec<Vec<str>> = []
+        for t in cases { asked.push(t.0.clone()) }
+        let got = try {
+            let c = start(bin, dir)?
+            defer Chrome.hang_up(move c)
+            let got = try seek_all(mut c, dir, asked)
+            let _ = try c.call("Browser.close", "{}")
+            got?
+        }
+        for _ in 0..100 {
+            if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
+            std.sys.Clock.sleep(std.time.millis(30))
+        }
+        std.r#test.TempDir.close(move tmp)?
+        let all = got?
+        for i in 0..cases.len() {
+            let ok = if cases[i].1.contains(" ") { all[i].contains(cases[i].1) } else { all[i] == cases[i].1 }
+            let words = std.text.join(cases[i].0, " ")
+            std.r#test.assert_msg(ok, "$words: ${all[i]}")
+        }
     }
 }
 

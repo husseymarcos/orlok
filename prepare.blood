@@ -205,12 +205,15 @@ fn handle_auth_required(mut c: Chrome, m: std.json.Value) needs { std.sys.Net, s
     let pass = if from_proxy { c.proxy.get("pass") ?? "" } else { c.auth.get("pass") ?? "" }
     let only = if from_proxy { "" } else { c.auth.get("origin") ?? "" }
     let ours = !user.is_empty() && (only.is_empty() || only == text_of(m, "params.authChallenge.origin"))
-    let reply = if !ours {
-        "\"response\":\"Default\""
-    } else if !c.asked.insert("$source $rid") {
+    // Not ours: answer with empty credentials, once. Chrome fails the visit outright
+    // (net::ERR_INVALID_AUTH_CREDENTIALS) on Default or CancelAuth, cached wrong ones included,
+    // instead of showing the site's own 401 page as chrome-headless-shell does.
+    let reply = if !c.asked.insert("$source $rid") {
         "\"response\":\"CancelAuth\""
-    } else {
+    } else if ours {
         "\"response\":\"ProvideCredentials\",\"username\":${quote(user)},\"password\":${quote(pass)}"
+    } else {
+        "\"response\":\"ProvideCredentials\",\"username\":\"\",\"password\":\"\""
     }
     let _ = c.post("Fetch.continueWithAuth", "{\"requestId\":${quote(rid)},\"authChallengeResponse\":{$reply}}")?
 }
