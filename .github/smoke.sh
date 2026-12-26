@@ -27,4 +27,20 @@ is 1280,1,0,Smoke
 "$orlok" open "$page/b.html" --phone --name smoke
 is 360,3,5,One
 "$orlok" close --name smoke
+# So do a script and the clock, also when a batch changes them.
+made() { got=$("$orlok" eval 'window.made+" "+new Date().getFullYear()+" "+document.title' --name smoke); [ "$got" = "$1" ] || { echo "expected $1, got $got"; exit 1; }; }
+"$orlok" open "$page/b.html" --name smoke
+"$orlok" script add 'window.made=1' --name smoke
+"$orlok" clock freeze 2030-06-01 --name smoke
+"$orlok" reload --name smoke
+made "1 2030 One"
+"$orlok" open "$page/b.html" --device "iPhone 15" --name smoke
+made "1 2030 One"
+"$orlok" click Next --follow --name smoke
+"$orlok" reload --name smoke
+made "1 2030 Smoke"
+echo 'clock freeze 2031-06-01' | "$orlok" batch --name smoke
+"$orlok" tab new "$page/b.html" --name smoke
+made "1 2031 One"
+"$orlok" close --name smoke
 echo "smoke test passed"

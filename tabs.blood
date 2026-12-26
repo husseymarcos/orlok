@@ -116,6 +116,7 @@ fn handle_tab(mut c: Chrome, ask: Ask, dir: str, had: Vec<str>) needs { World } 
         save_tab(dir, id, dim)?
         attach(mut c, id)?
         apply_emulation(mut c, dir)?
+        prepare(mut c, dir)?
         if ask.words.len() > 2 {
             navigate(mut c, ask.words[2], true)?
         } else {
