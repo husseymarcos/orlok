@@ -514,6 +514,9 @@ fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails {
         prep_active(mut c, dir, ask.header)?
         wait_for(mut c, arg, ask.gone, ask.url_wait, ask.timeout_ms)?
         say(if ask.gone { "gone $arg" } else if ask.url_wait { "url matched $arg" } else { "found $arg" })
+    } else if cmd == "expect" {
+        prep_active(mut c, dir, ask.header)?
+        handle_expect(mut c, ask, dim)?
     } else if cmd == "see" {
         if !c.warm && there("$dir/emulate.json") { apply_emulation(mut c, dir)? }
         let code = if c.warm && c.context_id == 0 {
@@ -746,9 +749,7 @@ fn image_size(b: [u8]) -> Option<(u64, u64)> {
 }
 
 /// `scale` is pixels per point, or 0 for as many as the screen has.
-fn capture(mut c: Chrome, file: str, full: bool, scale: u64, dim: str, el: str) needs { World } fails { Fail } {
-    let jpg = file.ends_with(".jpg") || file.ends_with(".jpeg")
-    if !jpg && !file.ends_with(".png") { fail Fail { msg: "$file should end in .png or .jpg" } }
+fn grab(mut c: Chrome, jpg: bool, full: bool, scale: u64, el: str) -> Vec<u8> needs { World } fails { Fail } {
     let kind = if jpg { "\"jpeg\",\"quality\":85" } else { "\"png\",\"optimizeForSpeed\":true" }
     let clip = ""
     if !el.is_empty() || scale != 0 || full {
@@ -771,6 +772,13 @@ fn capture(mut c: Chrome, file: str, full: bool, scale: u64, dim: str, el: str) 
     let beyond = full || !el.is_empty()
     let r = c.call("Page.captureScreenshot", "{\"format\":$kind,\"captureBeyondViewport\":$beyond$clip}")?
     let data = try { std.enc.base64_decode_vec(std.bytes.of_str(text_of(r, "data")), .Standard)? } catch { std.Malformed { .. } => fail Fail { msg: "Chrome sent a broken image" } }
+    move data
+}
+
+fn capture(mut c: Chrome, file: str, full: bool, scale: u64, dim: str, el: str) needs { World } fails { Fail } {
+    let jpg = file.ends_with(".jpg") || file.ends_with(".jpeg")
+    if !jpg && !file.ends_with(".png") { fail Fail { msg: "$file should end in .png or .jpg" } }
+    let data = grab(mut c, jpg, full, scale, el)?
     try { save(file, data)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write $file" } }
     let (pw, ph) = image_size(data) ?? parse_size(dim) ?? (0, 0)
     say("saved $file (${pw}x$ph)")

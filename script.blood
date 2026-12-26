@@ -94,7 +94,7 @@ const parts=q=>{
  return near.length?near.map(e=>e.matches(head)?around(e):e):seek(q,"wait","").map(around)};
 const seek=(q,use,part)=>{
  const whole=part?parts(part):null,here=e=>!whole||whole.some(o=>o!==e&&inside(o,e)),pool=s=>whole?deep(s).filter(here):deep(s);
- if(q.startsWith("css=")){const l=pool(q.slice(4));return use==="read"||use==="file"?l:l.filter(seen)}
+ if(q.startsWith("css=")){const l=pool(q.slice(4));return use==="read"||use==="file"||use==="expect"?l:l.filter(seen)}
  const[,kind,v]=/^(role|testid|label|placeholder|text)=(.*)$/s.exec(q)||[,"",q];
  if(kind&&kind!=="text"){
   const fit=fits(kind==="testid"&&!/^(".*"|\/.+\/[a-z]*)$/s.test(v)?`"${v}"`:v);let l,rank;
@@ -108,7 +108,7 @@ const seek=(q,use,part)=>{
   else{l=pool("[aria-label],[aria-labelledby],button,meter,output,progress,"+FIELDS);rank=e=>most([e.getAttribute("aria-label"),by(e),...(tags().get(e)||[]).map(words)].map(flat).filter(Boolean),fit)}
   if(use==="field")l=l.filter(e=>e.matches(FIELDS));
   if(use==="file")l=l.filter(e=>e.matches("input[type=file]"));
-  return best(l,rank,use==="file"?any:seen);
+  return best(l,rank,use==="file"||use==="expect"?any:seen);
  }
  const fit=fits(v,!kind);
  // File inputs are often hidden, and a page with a single one needs no name for it.
@@ -116,12 +116,44 @@ const seek=(q,use,part)=>{
  if(use==="read"&&!kind){const l=pool(BUTTONS+",h1,h2,h3,p,div,section,article"),e=l.find(e=>names(e).some(n=>low(n)===fit.want)&&seen(e))||l.find(e=>low(words(e)).includes(fit.want)&&seen(e));return e?[e]:[]}
  // Text that can't match is ruled out without asking for layout. Beyond ASCII, CSS capitals can change the letters.
  const dull=e=>{if(e.childElementCount||!e.firstChild||e.shadowRoot)return false;const t=e.textContent;return!/[^\x00-\x7f]/.test(t)&&!fit.may(t)};
- let hits=best(pool(use==="field"?FIELDS:BUTTONS),e=>most(called(e,dull),fit),seen);
+ let hits=best(pool(use==="field"?FIELDS:BUTTONS),e=>most(called(e,dull),fit),use==="expect"?any:seen);
  // Any other text: a box without it has nothing inside to look at, unless it has no layout of its own.
- if(!hits.length&&use!=="field"){const walk=p=>{if(p.shadowRoot)walk(p.shadowRoot);for(const e of p.children){const t=words(e);if(!fit.may(t)&&t!==undefined&&getComputedStyle(e).display!=="contents")continue;if(fit.one(flat(t))&&here(e)&&seen(e))hits.push(e);walk(e)}};walk(document.body)}
+ if(!hits.length&&use!=="field"){const walk=p=>{if(p.shadowRoot)walk(p.shadowRoot);for(const e of p.children){const t=words(e);if(!fit.may(t)&&t!==undefined&&getComputedStyle(e).display!=="contents")continue;if(fit.one(flat(t))&&here(e)&&(use==="expect"||seen(e)))hits.push(e);walk(e)}};walk(document.body)}
  // Keep the innermost.
  const outer=new Set();for(const e of hits)for(let p=up(e);p&&!outer.has(p);p=up(p))outer.add(p);
  return hits.filter(e=>!outer.has(e))};
+"##
+
+/// What `expect` needs to know about every match, visible or not: `probe(q, part, nth, mode, want)`.
+/// `mode` is "state" (the caller judges `hits`), "text" or "value" (with `pass` and `found` judged here,
+/// since only the page can run a `/pattern/flags` want). Goes after `EYES` and `SEEK`.
+const EXPECT: str = r##"
+const matchWant=(found,want,exact)=>{
+ const r=/^\/(.+)\/([a-z]*)$/s.exec(want);
+ if(r){let re;try{re=new RegExp(r[1],r[2].replace(/[gy]/g,""))}catch(e){halt(e.message)}return re.test(found)}
+ const f=flat(found),w=flat(want);
+ return exact?f===w:low(f).includes(low(w))};
+const valOf=e=>{
+ if(e.tagName==="SELECT"||e.tagName==="INPUT"||e.tagName==="TEXTAREA")return e.value??"";
+ if(e.isContentEditable)return flat(words(e)||"");
+ return null};
+const probe=(q,part,nth,mode,want)=>{
+ const hits=seek(q,"expect",part),show=e=>({name:(first(e)||e.tagName.toLowerCase()).slice(0,80),seen:seen(e),dis:!!e.disabled||e.getAttribute("aria-disabled")==="true",chk:!!e.checked||e.getAttribute("aria-checked")==="true"});
+ const list=hits.map(show);
+ if(mode==="text"){
+  const e=nth?hits[nth-1]:hits[0];
+  if(!e)return{hits:list,pass:false,found:"not found"};
+  const t=flat(words(e)||"");
+  return{hits:list,pass:matchWant(t,want,false),found:t.slice(0,500)||"(empty text)"}}
+ if(mode==="value"){
+  const e=nth?hits[nth-1]:hits[0];
+  if(!e)return{hits:list,pass:false,found:"not found"};
+  const v=valOf(e);
+  if(v===null)return{hits:list,pass:false,found:"no value (not a field)"};
+  const o=e.tagName==="SELECT"?flat(e.selectedOptions?.[0]?.text||""):"";
+  const pass=matchWant(v,want,true)||(o?matchWant(o,want,true)||low(o)===low(flat(want)):false);
+  return{hits:list,pass,found:(o&&o!==v?o+" ("+v+")":v).slice(0,500)||"(empty value)"}}
+ return{hits:list}};
 "##
 
 /// Finds the best visible match, scrolls to it and says where to press.
@@ -168,7 +200,7 @@ for(const e of deep("h1,h2,h3,[role=alert],[role=status],"+BUTTONS)){
 return out.slice(0,200).join("\n")+(out.length+more>200?"\n... "+(out.length+more-200)+" more":"");
 "##
 
-/// `FIND` and `LOOK` as functions, installed once per document by the daemon.
+/// `FIND`, `EXPECT` and `LOOK` as functions, installed once per document by the daemon.
 fn kit() -> str {
-    "window.__orlok_kit={find:async(q,typing,val,nth,append,part)=>{$EYES$SEEK$FIND},look:()=>{${EYES}return location.href+\"\\n\"+document.title+\"\\n\"+(()=>{$LOOK})()}};1"
+    "window.__orlok_kit={find:async(q,typing,val,nth,append,part)=>{$EYES$SEEK$FIND},expect:(q,part,nth,mode,want)=>{$EYES$SEEK$EXPECT return probe(q,part,nth,mode,want)},look:()=>{${EYES}return location.href+\"\\n\"+document.title+\"\\n\"+(()=>{$LOOK})()}};1"
 }

@@ -36,6 +36,10 @@ inspect & capture:
   text [TARGET]       print the page or element text
   html [TARGET]       print the page or element HTML
   wait TEXT           wait until TEXT is on the page (--gone, --url, --timeout MS)
+  expect TEXT CHECK   check something is true, retrying until it is or --timeout MS runs out (default 10000)
+                      CHECK is visible|hidden|enabled|disabled|checked|unchecked, text VALUE, value VALUE
+                      or count N; expect url|title PATTERN checks the page; --not flips the check
+  expect shot FILE.png  compare a screenshot with a saved PNG, pixel by pixel (--diff FILE.png for the difference)
   shot FILE.png       save a screenshot (.jpg works too; --el TEXT captures one element)
   pdf FILE.pdf        save the page as a PDF
   downloads           list downloaded files
@@ -47,8 +51,11 @@ inspect & capture:
   video start|stop    record the page as a video (stop takes FILE.webm, or FILE.png)
 
 state, emulation & interception:
-  cookies [set|clear] list, set, or clear browser cookies
-  storage [get|set|clear] read or write localStorage (--session for sessionStorage)
+  cookies [clear]     list or clear browser cookies (--domain to pick a site)
+  cookies get|delete NAME  print the value of a cookie, or delete it (--domain)
+  cookies set NAME VALUE [URL|DOMAIN]  set a cookie (--http-only, --secure, --same-site, --expires)
+  storage [clear]     list or clear localStorage (--session for sessionStorage)
+  storage get|delete KEY | set KEY VALUE  read, delete, or write one item
   state save|load F   save or load cookies and localStorage of every site (Playwright storageState JSON)
   header [K V|clear]  persist extra HTTP headers
   emulate MODE [VAL]  dark|light|print|screen|offline|online|phone|geo|tz|ua|reset
@@ -79,16 +86,26 @@ options:
   --follow            go to the tab this opens (with click, dblclick or press)
   --frame SEL         run this command inside iframe SEL
   --session           use sessionStorage instead of localStorage (with storage)
+  --domain NAME       only cookies of this domain and its subdomains (with cookies)
+  --http-only         hide the cookie from scripts (with cookies set)
+  --secure            send the cookie over HTTPS only (with cookies set)
+  --same-site MODE    Strict, Lax or None (with cookies set)
+  --expires SECONDS   when the cookie ends, as a Unix time (with cookies set)
   --header K:V        add a one-shot HTTP header
   --path FILE         file to drop; repeat for more (with drop)
   --data TYPE=VALUE   data to drop, such as text/plain=hello; repeat for more (with drop)
   --gone | --url      wait for text to disappear or URL to match (with wait)
-  --timeout MS        custom timeout in ms (with wait)
+  --not               flip an expect check
+  --diff FILE.png     where expect shot writes the difference (default: FILE.diff.png)
+  --timeout MS        custom timeout in ms (with wait and expect)
   --abort             abort matching requests (with route add)
   --status N          mock HTTP status code (with route add)
   --body TEXT         mock response body (with route add)
   --type MIME         mock Content-Type header (with route add)
   --name NAME         a separate browser with its own cookies
+  --json              print one JSON object with the result instead of text
+
+exit codes: 0 ok, 1 failed, 2 usage error (see README)
 
 TEXT is matched loosely: \"go\" finds Go, or else Google. It can also be one of:
   'text=\"Go\"'         this whole text with the same capitals; text=/^go$/i is a regular expression
@@ -106,6 +123,7 @@ struct Ask {
     data: Vec<str> = [],
     size: str = "",
     shot: str = "",
+    diff: str = "",
     el: str = "",
     part: str = "",
     frame: str = "",
@@ -113,6 +131,8 @@ struct Ask {
     body: str = "",
     content_type: str = "",
     name: str = "main",
+    domain: str = "",
+    same_site: str = "",
     proxy: str = "",
     insecure: bool = false,
     device: str = "",
@@ -120,15 +140,27 @@ struct Ask {
     headed: bool = false,
     append: bool = false,
     follow: bool = false,
+    json: bool = false,
     session: bool = false,
     gone: bool = false,
+    negate: bool = false,
     url_wait: bool = false,
     abort: bool = false,
+    http_only: bool = false,
+    secure: bool = false,
     /// 0 keeps the density of the emulated screen.
     scale: u64 = 0,
     nth: u64 = 0,
     timeout_ms: u64 = 0,
     status: u64 = 0,
+    expires: u64 = 0,
+}
+
+/// Options that take the next argument as their value. `parse`, the daemon's argument
+/// rewriting and the `--json` scan read this one list, so a value is never mistaken
+/// for a flag. A new value option joins here and in `parse` below.
+fn takes_value(a: str) -> bool {
+    a == "--size" || a == "--shot" || a == "--el" || a == "--in" || a == "--frame" || a == "--header" || a == "--body" || a == "--type" || a == "--name" || a == "--device" || a == "--scale" || a == "--nth" || a == "--timeout" || a == "--status" || a == "--path" || a == "--data" || a == "--proxy" || a == "--domain" || a == "--same-site" || a == "--expires" || a == "--diff"
 }
 
 fn parse(args: Vec<str>) -> Ask fails { Fail } {
@@ -153,17 +185,25 @@ fn parse(args: Vec<str>) -> Ask fails { Fail } {
             ask.session = true
         } else if a == "--gone" {
             ask.gone = true
+        } else if a == "--not" {
+            ask.negate = true
         } else if a == "--url" {
             ask.url_wait = true
         } else if a == "--abort" {
             ask.abort = true
+        } else if a == "--json" {
+            ask.json = true
+        } else if a == "--http-only" {
+            ask.http_only = true
+        } else if a == "--secure" {
+            ask.secure = true
         } else if a == "--" {
             i = i + 1
             while i < args.len() {
                 ask.words.push(args[i].clone())
                 i = i + 1
             }
-        } else if a == "--size" || a == "--shot" || a == "--el" || a == "--in" || a == "--frame" || a == "--header" || a == "--body" || a == "--type" || a == "--name" || a == "--device" || a == "--scale" || a == "--nth" || a == "--timeout" || a == "--status" || a == "--path" || a == "--data" || a == "--proxy" {
+        } else if takes_value(a) {
             i = i + 1
             if i >= args.len() { fail Fail { msg: "$a needs a value" } }
             let v = args[i].clone()
@@ -175,6 +215,8 @@ fn parse(args: Vec<str>) -> Ask fails { Fail } {
                 ask.device = move v
             } else if a == "--shot" {
                 ask.shot = move v
+            } else if a == "--diff" {
+                ask.diff = move v
             } else if a == "--el" {
                 ask.el = move v
             } else if a == "--in" {
@@ -194,6 +236,12 @@ fn parse(args: Vec<str>) -> Ask fails { Fail } {
                 ask.paths.push(move v)
             } else if a == "--data" {
                 ask.data.push(move v)
+            } else if a == "--domain" {
+                ask.domain = if v.starts_with(".") { v[1..].clone() } else { move v }
+                if ask.domain.is_empty() { fail Fail { msg: "--domain needs a value" } }
+            } else if a == "--same-site" {
+                if v != "Strict" && v != "Lax" && v != "None" { fail Fail { msg: "--same-site takes Strict, Lax or None, not $v" } }
+                ask.same_site = move v
             } else if a == "--name" {
                 if !good_name(v) { fail Fail { msg: "$v is not a valid name; use letters, digits, - and _" } }
                 ask.name = move v
@@ -203,6 +251,7 @@ fn parse(args: Vec<str>) -> Ask fails { Fail } {
                 if a == "--scale" { ask.scale = n }
                 else if a == "--nth" { ask.nth = n }
                 else if a == "--timeout" { ask.timeout_ms = n }
+                else if a == "--expires" { ask.expires = n }
                 else { ask.status = n }
             }
         } else if a.starts_with("--") {
@@ -213,6 +262,8 @@ fn parse(args: Vec<str>) -> Ask fails { Fail } {
         i = i + 1
     }
     if (ask.insecure || !ask.proxy.is_empty()) && (ask.words.is_empty() || ask.words[0] != "open") { fail Fail { msg: "--insecure and --proxy go with open" } }
+    if ask.negate && (ask.words.is_empty() || ask.words[0] != "expect") { fail Fail { msg: "--not works with expect" } }
+    if !ask.diff.is_empty() && (ask.words.len() < 3 || ask.words[0] != "expect" || ask.words[1] != "shot") { fail Fail { msg: "--diff works with expect shot" } }
     move ask
 }
 
@@ -257,6 +308,7 @@ pub fn main() -> u8 {
                 watch(raw[1], std.num.parse_u64(raw[2]) ?? 0, std.num.parse_u64(raw[3]) ?? 0)?
                 return 0u8
             }
+            if wants_json(raw) { return main_json(raw) }
             let ask = parse(raw)?
             let cmd = if ask.words.is_empty() { "" } else { ask.words[0].clone() }
             if !valid_arity(cmd, ask.words.len()) {
@@ -274,7 +326,7 @@ pub fn main() -> u8 {
 }
 
 /// Commands that `--in` can limit.
-const TAKES_TEXT: Vec<str> = ["click", "dblclick", "rightclick", "hover", "drag", "drop", "type", "select", "check", "uncheck", "upload", "scroll", "text", "html", "wait"]
+const TAKES_TEXT: Vec<str> = ["click", "dblclick", "rightclick", "hover", "drag", "drop", "type", "select", "check", "uncheck", "upload", "scroll", "text", "html", "wait", "expect"]
 
 /// Checks whether `n` words (command included) is valid for `cmd`.
 fn valid_arity(cmd: str, n: u64) -> bool {
@@ -289,6 +341,7 @@ fn valid_arity(cmd: str, n: u64) -> bool {
     else if cmd == "type" { n == 2 || n == 3 }
     else if cmd == "mousedown" || cmd == "mouseup" { n == 1 || n == 2 }
     else if cmd == "keydown" || cmd == "keyup" { n == 2 }
+    else if cmd == "expect" { n == 3 || n == 4 }
     else if cmd == "open" || cmd == "click" || cmd == "dblclick" || cmd == "rightclick" || cmd == "hover" || cmd == "drop" || cmd == "check" || cmd == "uncheck" || cmd == "scroll" || cmd == "press" || cmd == "wait" || cmd == "resize" || cmd == "shot" || cmd == "pdf" || cmd == "eval" || cmd == "frame" { n == 2 }
     else { false }
 }
