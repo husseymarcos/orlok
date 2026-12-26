@@ -34,7 +34,7 @@ a page into a shadow root.
 - **Interaction:** `click` (`--follow` goes to the tab it opens), `dblclick`, `rightclick`, `hover`, `drag`, `drop` (`--path FILE`, `--data TYPE=VALUE`), `type` (`--append`; without a field it types into whatever has focus), `select`, `check`/`uncheck`, `upload`, `press` (supports chords like `Control+a`, `Shift+Tab`), `scroll`
 - **Keyboard & mouse:** `keydown`/`keyup KEY`, `mousemove X Y`, `mousedown`/`mouseup [left|right|middle]`, `mousewheel DX DY`, for canvas apps, games and maps
 - **Inspection & capture:** `see`, `url`, `title`, `text`, `html`, `wait` (`--gone`, `--url`, `--timeout`), `shot` (`--full`, `--scale`, `--el`), `pdf`, `downloads`, `console` (`error|warning|clear`), `network`, `eval`
-- **State, emulation & mocking:** `cookies`, `storage` (`--session`), `state save|load`, `header`, `emulate` (`dark|light|print|screen|offline|phone|geo|tz|ua|reduced-motion|forced-colors|contrast|locale|permissions|reset`), `route` (mock/abort requests), `script`, `clock`, `auth`, `dialog`, `batch` (multi-step stdin over one connection), `close`
+- **State, emulation & mocking:** `cookies` (`get|set|delete|clear`, `--domain`), `storage` (`get|set|delete|clear`, `--session`), `state save|load`, `header`, `emulate` (`dark|light|print|screen|offline|phone|geo|tz|ua|reduced-motion|forced-colors|contrast|locale|permissions|reset`), `route` (mock/abort requests), `script`, `clock`, `auth`, `dialog`, `batch` (multi-step stdin over one connection), `close`
 
 ### Before the page loads
 
@@ -125,6 +125,11 @@ median of 9 runs):
 - For elements with `draggable=true`, use `drag`: Chrome stops sending mouse events once such a drag starts.
 - `state load` fills localStorage for every site in the file right away, so you can run it before
   opening any of them. `state save` writes every site visited since Chrome started.
+- `cookies set NAME VALUE [URL_OR_DOMAIN]` takes `--http-only`, `--secure`, `--same-site Strict|Lax|None`
+  and `--expires` with a Unix time in seconds (Chrome keeps cookies for 400 days at most). Without an
+  address, the cookie is for the open page.
+- `--domain example.com` limits `cookies`, `cookies get`, `cookies delete` and `cookies clear` to that
+  domain and its subdomains. Without it, `cookies delete NAME` deletes that cookie on every site.
 - An element that is moving is pressed once it stops, or after 5 seconds if it never does.
 - A click that opens a tab prints its number and address. You stay on the old tab unless you add
   `--follow`. Numbers can change when tabs open or close, so check `orlok tabs` before using an old one.
