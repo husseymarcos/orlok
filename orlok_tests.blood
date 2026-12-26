@@ -1077,6 +1077,112 @@ test "browser: state reaches sites that are not open yet, and every visited site
     }
 }
 
+test "route, wait and network options parse" {
+    let ask = parse(["route", "add", "*/api/*", "--method", "post", "--delay", "250", "--resp-header", "X-A: b", "--resp-header", "X-C: d", "--pass", "--replace", "a=b", "--replace", "c=d=e"])?
+    assert ask.words.len() == 3
+    assert ask.method == "post"
+    assert ask.delay_ms == 250
+    assert ask.resp_headers == ["X-A: b", "X-C: d"]
+    assert ask.through
+    assert ask.replaces == ["a=b", "c=d=e"]
+    let w = parse(["wait", "--response", "*/api/*", "--timeout", "300"])?
+    assert w.words.len() == 1
+    assert w.response_pattern == "*/api/*"
+    assert w.timeout_ms == 300
+    assert valid_arity("wait", 1)
+    assert valid_arity("network", 3)
+    assert net_fetch_index(parse(["network", "save", "x.har"])?) == -1
+    assert net_fetch_index(parse(["network", "2"])?) == 1
+    assert net_fetch_index(parse(["network"])?) == -2
+    assert net_fetch_index(parse(["network", "clear"])?) == -2
+}
+
+fn sample_rule(pat: str) -> RouteRule {
+    RouteRule { pattern: pat.clone(), abort: false, status: 200, content_type: "text/plain", body: "", method: "", resp_headers: [], delay_ms: 0, through: false, replace: [] }
+}
+
+test "routes match by method, bodies change by replacement, headers set by name" {
+    let r = RouteRule { pattern: "*/api/*", abort: false, status: 201, content_type: "application/json", body: "{}", method: "POST", resp_headers: ["X-A: b"], delay_ms: 5, through: false, replace: [] }
+    assert route_matches(r, "http://x.test/api/users", "post")
+    assert !route_matches(r, "http://x.test/api/users", "GET")
+    assert !route_matches(r, "http://x.test/home", "POST")
+    assert replaced_text("a b a", ["a=x", "b=y=z"]) == "x y=z x"
+    assert replaced_text("unchanged", ["=x", "no-equals"]) == "unchanged"
+    assert set_header(["X-One: 1", "Content-Type: text/plain"], "x-one: 2") == ["Content-Type: text/plain", "x-one: 2"]
+    assert header_name("X-A: b:c") == "X-A"
+    assert header_value("X-A: b:c") == "b:c"
+    assert has_header(["A: b"], "a")
+    assert !has_header(["A: b"], "c")
+}
+
+test "removing a route drops only the first rule with its pattern" {
+    let (kept, gone) = without_route([sample_rule("*/a*"), sample_rule("*/b*"), sample_rule("*/a*")], "*/a*")
+    assert gone
+    assert kept.len() == 2
+    assert kept[0].pattern == "*/b*"
+    assert kept[1].pattern == "*/a*"
+    let (_, missing) = without_route([sample_rule("*/b*")], "*/zzz*")
+    assert !missing
+}
+
+test "epoch times become ISO 8601" {
+    assert iso_from_epoch(0.0) == "1970-01-01T00:00:00.000Z"
+    assert iso_from_epoch(1700000000.5) == "2023-11-14T22:13:20.500Z"
+    assert iso_from_epoch(951782400.0) == "2000-02-29T00:00:00.000Z"
+}
+
+test "an entry survives the file, and reads back as detail, HAR and replay rules" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let e = NetEntry {
+            method: "POST",
+            url: "http://x.test/api?q=1&r=2",
+            status: 201,
+            done: true,
+            req_headers: ["Content-Type: application/json", "Cookie: a=1"],
+            resp_headers: ["Content-Type: application/json", "X-Mock: yes", "Set-Cookie: s=9; Path=/"],
+            req_body: "{\"q\":1}",
+            resp_body: "{\"ok\":true}",
+            body_fetched: true,
+            mime: "application/json",
+            started_wall: 1700000000.25,
+            started_ts: 10.0,
+            ended_ts: 10.04,
+        }
+        let _ = try std.sys.Fs.make_dir_all("$root/b")
+        let kept = save_entries("$root/b", [e])
+        assert kept.len() == 1
+        let loaded = load_entries("$root/b")
+        assert loaded.len() == 1
+        assert loaded[0].method == "POST"
+        assert loaded[0].status == 201
+        assert loaded[0].req_headers == ["Content-Type: application/json", "Cookie: a=1"]
+        assert loaded[0].resp_body == "{\"ok\":true}"
+        let d = detail_text(loaded[0].clone())
+        assert d.contains("POST 201 http://x.test/api?q=1&r=2")
+        assert d.contains("request headers\n  Content-Type: application/json\n  Cookie: a=1")
+        assert d.contains("request body\n{\"q\":1}")
+        assert d.contains("response headers\n  Content-Type: application/json")
+        assert d.contains("response body\n{\"ok\":true}")
+        let har = har_text(loaded)
+        let rules_r = try { routes_from_har(std.json.decode_value_bytes(std.bytes.of_str(har.clone()), 200)?) }
+        std.r#test.TempDir.close(move tmp)?
+        let rules = rules_r?
+        assert rules.len() == 1
+        assert rules[0].pattern == "http://x.test/api?q=1&r=2"
+        assert rules[0].method == "POST"
+        assert rules[0].status == 201
+        assert rules[0].body == "{\"ok\":true}"
+        assert rules[0].content_type == "application/json"
+        assert rules[0].resp_headers.contains("X-Mock: yes")
+        assert rules[0].resp_headers.contains("Set-Cookie: s=9; Path=/")
+        assert har.contains("\"startedDateTime\":\"2023-11-14T22:13:20.250Z\"")
+        assert har.contains("\"name\":\"a\",\"value\":\"1\"")
+        assert har.contains("\"name\":\"q\",\"value\":\"1\"")
+    }
+}
+
 test "a console level keeps the later lines of its messages only" {
     let text = "[log] a\n[error] b\n  [warning] c\n[warning] d\n[assert] e\n"
     assert only_level(text, "error") == "[error] b\n  [warning] c\n[assert] e\n"
@@ -1098,6 +1204,152 @@ fn failures(bin: str, dir: str) -> (str, str) needs { World } fails { Fail } {
     again?
     let _ = said?
     (std.text.join(c.logs, "\n"), std.text.join(c.net_log, "\n"))
+}
+
+/// Serves `body` for every `/api` request, up to `want` of them, on a task of its own.
+/// Sends the port it picked on `ch` first; gives how many API requests it served.
+fn serve_api(ch: std.sync.Channel<u64>, want: u64, body: str) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let listener = try { std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port: 0u16 }, std.sys.ListenOptions {})? } catch { std.sys.IoError { .. } => return 0 }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = try { std.sys.Net.local_port(listener)? } catch { std.sys.IoError { .. } => return 0 }
+    let _ = ch.send(port.to_u64())
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let served = 0u64
+    let polls = 0u64
+    while served < want && polls < 5000 {
+        let got_conn: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(conn) = got_conn else {
+            polls = polls + 1
+            std.sys.Clock.sleep(std.time.millis(2))
+            continue
+        }
+        let _ = try std.sys.Net.set_nonblocking(conn, false)
+        let buf = std.bytes.Bytes.new()
+        let reading = true
+        while reading {
+            let got = try { std.sys.Net.recv_upto(conn, mut buf, 65536u64)? } catch { std.sys.IoError { .. } => 0u64 }
+            if got == 0 || bytes_to_str(buf.view_of()).contains("\r\n\r\n") { reading = false }
+        }
+        let text = bytes_to_str(buf.view_of())
+        let api = text.contains("/api")
+        let payload = if api { body.clone() } else { "nope".clone() }
+        let reply = "${if api { "HTTP/1.1 200 OK" } else { "HTTP/1.1 404 Not Found" }}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: *\r\nAccess-Control-Expose-Headers: *\r\nContent-Type: application/json\r\nContent-Length: ${str_len(payload.clone())}\r\n\r\n$payload"
+        let _ = try std.sys.Net.send(conn, std.bytes.of_str(reply))
+        std.sys.Net.close_quiet(move conn)
+        if api { served = served + 1 }
+    }
+    served
+}
+
+@tag("browser")
+test "browser: routes mock by method, change a real response, and delay it" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let bin = browser()
+        let ch = std.sync.Channel.new<u64>(1)
+        let said = ""
+        let served = 0u64
+        scope {
+            let task = fork { serve_api(ch, 2, "{\"real\":true,\"count\":1}") }
+            let port = try { std.sync.Channel.recv(ch)? } catch { std.sync.ChannelClosed { .. } => 0u64 }
+            let html = "<button id=p>Post</button><button id=g>Get</button><button id=s>Slow</button><script>window.parts=[];const B='http://127.0.0.1:$port/api';"
+            html = "${html}async function post(){const r=await fetch(B,{method:'POST',body:'hello'});parts.push(r.status+'|'+r.headers.get('x-mock')+'|'+await r.text())}"
+            html = "${html}async function get(){const r=await fetch(B);parts.push(r.status+'|'+r.headers.get('x-real')+'|'+await r.text())}"
+            html = "${html}async function slow(){const t0=performance.now();await fetch(B);parts.push(performance.now()-t0>=450?'delayed':'early')}"
+            html = "${html}p.onclick=post;g.onclick=get;s.onclick=slow;</script>"
+            let steps: Vec<Vec<str>> = [
+                ["route", "add", "*/api*", "--method", "POST", "--status", "201", "--body", "{\"mock\":true}", "--resp-header", "X-Mock: yes"],
+                ["click", "css=#p"],
+                ["route", "clear"],
+                ["route", "add", "*/api*", "--pass", "--replace", "\"count\":1=\"count\":99", "--resp-header", "X-Real: changed"],
+                ["click", "css=#g"],
+                ["route", "clear"],
+                ["route", "add", "*/api*", "--pass", "--delay", "500"],
+                ["click", "css=#s"],
+            ]
+            let got_r: Option<(str, u64)> = try { visit_after(bin, html, steps, "new Promise(r=>setTimeout(()=>r(parts.join(';')),200))")? }
+            served = task.join_ok()
+            std.sync.Channel.release(move ch)
+            let (got, _) = got_r ?? ("", 0u64)
+            said = move got
+        }
+        assert said == "201|yes|{\"mock\":true};200|changed|{\"real\":true,\"count\":99};delayed"
+        assert served == 2
+    }
+}
+
+const NET_PAGE: str = r##"<button id=p>Post</button><button id=s>Slow</button><script>window.parts=[];
+async function post(){const r=await fetch('http://x.test/api',{method:'POST',headers:{'X-Req':'abc','Content-Type':'application/json'},body:JSON.stringify({hello:'world'})});parts.push([r.status,r.headers.get('x-mock'),await r.text()].join('~'))}
+s.onclick=()=>setTimeout(post,600);p.onclick=post;</script>"##
+
+/// Mocks a POST, captures it in detail, replays it from HAR, waits for a later one, removes its rule.
+fn net_steps(bin: str, dir: str) -> str needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    let got = try net_in(mut c, dir)
+    let _ = try c.call("Browser.close", "{}")
+    got?
+}
+
+fn net_in(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
+    try { std.sys.write_text("$dir/page.html", NET_PAGE)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
+    save_routes(dir, [RouteRule { pattern: "*/api*", abort: false, status: 201, content_type: "application/json", body: "{\"mock\":true}", method: "POST", resp_headers: ["X-Mock: yes"], delay_ms: 0, through: false, replace: [] }])?
+    let _ = open(mut c, "$dir/page.html", "", [], dir)?
+    let hit = find(mut c, "css=#p", false, "", 0, false)?
+    press_at_async(mut c, hit)?
+    c.settle_fast()?
+    finish_bodies(mut c, -1)
+    let api_at = 999999999u64
+    let i = 0u64
+    while i < c.entries.len() {
+        if c.entries[i].method == "POST" && c.entries[i].url.contains("/api") { api_at = i }
+        i = i + 1
+    }
+    let e = c.entries[api_at].clone()
+    let notes = "${e.method}|${e.status}|${e.req_body}|${e.resp_body}|${has_header(e.req_headers.clone(), "x-req")}|${has_header(e.resp_headers.clone(), "x-mock")}|${detail_text(e.clone()).contains("response body")}"
+    let doc = try { std.json.decode_value_bytes(std.bytes.of_str(har_text(c.entries.clone())), 50)? } catch { std.json.Bad { .. } => fail Fail { msg: "HAR of the session does not parse" } }
+    let rules = routes_from_har(doc)
+    save_routes(dir, rules)?
+    c.routes = []
+    let _ = c.call("Fetch.disable", "{}")?
+    apply_routes(mut c, dir)?
+    let hit2 = find(mut c, "css=#p", false, "", 0, false)?
+    press_at_async(mut c, hit2)?
+    c.settle_fast()?
+    let out = c.eval("new Promise(r=>setTimeout(()=>r(parts.join(';')),100))")?.as_str() ?? ""
+    c.entries = []
+    c.req_index = Map.new<str, u64>()
+    c.entries = save_entries(dir, std.mem.take(mut c.entries))
+    let began = std.sys.Clock.now()
+    let hit3 = find(mut c, "css=#s", false, "", 0, false)?
+    press_at_async(mut c, hit3)?
+    c.settle_fast()?
+    let line = wait_for_response(mut c, "*/api*", 5000)?
+    let waited = (std.sys.Clock.now() - began) / MS >= 500
+    act_attached(mut c, parse(["route", "remove", e.url.clone()])?, "", dir)?
+    act_attached(mut c, parse(["route", "remove", e.url.clone()])?, "", dir)?
+    let left = load_routes(dir)
+    let still = false
+    for r in left {
+        if r.pattern == e.url { still = true }
+    }
+    "$notes|$out|${line.contains("/api")}|$waited|$still"
+}
+
+@tag("browser")
+test "browser: network detail, HAR replay, waiting for a response, and route remove" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let dir = "$root/b"
+        let got = try net_steps(bin, dir)
+        for _ in 0..100 {
+            if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
+            std.sys.Clock.sleep(std.time.millis(30))
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert got? == "POST|201|{\"hello\":\"world\"}|{\"mock\":true}|true|true|true|201~yes~{\"mock\":true};201~yes~{\"mock\":true}|true|true|false"
+    }
 }
 
 @tag("browser")

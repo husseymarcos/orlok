@@ -124,7 +124,7 @@ fn size_first(mut c: Chrome, headed: bool, size: str) needs { Wire } fails { Fai
 
 fn enable_async(mut c: Chrome) needs { std.sys.Net, std.sys.Random } fails { Fail } {
     let _ = c.post("Page.enable", "{}")?
-    let _ = c.post("Network.enable", "{}")?
+    let _ = c.post("Network.enable", "{\"maxTotalBufferSize\":50000000,\"maxResourceBufferSize\":10000000,\"maxPostDataSize\":1048576}")?
     let _ = c.post("Target.setDiscoverTargets", "{\"discover\":true,\"filter\":[{\"type\":\"page\"}]}")?
     // Before Runtime.enable, so that `sync_id` also covers the messages Log.enable replays.
     let _ = c.post("Log.enable", "{}")?
@@ -317,8 +317,10 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
     let dim = open_new(mut c, arg, ask.size, had, dir, ask.header)?
     c.part = ask.part.clone()
     if !ask.shot.is_empty() { capture(mut c, ask.shot, ask.full, ask.scale, dim, ask.el)? }
+    finish_bodies(mut c, -1)
     flush_logs(dir, c.logs)
     flush_net_log(dir, c.net_log)
+    c.entries = save_entries(dir, std.mem.take(mut c.entries))
     flush_sites(mut c, dir)
     save_str_map("$dir/requests.json", c.requests)?
     if tracing { record_step(mut c, dir, std.text.join(ask.words, " "), true, "") }
@@ -348,9 +350,12 @@ fn on_browser(info: (u16, str), ask: Ask, dir: str, had: Vec<str>) needs { World
 fn on_tab(move c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails { Fail } {
     defer Chrome.hang_up(move c)
     c.page = open_tab(dir)[0].clone()
+    load_my_entries(mut c, dir)
     act_attached(mut c, ask, dim, dir)?
+    finish_bodies(mut c, -1)
     flush_logs(dir, c.logs)
     flush_net_log(dir, c.net_log)
+    c.entries = save_entries(dir, std.mem.take(mut c.entries))
     flush_sites(mut c, dir)
     save_str_map("$dir/requests.json", c.requests)?
     for dl in c.downloads { say("downloaded $dir/downloads/$dl") }
@@ -365,6 +370,7 @@ fn prep_active(mut c: Chrome, dir: str, one_shot_header: str) needs { World } fa
         return
     }
     load_dialog_policy(mut c, dir)
+    load_my_entries(mut c, dir)
     // Requests that the last connection saw start can still fail on this one.
     c.requests = load_str_map("$dir/requests.json")
     enable_async(mut c)?
@@ -412,7 +418,13 @@ fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails {
         return
     }
     if cmd == "console" { handle_console(ask, dir)?; return }
-    if cmd == "network" { handle_network(ask, dir)?; return }
+    if cmd == "network" {
+        load_my_entries(mut c, dir)
+        finish_bodies(mut c, net_fetch_index(ask))
+        c.entries = save_entries(dir, std.mem.take(mut c.entries))
+        handle_network(ask, dir)?
+        return
+    }
     if cmd == "route" { handle_route(ask, dir)?; return }
     if cmd == "dialog" { handle_dialog(ask, dir)?; return }
     if cmd == "trace" { handle_trace(mut c, ask, dir)?; return }
@@ -571,8 +583,16 @@ fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails {
         say(did)
     } else if cmd == "wait" {
         prep_active(mut c, dir, ask.header)?
-        wait_for(mut c, arg, ask.gone, ask.url_wait, ask.timeout_ms)?
-        say(if ask.gone { "gone $arg" } else if ask.url_wait { "url matched $arg" } else { "found $arg" })
+        if !ask.response_pattern.is_empty() {
+            if ask.words.len() != 1 { fail Fail { msg: "usage: orlok wait --response PATTERN [--timeout MS]" } }
+            let line = wait_for_response(mut c, ask.response_pattern.clone(), ask.timeout_ms)?
+            say("finished $line")
+        } else if ask.words.len() != 2 {
+            fail Fail { msg: "usage: orlok wait TEXT [--gone|--url] [--timeout MS], or: orlok wait --response PATTERN" }
+        } else {
+            wait_for(mut c, arg, ask.gone, ask.url_wait, ask.timeout_ms)?
+            say(if ask.gone { "gone $arg" } else if ask.url_wait { "url matched $arg" } else { "found $arg" })
+        }
     } else if cmd == "expect" {
         prep_active(mut c, dir, ask.header)?
         handle_expect(mut c, ask, dim)?
@@ -703,6 +723,7 @@ fn open_new(mut c: Chrome, to: str, size: str, had: Vec<str>, dir: str, one_shot
 
 /// `quiet` keeps the opened address off stdout, for `record`, whose stdout is only commands.
 fn open_at(mut c: Chrome, to: str, size: str, had: Vec<str>, dir: str, one_shot_header: str, quiet: bool) -> str needs { World } fails { Fail } {
+    load_my_entries(mut c, dir)
     let want = new_tab(mut c, size, had, dir)?
     apply_headers(mut c, dir, one_shot_header)?
     apply_emulation(mut c, dir)?
@@ -781,6 +802,30 @@ fn fill(mut c: Chrome, field: str, text: str, nth: u64, append: bool, need_paint
 fn rest(ms: u64) -> u64 needs { std.sys.Clock } {
     std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
     if ms * 2 < 50 { ms * 2 } else { 50 }
+}
+
+/// Waits until a request whose URL contains or matches `pat` has finished, and gives its line.
+fn found_finished(c: Chrome, pat: str) -> str {
+    let i = 0u64
+    while i < c.entries.len() {
+        let e = c.entries[i].clone()
+        if e.done && (e.url.contains(pat) || glob_match(pat, e.url.clone())) { return entry_line(e, i + 1) }
+        i = i + 1
+    }
+    ""
+}
+
+fn wait_for_response(mut c: Chrome, pat: str, timeout_ms: u64) -> str needs { World } fails { Fail } {
+    let budget = if timeout_ms > 0 { timeout_ms * MS } else { PATIENCE }
+    let until = std.sys.Clock.now() + budget
+    while true {
+        let hit = found_finished(c, pat.clone())
+        if !hit.is_empty() { return move hit }
+        if std.sys.Clock.now() >= until { fail Fail { msg: "timed out waiting for a response matching \"$pat\"" } }
+        let .Some(m) = c.next(until)? else { fail Fail { msg: "timed out waiting for a response matching \"$pat\"" } }
+        if m.get_view("id") is .None { c.note(m)? }
+    }
+    ""
 }
 
 fn wait_for(mut c: Chrome, text: str, gone: bool, url_wait: bool, timeout_ms: u64) needs { World } fails { Fail } {
