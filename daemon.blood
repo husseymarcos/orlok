@@ -77,7 +77,7 @@ layer SockStdio(client: std.os.Fd): std.sys.Stdio needs { std.sys.Net } {
 fn absolutize_args(args: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
     let needs_cwd = false
     for a in args {
-        if a == "shot" || a == "--shot" || a == "--diff" || a == "pdf" || a == "state" || a == "upload" || a == "--path" || a == "script" || a == "trace" || a == "video" || a == "expect" {
+        if a == "shot" || a == "--shot" || a == "--diff" || a == "pdf" || a == "state" || a == "upload" || a == "--path" || a == "script" || a == "trace" || a == "video" || a == "expect" || a == "network" {
             needs_cwd = true
             break
         }
@@ -130,7 +130,7 @@ fn absolutize_args(args: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
     } else if cmd == "script" && pos.len() >= 3 {
         let idx = pos[2]
         if out[idx].ends_with(".js") && !out[idx].starts_with("/") { out[idx] = "$cwd/${out[idx]}" }
-    } else if (cmd == "trace" || cmd == "video") && pos.len() >= 3 {
+    } else if (cmd == "trace" || cmd == "video" || cmd == "network") && pos.len() >= 3 {
         let idx = pos[2]
         if !out[idx].starts_with("/") { out[idx] = "$cwd/${out[idx]}" }
     } else if cmd == "upload" && pos.len() >= 3 {
@@ -327,14 +327,24 @@ fn handle_client(mut c: Chrome, client: std.os.Fd, dim: str, dir: str) -> bool n
                 let _ = try drain_chrome(mut c)
                 if ask.words.len() == 2 && ask.words[1] == "clear" {
                     c.net_log = []
+                    c.entries = []
                     let _ = try std.sys.Fs.remove("$dir/network.log")
+                    let _ = try std.sys.Fs.remove("$dir/network.json")
                     say("cleared network log")
                 } else {
+                    load_my_entries(mut c, dir)
+                    finish_bodies(mut c, net_fetch_index(ask))
+                    c.entries = save_entries(dir, std.mem.take(mut c.entries))
                     if !c.net_log.is_empty() {
                         flush_net_log(dir, c.net_log)
                         c.net_log = []
                     }
                     handle_network(ask, dir)?
+                    if ask.words.len() == 3 && ask.words[1] == "replay" {
+                        c.routes = []
+                        let _ = c.call("Fetch.disable", "{}")?
+                        apply_routes(mut c, dir)?
+                    }
                 }
             } else if cmd == "route" {
                 handle_route(ask, dir)?

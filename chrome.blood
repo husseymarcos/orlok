@@ -48,6 +48,10 @@ linear struct Chrome {
     /// True while a `video` screencast is running; its frames wait in `frames` for `flush_frames`.
     video_on: bool,
     frames: Vec<(u64, Vec<u8>)>,
+    /// Detailed captured requests, and their index here by requestId on this connection.
+    entries: Vec<NetEntry>,
+    req_index: Map<str, u64>,
+    entries_loaded: bool,
     /// Active Fetch interception routes.
     routes: Vec<RouteRule>,
     /// Settings `prepare` last sent, the scripts it added, and the logins for sites and the proxy.
@@ -91,7 +95,7 @@ fn Chrome.over(move fd: std.os.Fd) -> Chrome needs { std.sys.Net, std.sys.Poll }
         std.sys.Net.close_quiet(move fd)
         fail Fail { msg: "Chrome is not answering" }
     } }
-    let c = Chrome { fd: move fd, poller: move poller, rx: std.bytes.Bytes.new(), at: 0, id: 0, tab: "", context: "", loading: Set.new<str>(), loaded: true, input: Set.new<u64>(), blank: "", status: 0, warm: false, sync_id: 0, frame_sel: "", frame_known: false, context_id: 0, frame_x: 0.0, frame_y: 0.0, page_url: "", page_title: "", logs: [], net_log: [], requests: Map.new<str, str>(), video_on: false, frames: [], routes: [], prepared: "", scripts: [], auth: Map.new<str, str>(), proxy: Map.new<str, str>(), asked: Set.new<str>(), dialog_mode: "", dialog_text: "", downloading: Set.new<str>(), downloads: [], sites: Set.new<str>(), page: "", opened: [], asked_url: "", drag_data: "", held: Held {}, notes: [] }
+    let c = Chrome { fd: move fd, poller: move poller, rx: std.bytes.Bytes.new(), at: 0, id: 0, tab: "", context: "", loading: Set.new<str>(), loaded: true, input: Set.new<u64>(), blank: "", status: 0, warm: false, sync_id: 0, frame_sel: "", frame_known: false, context_id: 0, frame_x: 0.0, frame_y: 0.0, page_url: "", page_title: "", logs: [], net_log: [], requests: Map.new<str, str>(), entries: [], req_index: Map.new<str, u64>(), entries_loaded: false, video_on: false, frames: [], routes: [], prepared: "", scripts: [], auth: Map.new<str, str>(), proxy: Map.new<str, str>(), asked: Set.new<str>(), dialog_mode: "", dialog_text: "", downloading: Set.new<str>(), downloads: [], sites: Set.new<str>(), page: "", opened: [], asked_url: "", drag_data: "", held: Held {}, notes: [] }
     errdefer Chrome.hang_up(move c)
     try { std.sys.Poll.register_fd(mut c.poller, c.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))? } catch { std.sys.IoError { .. } => fail Fail { msg: "Chrome is not answering" } }
     move c
@@ -338,7 +342,7 @@ fn track(mut loading: Set<str>, method: str, m: std.json.Value) {
 }
 
 /// Keeps track of loading, errors and dialogs while waiting for something else.
-fn Chrome.note(mut c: Chrome, m: std.json.Value) needs { std.sys.Net, std.sys.Random, std.sys.Clock } fails { Fail } {
+fn Chrome.note(mut c: Chrome, m: std.json.Value) needs { Wire } fails { Fail } {
     let method = text_of(m, "method")
     track(mut c.loading, method, m)
     if method == "Page.loadEventFired" {
@@ -348,25 +352,75 @@ fn Chrome.note(mut c: Chrome, m: std.json.Value) needs { std.sys.Net, std.sys.Ra
         // Pages restored by going back do not load again.
         if text_of(m, "params.frame.parentId").is_empty() && text_of(m, "params.type") != "BackForwardCacheRestore" { c.loaded = false }
     } else if method == "Network.loadingFinished" {
-        let _ = c.requests.remove(text_of(m, "params.requestId"))
+        let rid = text_of(m, "params.requestId")
+        let _ = c.requests.remove(rid.clone())
+        let idx = c.req_index.get(rid) ?? 999999999u64
+        if idx < c.entries.len() {
+            c.entries[idx].done = true
+            c.entries[idx].ended_ts = num_of(m, "params.timestamp")
+            c.entries[idx].encoded_len = num_of(m, "params.encodedDataLength").to_u64()
+        }
     } else if method == "Network.requestWillBeSent" {
         let rid = text_of(m, "params.requestId")
         let meth = text_of(m, "params.request.method")
-        if !rid.is_empty() && !meth.is_empty() { let _ = c.requests.insert(move rid, "$meth ${short_url(text_of(m, "params.request.url"))}") }
+        let url = text_of(m, "params.request.url")
+        if !rid.is_empty() && !meth.is_empty() {
+            let _ = c.requests.insert(rid.clone(), "$meth ${short_url(url.clone())}")
+            if !url.starts_with("data:") {
+                let idx = c.req_index.get(rid.clone()) ?? 999999999u64
+                let at = if idx < c.entries.len() { idx } else {
+                    c.entries.push(NetEntry {})
+                    let fresh = c.entries.len() - 1
+                    let _ = c.req_index.insert(rid.clone(), fresh)
+                    fresh
+                }
+                c.entries[at].method = meth.clone()
+                c.entries[at].url = url.clone()
+                c.entries[at].status = 0
+                c.entries[at].failed = false
+                c.entries[at].done = false
+                c.entries[at].error = ""
+                c.entries[at].req_headers = headers_from_obj(dig(m, "params.request.headers"))
+                c.entries[at].resp_headers = []
+                c.entries[at].req_body = text_of(m, "params.request.postData")
+                c.entries[at].resp_body = ""
+                c.entries[at].resp_b64 = false
+                c.entries[at].body_fetched = false
+                c.entries[at].mime = ""
+                c.entries[at].started_wall = num_of(m, "params.wallTime")
+                c.entries[at].started_ts = num_of(m, "params.timestamp")
+                c.entries[at].ended_ts = 0.0
+                c.entries[at].encoded_len = 0
+            }
+        }
     } else if method == "Network.responseReceived" {
         let st = num_of(m, "params.response.status").to_i64()
         if text_of(m, "params.type") == "Document" { c.status = st }
         let rid = text_of(m, "params.requestId")
-        let meth = (c.requests.get(rid) ?? "GET").split(" ")[0].clone()
+        let meth = (c.requests.get(rid.clone()) ?? "GET").split(" ")[0].clone()
         let url = text_of(m, "params.response.url")
         if !url.starts_with("data:") { c.net_log.push("$meth $st $url") }
+        let idx = c.req_index.get(rid) ?? 999999999u64
+        if idx < c.entries.len() {
+            c.entries[idx].status = st.to_u64()
+            c.entries[idx].resp_headers = headers_from_obj(dig(m, "params.response.headers"))
+            c.entries[idx].mime = text_of(m, "params.response.mimeType")
+            if !url.is_empty() { c.entries[idx].url = url.clone() }
+        }
     } else if method == "Network.loadingFailed" {
         let rid = text_of(m, "params.requestId")
-        let asked = (c.requests.get(rid) ?? "GET").split(" ")
-        let _ = c.requests.remove(rid)
+        let asked = (c.requests.get(rid.clone()) ?? "GET").split(" ")
+        let _ = c.requests.remove(rid.clone())
         let err = text_of(m, "params.errorText")
         let url = if asked.len() > 1 { " ${asked[1]}" } else { "" }
         c.net_log.push("${asked[0]} FAILED ($err)$url")
+        let idx = c.req_index.get(rid) ?? 999999999u64
+        if idx < c.entries.len() {
+            c.entries[idx].done = true
+            c.entries[idx].failed = true
+            c.entries[idx].error = err.clone()
+            c.entries[idx].ended_ts = num_of(m, "params.timestamp")
+        }
     } else if method == "Fetch.requestPaused" {
         handle_fetch_paused(mut c, m)?
     } else if method == "Fetch.authRequired" {

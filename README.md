@@ -267,6 +267,19 @@ median of 9 runs):
 - `alert`, `confirm` and `prompt` boxes are dismissed by default, or configured with `orlok dialog`.
 - Page errors are printed if they happen while a command runs, and console/network activity can be
   inspected with `orlok console` and `orlok network`. Both show failed requests with their address.
+- `orlok network` numbers the requests it captured; `orlok network N` prints request N's headers
+  and body and its response's (bodies over 1MB are not captured). `orlok wait --response PATTERN`
+  waits until a matching request finishes; one that already finished counts.
+- `orlok route add PATTERN` mocks matching requests (`--status`, `--body`, `--type`,
+  `--resp-header K:V`, `--method GET`; repeat `--resp-header` for more). With `--pass` the real
+  response happens instead: `--replace OLD=NEW` changes its body, `--status`, `--type` and
+  `--resp-header` change its status and headers, and `--delay MS` holds it back (or delays a
+  mock). `--abort` blocks requests. `orlok route remove PATTERN` drops one rule;
+  `route clear` drops them all. The first matching rule wins.
+- `orlok network save FILE.har` writes the captured session as a HAR file;
+  `orlok network replay FILE.har` replaces the current routes with the recorded responses, so the
+  same requests are answered again, by method. Binary bodies are not replayed (they come back
+  empty), and bodies over 1MB are not in the HAR.
 - While Chrome is open, other programs on your computer can control it, as with any browser in
   remote debugging mode. `close` quits it and deletes its cookies.
   After `attach` it only disconnects. With `--profile` it keeps the folder.

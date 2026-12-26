@@ -39,7 +39,7 @@ inspect & capture:
   url | title         print the current page URL or title
   text [TARGET]       print the page or element text
   html [TARGET]       print the page or element HTML
-  wait TEXT           wait until TEXT is on the page (--gone, --url, --timeout MS)
+  wait TEXT           wait until TEXT is on the page (--gone, --url, --response PATTERN, --timeout MS)
   expect TEXT CHECK   check something is true, retrying until it is or --timeout MS runs out (default 10000)
                       CHECK is visible|hidden|enabled|disabled|checked|unchecked, text VALUE, value VALUE
                       or count N; expect url|title PATTERN checks the page; --not flips the check
@@ -48,7 +48,9 @@ inspect & capture:
   pdf FILE.pdf        save the page as a PDF
   downloads           list downloaded files
   console [error|warning|clear] print console messages, or only one level, or clear them
-  network [clear]     print or clear captured network requests
+  network [N|clear|save FILE.har|replay FILE.har]
+                      numbered requests; N in detail (headers and bodies), or clear them,
+                      or save the session as HAR and replay a HAR file as routes
   eval CODE           run JavaScript in the page and print the result
   trace start|stop    record every command with its screenshot, console and network activity
                       in one HTML file (stop takes FILE.html)
@@ -66,7 +68,10 @@ state, emulation & interception:
   emulate MODE [VAL]  dark|light|print|screen|offline|online|phone|geo|tz|ua|reset
                       reduced-motion, forced-colors, contrast more|less, locale es-AR,
                       permissions geolocation,camera=denied
-  route [add|clear]   mock or abort matching requests (--abort, --status, --body, --type)
+  route [add|remove|clear]
+                      mock, change or delay matching requests (add PATTERN with --abort,
+                      --status, --body, --type, --method, --delay, --resp-header;
+                      --pass with --replace OLD=NEW changes a real response)
   script [add|clear]  run CODE or FILE.js in every page before its own scripts (from the next load)
   clock [MODE]        freeze [TIME], set TIME, advance 30m, or reset the page's date and timers
   auth [USER PASS]    answer HTTP logins, for one SITE if given after PASS (clear forgets it)
@@ -104,11 +109,19 @@ options:
   --gone | --url      wait for text to disappear or URL to match (with wait)
   --not               flip an expect check
   --diff FILE.png     where expect shot writes the difference (default: FILE.diff.png)
+  --response PATTERN  wait until a matching request finishes; a match that already
+                      finished counts (with wait)
   --timeout MS        custom timeout in ms (with wait and expect)
   --abort             abort matching requests (with route add)
   --status N          mock HTTP status code (with route add)
   --body TEXT         mock response body (with route add)
   --type MIME         mock Content-Type header (with route add)
+  --method METHOD     only mock, change or delay requests with this method (with route add)
+  --resp-header K:V   set this response header; repeat for more (with route add)
+  --delay MS          delay the answer by MS (with route add)
+  --pass              let the real response happen (with route add; --replace, --status,
+                      --type and --resp-header then change it, --delay holds it)
+  --replace OLD=NEW   replace text in a real response body; repeat for more (with --pass)
   --name NAME         a separate browser with its own cookies
   --json              print one JSON object with the result instead of text
   --share GROUP       use one Chrome for all sessions opened with this GROUP; each --name
@@ -133,6 +146,8 @@ struct Ask {
     words: Vec<str> = [],
     paths: Vec<str> = [],
     data: Vec<str> = [],
+    resp_headers: Vec<str> = [],
+    replaces: Vec<str> = [],
     size: str = "",
     shot: str = "",
     diff: str = "",
@@ -143,6 +158,8 @@ struct Ask {
     header: str = "",
     body: str = "",
     content_type: str = "",
+    response_pattern: str = "",
+    method: str = "",
     name: str = "main",
     profile: str = "",
     share: str = "",
@@ -164,19 +181,21 @@ struct Ask {
     abort: bool = false,
     http_only: bool = false,
     secure: bool = false,
+    through: bool = false,
     /// 0 keeps the density of the emulated screen.
     scale: u64 = 0,
     nth: u64 = 0,
     timeout_ms: u64 = 0,
     status: u64 = 0,
     expires: u64 = 0,
+    delay_ms: u64 = 0,
 }
 
 /// Options that take the next argument as their value. `parse`, the daemon's argument
 /// rewriting and the `--json` scan read this one list, so a value is never mistaken
 /// for a flag. A new value option joins here and in `parse` below.
 fn takes_value(a: str) -> bool {
-    a == "--size" || a == "--shot" || a == "--el" || a == "--in" || a == "--frame" || a == "--header" || a == "--body" || a == "--type" || a == "--name" || a == "--device" || a == "--scale" || a == "--nth" || a == "--timeout" || a == "--status" || a == "--path" || a == "--data" || a == "--proxy" || a == "--domain" || a == "--same-site" || a == "--expires" || a == "--diff" || a == "--profile" || a == "--share" || a == "--find"
+    a == "--size" || a == "--shot" || a == "--el" || a == "--in" || a == "--frame" || a == "--header" || a == "--body" || a == "--type" || a == "--name" || a == "--device" || a == "--scale" || a == "--nth" || a == "--timeout" || a == "--status" || a == "--path" || a == "--data" || a == "--proxy" || a == "--domain" || a == "--same-site" || a == "--expires" || a == "--diff" || a == "--profile" || a == "--share" || a == "--find" || a == "--response" || a == "--method" || a == "--delay" || a == "--resp-header" || a == "--replace"
 }
 
 fn parse(args: Vec<str>) -> Ask fails { Fail } {
@@ -213,6 +232,8 @@ fn parse(args: Vec<str>) -> Ask fails { Fail } {
             ask.http_only = true
         } else if a == "--secure" {
             ask.secure = true
+        } else if a == "--pass" {
+            ask.through = true
         } else if a == "--" {
             i = i + 1
             while i < args.len() {
@@ -263,6 +284,14 @@ fn parse(args: Vec<str>) -> Ask fails { Fail } {
             } else if a == "--same-site" {
                 if v != "Strict" && v != "Lax" && v != "None" { fail Fail { msg: "--same-site takes Strict, Lax or None, not $v" } }
                 ask.same_site = move v
+            } else if a == "--response" {
+                ask.response_pattern = move v
+            } else if a == "--method" {
+                ask.method = move v
+            } else if a == "--resp-header" {
+                ask.resp_headers.push(move v)
+            } else if a == "--replace" {
+                ask.replaces.push(move v)
             } else if a == "--name" || a == "--share" {
                 if !good_name(v) { fail Fail { msg: "$v is not a valid name; use letters, digits, - and _" } }
                 if a == "--name" { ask.name = move v } else { ask.share = move v }
@@ -273,6 +302,7 @@ fn parse(args: Vec<str>) -> Ask fails { Fail } {
                 else if a == "--nth" { ask.nth = n }
                 else if a == "--timeout" { ask.timeout_ms = n }
                 else if a == "--expires" { ask.expires = n }
+                else if a == "--delay" { ask.delay_ms = n }
                 else { ask.status = n }
             }
         } else if a.starts_with("--") {
@@ -333,7 +363,7 @@ pub fn main() -> u8 {
             if wants_json(raw) { return main_json(raw) }
             let ask = parse(raw)?
             let cmd = if ask.words.is_empty() { "" } else { ask.words[0].clone() }
-            if !valid_arity(cmd, ask.words.len()) {
+            if !valid_arity(cmd, ask.words.len()) || (cmd == "wait" && ask.words.len() == 1 && ask.response_pattern.is_empty()) {
                 std.sys.Stdio.eprintln(USAGE)
                 return 2u8
             }
@@ -353,7 +383,8 @@ const TAKES_TEXT: Vec<str> = ["click", "dblclick", "rightclick", "hover", "drag"
 /// Checks whether `n` words (command included) is valid for `cmd`.
 fn valid_arity(cmd: str, n: u64) -> bool {
     if cmd == "see" || cmd == "close" || cmd == "back" || cmd == "forward" || cmd == "reload" || cmd == "url" || cmd == "title" || cmd == "tabs" || cmd == "downloads" || cmd == "batch" { n == 1 }
-    else if cmd == "text" || cmd == "html" || cmd == "console" || cmd == "network" { n == 1 || n == 2 }
+    else if cmd == "text" || cmd == "html" || cmd == "console" { n == 1 || n == 2 }
+    else if cmd == "network" { n >= 1 && n <= 3 }
     else if cmd == "tab" || cmd == "emulate" || cmd == "dialog" { n == 2 || n == 3 }
     else if cmd == "header" || cmd == "route" || cmd == "script" || cmd == "clock" { n >= 1 && n <= 3 }
     else if cmd == "trace" || cmd == "video" { n == 2 || n == 3 }
@@ -365,6 +396,7 @@ fn valid_arity(cmd: str, n: u64) -> bool {
     else if cmd == "keydown" || cmd == "keyup" { n == 2 }
     else if cmd == "expect" { n == 3 || n == 4 }
     else if cmd == "record" { n == 1 || n == 2 }
-    else if cmd == "open" || cmd == "click" || cmd == "dblclick" || cmd == "rightclick" || cmd == "hover" || cmd == "drop" || cmd == "check" || cmd == "uncheck" || cmd == "scroll" || cmd == "press" || cmd == "wait" || cmd == "resize" || cmd == "shot" || cmd == "pdf" || cmd == "eval" || cmd == "frame" || cmd == "attach" || cmd == "locator" { n == 2 }
+    else if cmd == "wait" { n == 1 || n == 2 }
+    else if cmd == "open" || cmd == "click" || cmd == "dblclick" || cmd == "rightclick" || cmd == "hover" || cmd == "drop" || cmd == "check" || cmd == "uncheck" || cmd == "scroll" || cmd == "press" || cmd == "resize" || cmd == "shot" || cmd == "pdf" || cmd == "eval" || cmd == "frame" || cmd == "attach" || cmd == "locator" { n == 2 }
     else { false }
 }
