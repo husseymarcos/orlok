@@ -34,7 +34,7 @@ a page into a shadow root.
 - **Interaction:** `click` (`--follow` goes to the tab it opens), `dblclick`, `rightclick`, `hover`, `drag`, `drop` (`--path FILE`, `--data TYPE=VALUE`), `type` (`--append`; without a field it types into whatever has focus), `select`, `check`/`uncheck`, `upload`, `press` (supports chords like `Control+a`, `Shift+Tab`), `scroll`
 - **Keyboard & mouse:** `keydown`/`keyup KEY`, `mousemove X Y`, `mousedown`/`mouseup [left|right|middle]`, `mousewheel DX DY`, for canvas apps, games and maps
 - **Inspection & capture:** `see`, `url`, `title`, `text`, `html`, `wait` (`--gone`, `--url`, `--timeout`), `expect` (checks that retry, below), `shot` (`--full`, `--scale`, `--el`), `pdf`, `downloads`, `console` (`error|warning|clear`), `network`, `eval`
-- **State, emulation & mocking:** `cookies`, `storage` (`--session`), `state save|load`, `header`, `emulate` (`dark|light|print|screen|offline|phone|geo|tz|ua|reduced-motion|forced-colors|contrast|locale|permissions|reset`), `route` (mock/abort requests), `script`, `clock`, `auth`, `dialog`, `batch` (multi-step stdin over one connection), `close`
+- **State, emulation & mocking:** `cookies` (`get|set|delete|clear`, `--domain`), `storage` (`get|set|delete|clear`, `--session`), `state save|load`, `header`, `emulate` (`dark|light|print|screen|offline|phone|geo|tz|ua|reduced-motion|forced-colors|contrast|locale|permissions|reset`), `route` (mock/abort requests), `script`, `clock`, `auth`, `dialog`, `batch` (multi-step stdin over one connection), `close`
 
 ### Checks that wait
 
@@ -81,6 +81,41 @@ orlok open example.com --proxy user:made-up-password@proxy.test:8080
   characters in the password as `%40`.
 - They don't reach frames from another site, or a window a page opens by itself until you switch
   to it with `--follow` or `tab N` and reload.
+
+## JSON output and exit codes
+
+Every command accepts `--json`. It prints exactly one JSON object on stdout and nothing on
+stderr, so scripts never parse the text output:
+
+```sh
+$ orlok click Save --json
+{"ok":true,"command":"click","exit":0,"result":{"text":"clicked Save  (https://shop.test/cart)"},"notes":[]}
+$ orlok click Missing --json; echo $?
+{"ok":false,"command":"click","exit":1,"error":{"message":"can't find \"Missing\" on the page; run: orlok see"},"notes":[]}
+1
+```
+
+- `ok` and `exit` say whether the command worked; `command` is the command word.
+- `result.text` is what the command prints without `--json`, minus its trailing newline
+  (`""` when it prints nothing, like `close`). Multi-line output keeps its newlines.
+- `error.message` is the usual `orlok: ...` error without the prefix. When a command printed
+  something before failing (a click whose `--shot` then fails), that text is in `error.text`.
+- `notes` holds the other stderr lines of the run: page errors and hints such as several
+  elements matching one text.
+
+Exit codes are the same with and without `--json`:
+
+| Code | Meaning |
+|---|---|
+| 0 | The command worked. |
+| 1 | The command failed: not found, timed out, a Chrome or page error, or an invalid option value. |
+| 2 | Usage error: no command, an unknown command, or the wrong number of arguments. Without `--json` this prints the usage text; with `--json` it is the `error.message`. |
+
+`batch --json` prints one object for the whole batch: `result.text` is the combined output,
+and a failing line stops the batch with that line's error in `error.message`.
+
+Typed per-command results (elements for `see`, entries for `network`, file paths for
+screenshots) are follow-ups; the envelope, field names and exit codes above stay as they are.
 
 ## Install
 
@@ -147,6 +182,11 @@ median of 9 runs):
 - For elements with `draggable=true`, use `drag`: Chrome stops sending mouse events once such a drag starts.
 - `state load` fills localStorage for every site in the file right away, so you can run it before
   opening any of them. `state save` writes every site visited since Chrome started.
+- `cookies set NAME VALUE [URL_OR_DOMAIN]` takes `--http-only`, `--secure`, `--same-site Strict|Lax|None`
+  and `--expires` with a Unix time in seconds (Chrome keeps cookies for 400 days at most). Without an
+  address, the cookie is for the open page.
+- `--domain example.com` limits `cookies`, `cookies get`, `cookies delete` and `cookies clear` to that
+  domain and its subdomains. Without it, `cookies delete NAME` deletes that cookie on every site.
 - An element that is moving is pressed once it stops, or after 5 seconds if it never does.
 - A click that opens a tab prints its number and address. You stay on the old tab unless you add
   `--follow`. Numbers can change when tabs open or close, so check `orlok tabs` before using an old one.
