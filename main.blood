@@ -44,8 +44,11 @@ inspect & capture:
   eval CODE           run JavaScript in the page and print the result
 
 state, emulation & interception:
-  cookies [set|clear] list, set, or clear browser cookies
-  storage [get|set|clear] read or write localStorage (--session for sessionStorage)
+  cookies [clear]     list or clear browser cookies (--domain to pick a site)
+  cookies get|delete NAME  print the value of a cookie, or delete it (--domain)
+  cookies set NAME VALUE [URL|DOMAIN]  set a cookie (--http-only, --secure, --same-site, --expires)
+  storage [clear]     list or clear localStorage (--session for sessionStorage)
+  storage get|delete KEY | set KEY VALUE  read, delete, or write one item
   state save|load F   save or load cookies and localStorage of every site (Playwright storageState JSON)
   header [K V|clear]  persist extra HTTP headers
   emulate MODE [VAL]  dark|light|print|screen|offline|online|phone|geo|tz|ua|reset
@@ -76,6 +79,11 @@ options:
   --follow            go to the tab this opens (with click, dblclick or press)
   --frame SEL         run this command inside iframe SEL
   --session           use sessionStorage instead of localStorage (with storage)
+  --domain NAME       only cookies of this domain and its subdomains (with cookies)
+  --http-only         hide the cookie from scripts (with cookies set)
+  --secure            send the cookie over HTTPS only (with cookies set)
+  --same-site MODE    Strict, Lax or None (with cookies set)
+  --expires SECONDS   when the cookie ends, as a Unix time (with cookies set)
   --header K:V        add a one-shot HTTP header
   --path FILE         file to drop; repeat for more (with drop)
   --data TYPE=VALUE   data to drop, such as text/plain=hello; repeat for more (with drop)
@@ -113,6 +121,8 @@ struct Ask {
     body: str = "",
     content_type: str = "",
     name: str = "main",
+    domain: str = "",
+    same_site: str = "",
     proxy: str = "",
     insecure: bool = false,
     device: str = "",
@@ -125,18 +135,21 @@ struct Ask {
     gone: bool = false,
     url_wait: bool = false,
     abort: bool = false,
+    http_only: bool = false,
+    secure: bool = false,
     /// 0 keeps the density of the emulated screen.
     scale: u64 = 0,
     nth: u64 = 0,
     timeout_ms: u64 = 0,
     status: u64 = 0,
+    expires: u64 = 0,
 }
 
 /// Options that take the next argument as their value. `parse`, the daemon's argument
 /// rewriting and the `--json` scan read this one list, so a value is never mistaken
 /// for a flag. A new value option joins here and in `parse` below.
 fn takes_value(a: str) -> bool {
-    a == "--size" || a == "--shot" || a == "--el" || a == "--in" || a == "--frame" || a == "--header" || a == "--body" || a == "--type" || a == "--name" || a == "--device" || a == "--scale" || a == "--nth" || a == "--timeout" || a == "--status" || a == "--path" || a == "--data" || a == "--proxy"
+    a == "--size" || a == "--shot" || a == "--el" || a == "--in" || a == "--frame" || a == "--header" || a == "--body" || a == "--type" || a == "--name" || a == "--device" || a == "--scale" || a == "--nth" || a == "--timeout" || a == "--status" || a == "--path" || a == "--data" || a == "--proxy" || a == "--domain" || a == "--same-site" || a == "--expires"
 }
 
 fn parse(args: Vec<str>) -> Ask fails { Fail } {
@@ -167,6 +180,10 @@ fn parse(args: Vec<str>) -> Ask fails { Fail } {
             ask.abort = true
         } else if a == "--json" {
             ask.json = true
+        } else if a == "--http-only" {
+            ask.http_only = true
+        } else if a == "--secure" {
+            ask.secure = true
         } else if a == "--" {
             i = i + 1
             while i < args.len() {
@@ -204,6 +221,12 @@ fn parse(args: Vec<str>) -> Ask fails { Fail } {
                 ask.paths.push(move v)
             } else if a == "--data" {
                 ask.data.push(move v)
+            } else if a == "--domain" {
+                ask.domain = if v.starts_with(".") { v[1..].clone() } else { move v }
+                if ask.domain.is_empty() { fail Fail { msg: "--domain needs a value" } }
+            } else if a == "--same-site" {
+                if v != "Strict" && v != "Lax" && v != "None" { fail Fail { msg: "--same-site takes Strict, Lax or None, not $v" } }
+                ask.same_site = move v
             } else if a == "--name" {
                 if !good_name(v) { fail Fail { msg: "$v is not a valid name; use letters, digits, - and _" } }
                 ask.name = move v
@@ -213,6 +236,7 @@ fn parse(args: Vec<str>) -> Ask fails { Fail } {
                 if a == "--scale" { ask.scale = n }
                 else if a == "--nth" { ask.nth = n }
                 else if a == "--timeout" { ask.timeout_ms = n }
+                else if a == "--expires" { ask.expires = n }
                 else { ask.status = n }
             }
         } else if a.starts_with("--") {

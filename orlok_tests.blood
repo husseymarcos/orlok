@@ -39,7 +39,7 @@ test "options" {
 }
 
 test "bad options are refused" {
-    let all: Vec<Vec<str>> = [["--size", "9"], ["--scale", "4"], ["--nth", "0"], ["--name", "../x"], ["--nope", ""], ["--device", "nokia"], ["see", "--shot"], ["url", "--json=1"]]
+    let all: Vec<Vec<str>> = [["--size", "9"], ["--scale", "4"], ["--nth", "0"], ["--name", "../x"], ["--nope", ""], ["--same-site", "maybe"], ["--expires", "soon"], ["--domain", "."], ["--device", "nokia"], ["see", "--shot"], ["url", "--json=1"]]
     for bad in all {
         assert (try parse(bad)).is_err()
     }
@@ -137,6 +137,12 @@ test "key chords and new CLI options" {
     let w = parse(["wait", "Spinner", "--gone", "--timeout", "2500"])?
     assert w.gone
     assert w.timeout_ms == 2500
+    let ck = parse(["cookies", "set", "sid", "1", "--domain", ".a.test", "--http-only", "--secure", "--same-site", "Lax", "--expires", "4102444800"])?
+    assert ck.words.len() == 4
+    assert ck.domain == "a.test"
+    assert ck.http_only && ck.secure
+    assert ck.same_site == "Lax"
+    assert ck.expires == 4102444800
 }
 
 test "what is held survives the file, and a broken file holds nothing" {
@@ -1373,5 +1379,120 @@ test "browser: elements are found by role, label, placeholder, test id, exact te
             let words = std.text.join(cases[i].0, " ")
             std.r#test.assert_msg(ok, "$words: ${all[i]}")
         }
+    }
+}
+
+/// Runs each step as a command on an empty page of http://shop.test. Gives what each one printed, or why
+/// it failed, and then the cookies that are left.
+fn transcript(bin: str, dir: str, steps: Vec<Vec<str>>) -> Vec<str> needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    let got = try transcript_in(mut c, dir, steps)
+    let _ = try c.call("Browser.close", "{}")
+    got?
+}
+
+fn transcript_in(mut c: Chrome, dir: str, steps: Vec<Vec<str>>) -> Vec<str> needs { World } fails { Fail } {
+    save_routes(dir, [RouteRule { pattern: "*.test*", abort: false, status: 200, content_type: "text/html", body: "" }])?
+    let _ = open(mut c, "http://shop.test/", "", [], dir)?
+    let out: Vec<str> = []
+    for s in steps {
+        let ask = parse(s)?
+        provide { std.sys.Stdio.Capture } {
+            let ran = try act_attached(mut c, ask, "1280x800", dir)
+            let said = try { std.sys.Stdio.Capture.stdout_text()? } catch { std.Malformed { .. } => "" }
+            out.push(match move ran { .Ok(_) => said.trim(), .Err(e) => "! ${e.msg}" })
+        }
+    }
+    for ck in cookies_like(mut c, "", "")? { out.push(ck.encode()) }
+    move out
+}
+
+fn transcript_of(bin: str, steps: Vec<Vec<str>>) -> Vec<str> needs { World } fails { Fail, std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    let root = tmp.path()
+    let dir = "$root/b"
+    let got = try transcript(bin, dir, steps)
+    for _ in 0..100 {
+        if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+    std.r#test.TempDir.close(move tmp)?
+    got?
+}
+
+@tag("browser")
+test "browser: cookies are read, filtered and deleted by name and domain" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        let said = transcript_of(bin, [
+            ["cookies", "set", "sid", "one"],
+            ["cookies", "get", "sid"],
+            ["cookies", "set", "sid", "two", ".api.other.test"],
+            ["cookies", "set", "lang", "en", "http://notother.test/"],
+            ["cookies", "get", "sid"],
+            ["cookies", "get", "sid", "--domain", "other.test"],
+            ["cookies", "--domain", "other.test"],
+            ["cookies", "delete", "sid", "--domain", "other.test"],
+            ["cookies", "get", "sid"],
+            ["cookies", "delete", "sid"],
+            ["cookies", "delete", "sid"],
+            ["cookies", "set", "tmp", "1", "--domain", "shop.test"],
+            ["cookies", "clear", "--domain", "shop.test"],
+            ["cookies"],
+        ])?
+        assert said[1] == "one"
+        assert said[4].starts_with("! 2 cookies are called sid; choose one with --domain\n")
+        assert said[4].contains("sid=two  .api.other.test/")
+        assert said[5] == "two"
+        assert said[6] == "sid=two  .api.other.test/"
+        assert said[7] == "deleted 1 cookie(s)"
+        assert said[8] == "one"
+        assert said[9] == "deleted 1 cookie(s)"
+        assert said[10] == "! no cookie is called sid"
+        assert said[12] == "cleared 1 cookie(s) of shop.test"
+        assert said[13] == "lang=en  notother.test/"
+    }
+}
+
+@tag("browser")
+test "browser: a cookie keeps HttpOnly, Secure, SameSite and expiry" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        let said = transcript_of(bin, [
+            ["cookies", "set", "plain", "1"],
+            ["cookies", "set", "full", "2", "https://shop.test/", "--http-only", "--secure", "--same-site", "Strict", "--expires", "4102444800"],
+            ["cookies", "set", "bad", "3", "--same-site", "None"],
+            ["eval", "document.cookie"],
+        ])?
+        assert said[2] == "! --same-site None needs --secure"
+        assert said[3] == "plain=1"
+        assert said[4].contains("\"name\":\"plain\"")
+        assert said[4].contains("\"session\":true")
+        assert said[5].contains("\"httpOnly\":true,\"secure\":true,\"session\":false,\"sameSite\":\"Strict\"")
+    }
+}
+
+@tag("browser")
+test "browser: one storage item is deleted, from the store asked for" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        let said = transcript_of(bin, [
+            ["storage", "set", "a", "1"],
+            ["storage", "set", "b", "2"],
+            ["storage", "set", "a", "3", "--session"],
+            ["storage", "delete", "a"],
+            ["storage"],
+            ["storage", "get", "a", "--session"],
+            ["storage", "delete", "a"],
+            ["storage", "delete", "a", "--session"],
+            ["storage", "--session"],
+        ])?
+        assert said[3] == "deleted a"
+        assert said[4] == "b=2"
+        assert said[5] == "3"
+        assert said[6] == "! localStorage has no a"
+        assert said[7] == "deleted a"
+        assert said[8] == "(empty)"
     }
 }
