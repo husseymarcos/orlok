@@ -15,9 +15,6 @@ fn in_context(c: Chrome) -> str {
     if c.context.is_empty() { "" } else { "\"browserContextId\":${quote(c.context)}," }
 }
 
-/// What `Target.createTarget` needs for an empty tab.
-fn create_tab_params(c: Chrome, w: u64, h: u64) -> str { "{${in_context(c)}\"url\":\"about:blank\",\"width\":$w,\"height\":$h}" }
-
 /// Returns the session's page target IDs in Chrome's order.
 fn page_targets(mut c: Chrome) -> Vec<(str, str, str)> needs { Wire } fails { Fail } {
     let r = c.call("Target.getTargets", "{}")?
@@ -110,8 +107,7 @@ fn handle_tab(mut c: Chrome, ask: Ask, dir: str, had: Vec<str>) needs { World } 
     let dim = if !ask.size.is_empty() { ask.size.clone() } else if had.len() == 2 { had[1].clone() } else { "1280x800" }
     if sub == "new" {
         let (w, h) = parse_size(dim) ?? (1280, 800)
-        let r = c.call("Target.createTarget", create_tab_params(c, w, h))?
-        let id = text_of(r, "targetId")
+        let id = create_tab(mut c, w, h)?
         save_tab(dir, id, dim)?
         attach(mut c, id)?
         apply_emulation(mut c, dir)?
