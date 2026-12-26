@@ -36,9 +36,9 @@ a page into a shadow root. `see` also lists the contents of iframes from this si
 ## Commands
 
 - **Navigation & tabs:** `open` (`--profile DIR`), `attach PORT`, `back`, `forward`, `reload`, `resize WxH`, `tabs`, `tab N|new|close`, `frame SEL|top`
-- **Interaction:** `click` (`--follow` goes to the tab it opens), `dblclick`, `rightclick`, `hover`, `drag`, `drop` (`--path FILE`, `--data TYPE=VALUE`), `type` (`--append`; without a field it types into whatever has focus), `select`, `check`/`uncheck`, `upload`, `press` (supports chords like `Control+a`, `Shift+Tab`), `scroll`
+- **Interaction:** `click` (`--follow` goes to the tab it opens), `dblclick`, `rightclick`, `hover`, `drag`, `drop` (`--path FILE`, `--data TYPE=VALUE`), `type` (`--append`; without a field it types into whatever has focus), `select`, `check`/`uncheck`, `upload`, `press` (supports chords like `Control+a`, `Shift+Tab`), `scroll`, `record` (prints what a person does in a `--headed` window as commands for `batch`)
 - **Keyboard & mouse:** `keydown`/`keyup KEY`, `mousemove X Y`, `mousedown`/`mouseup [left|right|middle]`, `mousewheel DX DY`, for canvas apps, games and maps
-- **Inspection & capture:** `see` (`--find TEXT` filters it), `url`, `title`, `text`, `html`, `wait` (`--gone`, `--url`, `--timeout`), `expect` (checks that retry, below), `shot` (`--full`, `--scale`, `--el`), `pdf`, `downloads`, `console` (`error|warning|clear`), `network`, `eval`, `trace start|stop FILE.html` (every command with its screenshot, console and network in one HTML file), `video start|stop FILE.webm|FILE.png` (record the page as a video)
+- **Inspection & capture:** `see` (`--find TEXT` filters it), `url`, `title`, `text`, `html`, `wait` (`--gone`, `--url`, `--timeout`), `expect` (checks that retry, below), `shot` (`--full`, `--scale`, `--el`), `pdf`, `downloads`, `console` (`error|warning|clear`), `network`, `eval`, `trace start|stop FILE.html` (every command with its screenshot, console and network in one HTML file), `video start|stop FILE.webm|FILE.png` (record the page as a video), `locator` (the best way to refer to an element, outlined on the page; `locator clear` removes the outline)
 - **State, emulation & mocking:** `cookies` (`get|set|delete|clear`, `--domain`), `storage` (`get|set|delete|clear`, `--session`), `state save|load`, `header`, `emulate` (`dark|light|print|screen|offline|phone|geo|tz|ua|reduced-motion|forced-colors|contrast|locale|permissions|reset`), `route` (mock/abort requests), `script`, `clock`, `auth`, `dialog`, `batch` (multi-step stdin over one connection), `close`
 
 ### Checks that wait
@@ -60,6 +60,34 @@ orlok expect shot baseline.png
 - `expect url|title PATTERN` checks the page itself. A pattern is a substring, a glob with `*` (URL only), or a `/pattern/flags`.
 - `expect shot FILE.png` captures the page (with `--shot`'s `--full`, `--scale` and `--el`) and compares every pixel with the saved PNG. On a mismatch it writes the differing pixels in red, the rest dark, to `FILE.diff.png` (or `--diff FILE`) and fails. Save a baseline once with `orlok shot FILE.png`. JPEG baselines are not compared: they are lossy.
 - For example, a failure looks like: `expected "css=#total" text to contain "Tax", found: "Total: 12"`.
+
+### Recording what a person does
+
+`orlok record https://example.com --headed` opens a visible window and prints one Orlok command for each thing done there — clicks, typing, selects, checkboxes, drags, and key presses such as Enter — ready to save for `batch`. Each element is outlined as it is taken down. Stop with Ctrl-C, by closing the window, or from another terminal with `orlok record stop`. With no URL it records the page that is already open.
+
+```sh
+orlok record https://shop.test --headed > flow.txt   # use the window, then stop it
+orlok batch < flow.txt
+```
+
+- A navigation nobody clicked for gets its own `open` line; one a click caused is left to that click, so replaying does not open the page twice.
+- Typed values are printed as they are, passwords included: keep the file like a secret. Text typed across lines becomes one line with spaces.
+- Recording listens to the top page, not inside iframes. Hovering, scrolling and file uploads are not recorded.
+- `orlok locator "Pay"` prints the best way to refer to an element — a test id first, then role and name, a field's label, exact text, or a CSS selector — verifies it finds that element, and outlines it. Give the printed line to `click`/`type` as it is, `--nth` included when it prints one.
+
+### Recording what a person does
+
+`orlok record https://example.com --headed` opens a visible window and prints one Orlok command for each thing done there — clicks, typing, selects, checkboxes, drags, and key presses such as Enter — ready to save for `batch`. Each element is outlined as it is taken down. Stop with Ctrl-C, by closing the window, or from another terminal with `orlok record stop`. With no URL it records the page that is already open.
+
+```sh
+orlok record https://shop.test --headed > flow.txt   # use the window, then stop it
+orlok batch < flow.txt
+```
+
+- A navigation nobody clicked for gets its own `open` line; one a click caused is left to that click, so replaying does not open the page twice.
+- Typed values are printed as they are, passwords included: keep the file like a secret. Text typed across lines becomes one line with spaces.
+- Recording listens to the top page, not inside iframes. Hovering, scrolling and file uploads are not recorded.
+- `orlok locator "Pay"` prints the best way to refer to an element — a test id first, then role and name, a field's label, exact text, or a CSS selector — verifies it finds that element, and outlines it. Give the printed line to `click`/`type` as it is, `--nth` included when it prints one.
 
 ### Before the page loads
 
