@@ -1,18 +1,21 @@
 namespace orlok
 
-/// `--json` anywhere before `--` asks for one JSON object instead of the usual text.
-/// Scanning the raw arguments (not the parsed `Ask`) also catches parse failures.
+/// `--json` before `--` asks for one JSON object instead of the usual text. The scan
+/// follows `parse`: the value of a value-taking option is never the switch, and what
+/// follows `--` is literal. Scanning raw arguments also catches parse failures.
 fn wants_json(args: Vec<str>) -> bool {
-    for a in args {
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
         if a == "--" { return false }
         if a == "--json" { return true }
+        if takes_value(a) {
+            i = i + 2
+            continue
+        }
+        i = i + 1
     }
     false
-}
-
-fn takes_value(a: str) -> bool {
-    let opts: Vec<str> = ["--size", "--shot", "--el", "--frame", "--header", "--body", "--type", "--name", "--device", "--scale", "--nth", "--timeout", "--status", "--path", "--data", "--proxy"]
-    opts.contains(a.clone())
 }
 
 /// The command word in raw arguments, for error envelopes before parsing succeeds.
