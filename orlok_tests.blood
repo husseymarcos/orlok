@@ -25,17 +25,70 @@ test "options" {
     assert ask.words.len() == 2
     assert ask.size == "360x740"
     assert ask.shot == "a.png"
+    assert ask.device == "phone"
     assert ask.scale == 2
+    assert parse(["open", "x", "--device", "iphone 15"])?.size == "393x852"
+    assert parse(["open", "x", "--phone", "--size", "400x700"])?.size == "400x700"
     assert parse(["click", "Terms", "--follow"])?.follow
+    assert parse(["click", "Pay", "--in", "Order summary"])?.part == "Order summary"
+    provide { std.sys.Host } {
+        assert absolutize_args(["upload", "--in", "Form", "Photo", "/a.png"])[4] == "/a.png"
+    }
     let raw = parse(["type", "Note", "--", "--phone"])?
     assert raw.words[2] == "--phone"
 }
 
 test "bad options are refused" {
-    let all: Vec<Vec<str>> = [["--size", "9"], ["--scale", "4"], ["--nth", "0"], ["--name", "../x"], ["--nope", ""], ["see", "--shot"], ["open", "a.b", "--profile", ""]]
+    let all: Vec<Vec<str>> = [["--size", "9"], ["--scale", "4"], ["--nth", "0"], ["--name", "../x"], ["--nope", ""], ["--same-site", "maybe"], ["--expires", "soon"], ["--domain", "."], ["--device", "nokia"], ["see", "--shot"], ["url", "--json=1"], ["open", "a.b", "--profile", ""]]
     for bad in all {
         assert (try parse(bad)).is_err()
     }
+}
+
+test "json is a flag, and a word after --" {
+    assert parse(["url", "--json"])?.json
+    assert !parse(["url"])?.json
+    let raw = parse(["type", "Note", "--", "--json"])?
+    assert !raw.json
+    assert raw.words[2] == "--json"
+    assert wants_json(["--json"])
+    assert wants_json(["click", "Save", "--json"])
+    assert !wants_json(["click", "--", "--json"])
+    assert !wants_json(["url"])
+    assert first_word(["--name", "probe", "url"]) == "url"
+    assert first_word(["--json"]) == ""
+    // An option value that reads --json stays a value, as parse has it.
+    assert takes_value("--in") && !takes_value("--json") && !takes_value("--follow")
+    assert !wants_json(["--name", "--json", "url"])
+    assert !wants_json(["--in", "--json", "click", "Save"])
+    assert !wants_json(["click", "Save", "--shot", "--json"])
+    assert parse(["click", "Save", "--shot", "--json"])?.shot == "--json"
+    assert !parse(["click", "Save", "--shot", "--json"])?.json
+    // --in before the command: the pair is skipped when looking for the command.
+    assert wants_json(["--in", "css=#x", "click", "Save", "--json"])
+    assert first_word(["--in", "css=#x", "url"]) == "url"
+    assert first_word(["--name", "--json", "url"]) == "url"
+    let scoped = parse(["--in", "Order summary", "click", "Pay", "--json"])?
+    assert scoped.json && scoped.part == "Order summary" && scoped.words[0] == "click"
+    // This is what makes main_json read stdin for `batch --json`.
+    assert first_word(["--name", "x", "batch", "--json"]) == "batch"
+    assert drop_trailing_newline("a\nb\n") == "a\nb"
+    assert drop_trailing_newline("a") == "a"
+    assert drop_trailing_newline("") == ""
+}
+
+test "json envelopes" {
+    assert envelope(true, "url", 0, "https://x.test/", "", []) == "{\"ok\":true,\"command\":\"url\",\"exit\":0,\"result\":{\"text\":\"https://x.test/\"},\"notes\":[]}"
+    assert envelope(false, "click", 1, "", "can't find \"Save\" on the page", ["a note"]) == "{\"ok\":false,\"command\":\"click\",\"exit\":1,\"error\":{\"message\":\"can't find \\\"Save\\\" on the page\"},\"notes\":[\"a note\"]}"
+    let partial = envelope(false, "click", 1, "clicked Go  (https://x.test/)", "bad.png should end in .png or .jpg", [])
+    let v = std.json.decode_value_bytes(std.bytes.of_str(partial), 50)?
+    assert text_of(v, "error.text") == "clicked Go  (https://x.test/)"
+    assert text_of(v, "error.message") == "bad.png should end in .png or .jpg"
+    let (msg, notes) = split_error("page error: x\norlok: boom\n")
+    assert msg == "boom"
+    assert notes.len() == 1 && notes[0] == "page error: x"
+    let (plain, none) = split_error("plain failure")
+    assert plain == "plain failure" && none.is_empty()
 }
 
 test "addresses" {
@@ -51,11 +104,13 @@ test "missing answers read as empty" {
     assert text_of(v, "a.x.y") == ""
 }
 
-test "png header dimensions" {
+test "image header dimensions" {
     // 1280 (0x00000500) x 800 (0x00000320)
     let hdr: Vec<u8> = [137u8, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 5, 0, 0, 0, 3, 32]
-    assert png_size(hdr) == .Some((1280u64, 800u64))
-    assert png_size([255u8, 216, 255, 224]) is .None
+    assert image_size(hdr) == .Some((1280u64, 800u64))
+    // The same size in a JPEG, after an unrelated block.
+    assert image_size([255u8, 216, 255, 224, 0, 4, 9, 9, 255, 192, 0, 17, 8, 3, 32, 5, 0, 3]) == .Some((1280u64, 800u64))
+    assert image_size([255u8, 216, 255, 224]) is .None
 }
 
 test "glob matching and batch tokenization" {
@@ -82,6 +137,90 @@ test "key chords and new CLI options" {
     let w = parse(["wait", "Spinner", "--gone", "--timeout", "2500"])?
     assert w.gone
     assert w.timeout_ms == 2500
+    let ck = parse(["cookies", "set", "sid", "1", "--domain", ".a.test", "--http-only", "--secure", "--same-site", "Lax", "--expires", "4102444800"])?
+    assert ck.words.len() == 4
+    assert ck.domain == "a.test"
+    assert ck.http_only && ck.secure
+    assert ck.same_site == "Lax"
+    assert ck.expires == 4102444800
+}
+
+test "expect options are parsed and bad ones refused" {
+    let ask = parse(["expect", "Pay", "visible", "--not", "--timeout", "2500"])?
+    assert ask.negate
+    assert ask.timeout_ms == 2500
+    assert ask.words.len() == 3
+    let shot = parse(["expect", "shot", "base.png", "--diff", "d.png"])?
+    assert shot.diff == "d.png"
+    let bad: Vec<Vec<str>> = [["click", "Pay", "--not"], ["expect", "Pay", "visible", "--diff", "d.png"], ["expect", "url", "x", "--diff", "d.png"]]
+    for b in bad {
+        assert (try parse(b)).is_err()
+    }
+    assert valid_arity("expect", 3)
+    assert valid_arity("expect", 4)
+    assert !valid_arity("expect", 2)
+    assert !valid_arity("expect", 5)
+    provide { std.sys.Host } {
+        let abs = absolutize_args(["expect", "shot", "base.png", "--diff", "d.png"])
+        assert abs[2].ends_with("/base.png")
+        assert abs[4].ends_with("/d.png")
+        let plain = absolutize_args(["expect", "Pay", "visible"])
+        assert plain[1] == "Pay"
+    }
+    assert count_of("3") == .Some(3u64)
+    assert count_of("0") == .Some(0u64)
+    assert count_of("x") is .None
+    assert count_of("-1") is .None
+    assert default_diff("/a/b.png") == "/a/b.diff.png"
+}
+
+test "png files from other encoders decode, and ours round trip" {
+    // Made with Python's zlib: 3x3 RGBA with none/sub/up row filters, and 2x2 RGB with paeth.
+    let rgba_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAMAAAADCAYAAABWKLW/AAAAKklEQVR42mP4z8DwHwwZ/jcwconI/ZeTk2MAYabv756y3r1ymvPwro28ABGcDv3eyYdVAAAAAElFTkSuQmCC"
+    let rgb_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR42mNJYWCYk8LAwpCSciIlBQAWGgPFDJpcZAAAAABJRU5ErkJggg=="
+    let raw = try { std.enc.base64_decode_vec(std.bytes.of_str(rgba_b64), .Standard)? } catch { std.Malformed { .. } => fail Fail { msg: "bad fixture" } }
+    let .Some(p) = png_decode(raw.view_of()) else { fail Fail { msg: "rgba fixture did not decode" } }
+    assert p.w == 3 && p.h == 3
+    let want: Vec<u8> = [255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8, 0u8, 0u8, 255u8, 128u8, 10u8, 20u8, 30u8, 255u8, 40u8, 50u8, 60u8, 255u8, 70u8, 80u8, 90u8, 255u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8]
+    assert p.rgba == want
+    assert image_size(png_encode(p.w, p.h, p.rgba.view_of())) == .Some((3u64, 3u64))
+    let .Some(back) = png_decode(png_encode(p.w, p.h, p.rgba.view_of()).view_of()) else { fail Fail { msg: "our png did not decode" } }
+    assert back.rgba == want
+    let raw2 = try { std.enc.base64_decode_vec(std.bytes.of_str(rgb_b64), .Standard)? } catch { std.Malformed { .. } => fail Fail { msg: "bad fixture" } }
+    let .Some(q) = png_decode(raw2.view_of()) else { fail Fail { msg: "rgb fixture did not decode" } }
+    assert q.w == 2 && q.h == 2
+    let want2: Vec<u8> = [100u8, 0u8, 0u8, 255u8, 0u8, 100u8, 0u8, 255u8, 100u8, 100u8, 100u8, 255u8, 200u8, 200u8, 200u8, 255u8]
+    assert q.rgba == want2
+    assert png_decode([137u8, 80u8, 78u8]) is .None
+    let (count, diff) = png_difference(2, 1, [10u8, 20u8, 30u8, 255u8, 1u8, 2u8, 3u8, 255u8], 2, 1, [10u8, 20u8, 30u8, 255u8, 9u8, 2u8, 3u8, 255u8])
+    assert count == 1
+    assert diff[0] == 40u8 && diff[4] == 255u8 && diff[5] == 0u8
+    let (wide, _) = png_difference(1, 1, [0u8, 0u8, 0u8, 255u8], 2, 1, [0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8])
+    assert wide == 1
+}
+
+test "expect verdicts read probe answers" {
+    let r = std.json.decode_value_bytes(std.bytes.of_str("{\"hits\":[{\"name\":\"Pay\",\"seen\":true,\"dis\":false,\"chk\":false},{\"name\":\"Ghost\",\"seen\":false,\"dis\":true,\"chk\":true}]}"), 10)?
+    assert judge_element(r, "visible", 0).0
+    assert !judge_element(r, "visible", 2).0
+    assert judge_element(r, "visible", 2).1 == "hidden"
+    assert judge_element(r, "visible", 3).1 == "only 2 matches"
+    assert judge_element(r, "hidden", 2).0
+    assert judge_element(r, "hidden", 0).1 == "visible"
+    assert judge_element(r, "enabled", 0).0
+    assert judge_element(r, "enabled", 2).1 == "disabled (\"Ghost\")"
+    assert judge_element(r, "disabled", 2).0
+    assert judge_element(r, "checked", 2).0
+    assert judge_element(r, "checked", 0).1 == "unchecked (\"Pay\")"
+    assert judge_element(r, "unchecked", 0).0
+    let empty = std.json.decode_value_bytes(std.bytes.of_str("{\"hits\":[]}"), 10)?
+    assert judge_element(empty, "visible", 0).1 == "not found"
+    assert judge_element(empty, "enabled", 0).1 == "not found"
+    let text = std.json.decode_value_bytes(std.bytes.of_str("{\"hits\":[{\"name\":\"Total\",\"seen\":true,\"dis\":false,\"chk\":false}],\"pass\":false,\"found\":\"Total: 12\"}"), 10)?
+    assert !judge_element(text, "text", 0).0
+    assert judge_element(text, "text", 0).1 == "Total: 12"
+    let gone = std.json.decode_value_bytes(std.bytes.of_str("{\"hits\":[{\"name\":\"Total\",\"seen\":true,\"dis\":false,\"chk\":false}],\"pass\":false,\"found\":\"not found\"}"), 10)?
+    assert judge_element(gone, "text", 5).1 == "only 1 match"
 }
 
 test "what is held survives the file, and a broken file holds nothing" {
@@ -304,6 +443,63 @@ test "browser: elements in open shadow roots are found and used" {
         }
         std.r#test.TempDir.close(move tmp)?
         assert got? == "# Light\n[button] Outer\n[field] Mail\n[button] Nested\n[field] Avatar\n[button] Save draft\n--\nouter,nested,nested,saved a@b.c page.html\n--\nLight Outer Mail Deep para NestedAvatar Save draftChart\n--\n(only the dialog on top)\n# Sure?\n[button] Slotted"
+    }
+}
+
+fn use_json(bin: str, dir: str) -> str needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    let got = try json_steps(mut c, dir)
+    let _ = try c.call("Browser.close", "{}")
+    got?
+}
+
+/// The same handlers, under captured stdio: what `--json` wraps is the usual text,
+/// on stderr the notes a separate command would print.
+fn json_steps(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
+    try { std.sys.write_text("$dir/page.html", "<title>Json</title><button>Go</button><button>Go</button>")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
+    let _ = open(mut c, "$dir/page.html", "", [], dir)?
+    let url_text = ""
+    let url_err = ""
+    provide { std.sys.Stdio.Capture } {
+        act_attached(mut c, parse(["url", "--json"])?, "1280x800", dir)?
+        let (o, e) = captured()
+        url_text = move o
+        url_err = move e
+    }
+    let v = try { std.json.decode_value_bytes(std.bytes.of_str(envelope(true, "url", 0, drop_trailing_newline(url_text), "", url_err.lines())), 50)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    let url_ok = text_of(v, "result.text").ends_with("/page.html")
+    let missed = ""
+    provide { std.sys.Stdio.Capture } {
+        missed = try {
+            act_attached(mut c, parse(["click", "Missing", "--json"])?, "1280x800", dir)?
+            ""
+        } catch { Fail { msg } => move msg }
+    }
+    let go_err = ""
+    provide { std.sys.Stdio.Capture } {
+        act_attached(mut c, parse(["click", "Go", "--json"])?, "1280x800", dir)?
+        for n in std.mem.replace(mut c.notes, []) { std.sys.Stdio.eprintln(n) }
+        let (_, e) = captured()
+        go_err = move e
+    }
+    "$url_ok|$missed|${go_err.contains("2 things match")}"
+}
+
+@tag("browser")
+test "browser: json wraps the usual text, failure and notes" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let dir = "$root/b"
+        let got = try use_json(bin, dir)
+        for _ in 0..100 {
+            if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
+            std.sys.Clock.sleep(std.time.millis(30))
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert got? == "true|can't find \"Missing\" on the page; run: orlok see|true"
     }
 }
 
@@ -687,6 +883,138 @@ test "browser: a click tells which tab it opened and can follow it" {
     }
 }
 
+/// Runs `steps` on a new browser that shows `html`, and cleans up after it.
+fn with_page(bin: str, html: str, what: str) -> str needs { World } fails { Fail, std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    let root = tmp.path()
+    let dir = "$root/b"
+    let got = try page_steps(bin, dir, html, what)
+    let _ = try shut(dir, false)
+    std.r#test.TempDir.close(move tmp)?
+    got?
+}
+
+fn page_steps(bin: str, dir: str, html: str, what: str) -> str needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    try { std.sys.write_text("$dir/page.html", html)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
+    let _ = open(mut c, "$dir/page.html", "", [], dir)?
+    if what == "prefs" { pref_steps(mut c, dir)? } else if what == "follow" { follow_steps(mut c, dir)? } else if what == "kept" { kept_steps(mut c, dir)? } else { phone_steps(mut c, dir)? }
+}
+
+const SCREEN: str = "[innerWidth,screen.width,devicePixelRatio,navigator.maxTouchPoints,navigator.userAgent.includes('iPhone'),window.kept].join()"
+
+fn seen_by(mut c: Chrome, code: str) -> str needs { World } fails { Fail } { c.eval(code)?.as_str() ?? "" }
+
+fn phone_steps(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
+    let ask = parse(["open", "$dir/page.html", "--device", "iPhone 15"])?
+    act_attached(mut c, ask, "", dir)?
+    // No viewport tag: a phone lays the page out at 980 and zooms out. Clicks still have to land.
+    act_attached(mut c, parse(["click", "Far"])?, "", dir)?
+    act_attached(mut c, parse(["shot", "$dir/a.png"])?, "", dir)?
+    act_attached(mut c, parse(["shot", "$dir/b.jpg", "--full", "--scale", "1"])?, "", dir)?
+    let sizes = ""
+    for f in ["a.png", "b.jpg"] {
+        let data = try { std.sys.Fs.read("$dir/$f")? } catch { std.sys.IoError { .. } => fail Fail { msg: "no screenshot" } }
+        let (w, _) = image_size(data) ?? (0, 0)
+        sizes = "$sizes $w"
+    }
+    let phone = seen_by(mut c, SCREEN)?
+    act_attached(mut c, parse(["resize", "500x600"])?, "", dir)?
+    let wide = seen_by(mut c, "screen.width+','+window.kept")?
+    act_attached(mut c, parse(["emulate", "reset"])?, "", dir)?
+    "$phone$sizes|$wide|${seen_by(mut c, SCREEN)?}"
+}
+
+@tag("browser")
+test "browser: a device sets density, layout, touch and size, and reset undoes all of it" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        let html = "<button style='position:absolute;left:800px;top:900px' onclick='window.kept=devicePixelRatio'>Far</button>"
+        assert with_page(bin, html, "phone")? == "980,393,3,5,true,3 1179 393|500,3|1280,1280,1,0,false,3"
+    }
+}
+
+const PREFS: str = "(async()=>[...['(prefers-color-scheme:dark)','(prefers-reduced-motion:reduce)','(forced-colors:active)','(prefers-contrast:more)'].map(q=>+matchMedia(q).matches),navigator.language,(0.5).toLocaleString(),(await navigator.permissions.query({name:'geolocation'})).state,(await navigator.permissions.query({name:'camera'})).state].join(' '))()"
+
+fn pref_steps(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
+    // The computer running this may itself ask for less motion, as GitHub's Macs do.
+    let before = seen_by(mut c, PREFS)?
+    act_attached(mut c, parse(split_line("emulate reduced-motion no-preference"))?, "", dir)?
+    let moving = seen_by(mut c, "''+matchMedia('(prefers-reduced-motion:no-preference)').matches")?
+    for line in ["emulate dark", "emulate reduced-motion", "emulate forced-colors", "emulate contrast more", "emulate locale es-AR", "emulate permissions geolocation,camera=denied"] {
+        act_attached(mut c, parse(split_line(line))?, "", dir)?
+    }
+    let on = seen_by(mut c, PREFS)?
+    let bad = (try act_attached(mut c, parse(["emulate", "permissions", "nope"])?, "", dir)).is_err()
+    act_attached(mut c, parse(["emulate", "reset"])?, "", dir)?
+    let after = seen_by(mut c, PREFS)?
+    "$moving|$on|$bad|${if after == before { "as before" } else { "$before, then $after" }}"
+}
+
+@tag("browser")
+test "browser: preferences, locale and permissions add up until reset" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        assert with_page(bin, "<h1>Hi</h1>", "prefs")? == "true|1 1 1 1 es-AR 0,5 granted denied|true|as before"
+    }
+}
+
+fn follow_steps(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
+    try { std.sys.write_text("$dir/two.html", "<title>Two</title>")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
+    c.page = open_tab(dir)[0].clone()
+    act_attached(mut c, parse(["open", "$dir/page.html", "--device", "iPhone 15"])?, "", dir)?
+    act_attached(mut c, parse(["hover", "Terms"])?, "", dir)?
+    act_attached(mut c, parse(["click", "Terms", "--follow"])?, "", dir)?
+    let there_now = "${seen_by(mut c, "document.title")?} ${open_tab(dir)[1]} ${load_held(dir).x < 0.0}"
+    let phone = seen_by(mut c, SCREEN)?
+    act_attached(mut c, parse(["emulate", "reset"])?, "", dir)?
+    "$there_now|$phone|${seen_by(mut c, SCREEN)?}"
+}
+
+@tag("browser")
+test "browser: a followed tab keeps the device and its size, and reset still undoes it" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        let said = with_page(bin, "<a href=two.html target=_blank>Terms</a>", "follow")?
+        assert said == "Two 393x852 true|980,393,3,5,true,|1280,1280,1,0,false,"
+    }
+}
+
+/// Opens a page, shoots it, resizes and shoots again. Gives both screenshot sizes.
+fn shot_sizes(bin: str, dir: str) -> (u64, u64, u64, u64) needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    try { std.sys.write_text("$dir/page.html", "<h1>Hi</h1>")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
+    let _ = open(mut c, "$dir/page.html", "", [], dir)?
+    act_attached(mut c, parse(["shot", "$dir/a.png"])?, "", dir)?
+    let a = try { std.sys.Fs.read("$dir/a.png")? } catch { std.sys.IoError { .. } => fail Fail { msg: "no screenshot" } }
+    act_attached(mut c, parse(["resize", "900x700"])?, "", dir)?
+    act_attached(mut c, parse(["shot", "$dir/b.png"])?, "", dir)?
+    let b = try { std.sys.Fs.read("$dir/b.png")? } catch { std.sys.IoError { .. } => fail Fail { msg: "no screenshot" } }
+    let _ = try c.call("Browser.close", "{}")
+    let (w, h) = image_size(a) ?? (0, 0)
+    let (w2, h2) = image_size(b) ?? (0, 0)
+    (w, h, w2, h2)
+}
+
+@tag("browser")
+test "browser: the page and its screenshot have the requested size" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let dir = "$root/b"
+        let got = try shot_sizes(bin, dir)
+        sweep(move tmp, "$root/b")?
+        let (w, h, w2, h2) = got?
+        assert w == 1280
+        assert h == 800
+        assert w2 == 900
+        assert h2 == 700
+    }
+}
+
 test "the site of an address" {
     assert origin_of("http://localhost:3000/a?b=http://c.d/") == "http://localhost:3000"
     assert origin_of("https://me:pw@a.b/") == "https://a.b"
@@ -834,7 +1162,7 @@ test "browser: no end of an attached session quits that browser" {
 }
 
 fn open_kept(bin: str, dir: str, profile: str) needs { World } fails { Fail } {
-    Chrome.hang_up(move start_browser(bin, dir, false, "1280x800", profile)?)
+    Chrome.hang_up(move start_browser(bin, dir, false, "1280x800", profile, "")?)
 }
 
 fn call_once(dir: str, method: str, params: str) -> std.json.Value needs { World } fails { Fail } {
@@ -912,5 +1240,749 @@ test "a profile can't be where Orlok deletes files" {
         assert linked
         for refused in all { assert refused }
         assert fine
+    }
+}
+
+test "proxy addresses, lengths of time and options that prepare a page" {
+    let .Some(p) = split_proxy("pat:p%40ss:1@proxy.test:8080") else { fail Fail { msg: "no proxy" } }
+    assert p.get("server")? == "http://proxy.test:8080"
+    assert p.get("user")? == "pat"
+    assert p.get("pass")? == "p@ss:1"
+    let .Some(q) = split_proxy("socks5://127.0.0.1:1080") else { fail Fail { msg: "no proxy" } }
+    assert q.get("server")? == "socks5://127.0.0.1:1080"
+    assert !q.contains("user")
+    assert split_proxy("ftp://a:1") is .None
+    assert split_proxy("pat:made-up@") is .None
+    assert span("90s") == .Some(90000u64)
+    assert span("250ms") == .Some(250u64)
+    assert span("2h") == .Some(7200000u64)
+    assert span("40") == .Some(40u64)
+    assert span("3x") is .None
+    assert parse(["open", "a.b", "--insecure"])?.insecure
+    assert !parse(["open", "a.b"])?.insecure
+    assert (try parse(["see", "--insecure"])).is_err()
+}
+
+/// Forgets a test's browser folder; Chrome may still be writing its last files.
+fn sweep(move tmp: std.r#test.TempDir, dir: str) needs { World } fails { std.sys.IoError } {
+    // Chrome writes its last files while quitting, and would bring the folder back (see shut).
+    let pid = pid_of(dir)
+    let until = std.sys.Clock.now() + PATIENCE
+    while running(pid) && std.sys.Clock.now() < until {
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    for _ in 0..100 {
+        if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+    std.r#test.TempDir.close(move tmp)?
+}
+
+/// What pages see of a script and the clock: after a load, in a new tab, after moving the clock, and once cleared.
+fn prepared_pages(bin: str, dir: str) -> Vec<str> needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    defer { let _ = try c.call("Browser.close", "{}") }
+    let page = "$dir/page.html"
+    keep_note(dir, "page.html", "<title>waiting</title><script>var first=(window.mock||'none')+' '+new Date().toISOString();setTimeout(()=>document.title='late',3600000)</script>")?
+    let _ = open(mut c, page, "", [], dir)?
+    handle_script(mut c, parse(["script", "add", "window.mock='mine'"])?, dir)?
+    handle_clock(mut c, parse(["clock", "freeze", "2030-01-01T00:00:00Z"])?, dir)?
+    let out: Vec<str> = []
+    navigate(mut c, page, false)?
+    out.push(seen_by(mut c, "first")?)
+    handle_tab(mut c, parse(["tab", "new", page.clone()])?, dir, [])?
+    out.push(seen_by(mut c, "first")?)
+    out.push(seen_by(mut c, "document.title")?)
+    handle_clock(mut c, parse(["clock", "advance", "1h"])?, dir)?
+    out.push(seen_by(mut c, "document.title+' '+new Date().toISOString()")?)
+    handle_script(mut c, parse(["script", "clear"])?, dir)?
+    handle_clock(mut c, parse(["clock", "reset"])?, dir)?
+    navigate(mut c, page, false)?
+    out.push(seen_by(mut c, "first.split(' ')[0]+' '+(first<'none 2030')")?)
+    move out
+}
+
+@tag("browser")
+test "browser: a script and a frozen clock are there before the page's own scripts" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let got = try prepared_pages(bin, "$root/b")
+        sweep(move tmp, "$root/b")?
+        let said = got?
+        assert said[0] == "mine 2030-01-01T00:00:00.000Z"
+        assert said[1] == "mine 2030-01-01T00:00:00.000Z"
+        assert said[2] == "waiting"
+        assert said[3] == "late 2030-01-01T01:00:00.000Z"
+        assert said[4] == "none true"
+    }
+}
+
+/// A site and a proxy in one: asks for ana:made-up as a site and pat:made-up as a proxy, until someone gets /quit.
+fn guarded(door: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    let more = true
+    while more {
+        let peer = try { std.sys.Net.accept(door)? } catch { std.sys.IoError { .. } => return }
+        let buf = std.bytes.Bytes.new()
+        // Chrome also opens connections it says nothing on.
+        for _ in 0..60 {
+            if (try { std.sys.Net.readable(peer)? } catch { std.sys.IoError { .. } => 0 }) > 0 {
+                let _ = try std.sys.Net.recv_upto(peer, mut buf, 65536u64)
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(5))
+        }
+        let asked = try { std.text.from_utf8_slice(buf.view_of())? } catch { std.Malformed { .. } => "" }
+        more = !asked.starts_with("GET /quit")
+        let ana = std.enc.base64_str(std.bytes.of_str("ana:made-up"), .Standard)
+        let pat = std.enc.base64_str(std.bytes.of_str("pat:made-up"), .Standard)
+        let (head, body) = if asked.starts_with("GET http://") {
+            if asked.contains("Proxy-Authorization: Basic $pat") { ("200 OK", "through the proxy") } else { ("407 Login\r\nProxy-Authenticate: Basic realm=\"p\"", "proxy closed") }
+        } else if asked.contains("\nAuthorization: Basic $ana") { ("200 OK", "welcome") } else { ("401 Login\r\nWWW-Authenticate: Basic realm=\"s\"", "closed") }
+        if !asked.is_empty() {
+            let _ = try std.sys.Net.send(peer, std.bytes.of_str("HTTP/1.1 $head\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body"))
+        }
+        std.sys.Net.close_quiet(move peer)
+    }
+}
+
+fn dismiss(port: u16) needs { std.sys.Net } {
+    if (try std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port }, .None)) is .Ok(fd) {
+        let _ = try std.sys.Net.send(fd, std.bytes.of_str("GET /quit HTTP/1.1\r\n\r\n"))
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+/// What a site that wants a login shows with the wrong password, the right one, and next to a route.
+fn signed_in(bin: str, dir: str, port: u16) -> Vec<str> needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    defer { let _ = try c.call("Browser.close", "{}") }
+    let site = "http://127.0.0.1:$port"
+    let out: Vec<str> = []
+    let _ = open(mut c, "about:blank", "", [], dir)?
+    handle_auth(mut c, parse(["auth", "ana", "wrong"])?, dir)?
+    navigate(mut c, site, false)?
+    out.push(seen_by(mut c, "document.body.innerText")?)
+    handle_auth(mut c, parse(["auth", "ana", "made-up", "other.test"])?, dir)?
+    navigate(mut c, site, false)?
+    out.push(seen_by(mut c, "document.body.innerText")?)
+    handle_route(parse(["route", "add", "*/api", "--body", "mocked"])?, dir)?
+    handle_auth(mut c, parse(["auth", "ana", "made-up", site.clone()])?, dir)?
+    navigate(mut c, site, false)?
+    out.push(seen_by(mut c, "document.body.innerText")?)
+    out.push(seen_by(mut c, "fetch('/api').then(r=>r.text())")?)
+    handle_tab(mut c, parse(["tab", "new", "$site/two"])?, dir, [])?
+    out.push(seen_by(mut c, "document.body.innerText")?)
+    move out
+}
+
+/// What a site shows through a proxy that wants a login.
+fn proxied(bin: str, dir: str, port: u16) -> str needs { World } fails { Fail } {
+    let ask = parse(["open", "http://shop.test/", "--proxy", "pat:made-up@127.0.0.1:$port"])?
+    let c = start_browser(bin, dir, false, "1280x800", "", "http://127.0.0.1:$port")?
+    defer Chrome.hang_up(move c)
+    defer { let _ = try c.call("Browser.close", "{}") }
+    keep_options(ask, dir, true)?
+    let _ = open(mut c, ask.words[1], "", [], dir)?
+    seen_by(mut c, "document.body.innerText")?
+}
+
+@tag("browser")
+test "browser: logins for a site and a proxy are answered, also next to a route" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let bin = browser()
+        let door = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port: 0u16 }, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move door)
+        let port = std.sys.Net.local_port(door)?
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let site: Option<Vec<str>> = .None
+        let proxy = ""
+        scope {
+            let server = fork { guarded(door) }
+            site = (try signed_in(bin, "$root/a", port)).ok()
+            proxy = (try proxied(bin, "$root/b", port)).ok() ?? ""
+            dismiss(port)
+            std.tasks.Task.join_ok(move server)
+        }
+        let _ = try std.sys.Fs.remove_tree("$root/a")
+        sweep(move tmp, "$root/b")?
+        let .Some(said) = site else { fail Fail { msg: "could not visit the site" } }
+        assert said[0] == "closed"
+        assert said[1] == "closed"
+        assert said[2] == "welcome"
+        assert said[3] == "mocked"
+        assert said[4] == "welcome"
+        assert proxy == "through the proxy"
+    }
+}
+
+fn openssl(args: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    std.sys.spawn_io(std.sys.Command { args: args.clone(), ..std.sys.command("/usr/bin/openssl") }, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: false,
+    })?
+}
+
+/// Whether a self-signed site opens before and after `--insecure`.
+fn trusted(bin: str, dir: str, port: u16) -> (bool, bool) needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    defer { let _ = try c.call("Browser.close", "{}") }
+    let url = "https://127.0.0.1:$port/"
+    let _ = open(mut c, "about:blank", "", [], dir)?
+    let before = (try navigate(mut c, url, false)).is_ok()
+    keep_options(parse(["open", url.clone(), "--insecure"])?, dir, false)?
+    prepare(mut c, dir)?
+    (before, (try navigate(mut c, url, false)).is_ok())
+}
+
+/// Runs `trusted` on a site with a new self-signed certificate.
+fn self_signed(bin: str, root: str) -> (bool, bool) needs { World } fails { Fail, std.sys.IoError } {
+    let made = openssl(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "$root/key", "-out", "$root/cert", "-days", "2", "-subj", "/CN=localhost"])?
+    while (try std.sys.IoChild.try_wait(mut made)) is .Ok(.None) { std.sys.Clock.sleep(std.time.millis(10)) }
+    std.sys.IoChild.abort(move made)
+    // A port that was free a moment ago.
+    let spare = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port: 0u16 }, std.sys.ListenOptions {})?
+    let got = try std.sys.Net.local_port(spare)
+    std.sys.Net.close_quiet(move spare)
+    let port = got?
+    let site = openssl(["s_server", "-accept", "$port", "-key", "$root/key", "-cert", "$root/cert", "-www", "-quiet"])?
+    defer std.sys.IoChild.abort(move site)
+    trusted(bin, "$root/b", port)?
+}
+
+@tag("browser")
+test "browser: a self-signed certificate is refused until --insecure" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let got: Option<(bool, bool)> = try self_signed(bin, root)
+        sweep(move tmp, "$root/b")?
+        let .Some((before, after)) = got else { fail Fail { msg: "could not visit the site" } }
+        assert !before
+        assert after
+    }
+}
+
+/// What a followed tab sees of a script, the clock and the settings behind them once it loads again.
+fn kept_steps(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
+    keep_note(dir, "two.html", "<title>Two</title><script>var first=(window.mock||'none')+' '+new Date().toISOString()</script>")?
+    c.page = open_tab(dir)[0].clone()
+    act_attached(mut c, parse(["script", "add", "window.mock='mine'"])?, "", dir)?
+    act_attached(mut c, parse(["clock", "freeze", "2030-01-01T00:00:00Z"])?, "", dir)?
+    act_attached(mut c, parse(["click", "Terms", "--follow"])?, "", dir)?
+    act_attached(mut c, parse(["reload"])?, "", dir)?
+    seen_by(mut c, "document.title+' '+first")?
+}
+
+@tag("browser")
+test "browser: a followed tab gets the script and the clock when it loads again" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        assert with_page(bin, "<a href=two.html target=_blank>Terms</a>", "kept")? == "Two mine 2030-01-01T00:00:00.000Z"
+    }
+}
+
+/// Names, roles and test ids that look alike, in cards, a table, a shadow root and an iframe. A click logs `id`.
+const PARTED: str = r##"<title>t</title><main><h1>Shop</h1>
+<div><div><h2>Cart</h2></div><p>2 items</p><button id=cart>Pay</button><label>Email <input id=mail></label></div>
+<div><div><h2>Order summary</h2><p>Total 12</p></div><p>Ships today</p><button id=sum data-testid=pay>Pay</button><label>Email <input id=bill placeholder="Your address"></label></div>
+<h2>Empty</h2>
+<table><tr><td>Invoice 41</td><td><a href=# id=i41>Delete</a></td></tr><tr><td>Invoice 42</td><td><a href=# id=i42>Delete</a></td></tr></table>
+<section aria-label=Tools><button id=google>Google</button><button id=go>Go</button><button id=low>go</button><a href=# id=link>Go</a><i role=button id=fake>Goal</i><button role=tab id=tab>Goal</button><b data-testid=pay-2 id=two>x</b><button id=x aria-label=Close>Go away</button></section>
+<label>Photo <input type=file hidden data-testid=photo></label><label>Scan <input type=file hidden></label><p>role=none</p></main><div id=host></div>
+<script>window.log=[];addEventListener("click",e=>{const t=e.composedPath()[0];log.push(t.id||t.tagName);e.preventDefault()},true);
+host.attachShadow({mode:"open"}).innerHTML="<section><h3>Deep</h3><button id=deep data-testid=in-shadow>Pay</button></section>"</script>
+<iframe name=f srcdoc="<h2>Inner</h2><section><h3>Order summary</h3><button data-testid=pay onclick='parent.log.push(`frame`)'>Pay</button></section>" width=300 height=150></iframe>"##
+
+/// Runs each command on `PARTED` and gives what it clicked or filled, or its error.
+fn seek_all(mut c: Chrome, dir: str, cases: Vec<Vec<str>>) -> Vec<str> needs { World } fails { Fail } {
+    try { std.sys.write_text("$dir/page.html", PARTED)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
+    let _ = open(mut c, "$dir/page.html", "", [], dir)?
+    let out: Vec<str> = []
+    for words in cases {
+        let _ = c.eval_top("log=[];mail.value=bill.value='';document.querySelectorAll('[type=file]').forEach(e=>e.value='');0")?
+        c.notes = []
+        try {
+            act_attached(mut c, parse(words)?, "1280x800", dir)?
+            let did = c.eval_top("[...log,mail.value&&'mail',bill.value&&'bill',[...document.querySelectorAll('[type=file]')].map(e=>e.files[0]?.name).join('')].filter(Boolean).join()")?.as_str() ?? ""
+            out.push(if c.notes.is_empty() { move did } else { "$did +" })
+        } catch { Fail { msg } => out.push(move msg) }
+    }
+    move out
+}
+
+@tag("browser")
+test "browser: elements are found by role, label, placeholder, test id, exact text and pattern, in one part of the page" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let dir = "$root/b"
+        let cases: Vec<(Vec<str>, str)> = [
+            // Plain text stays loose, and other words before "=" mean nothing.
+            (["click", "goo"], "google"),
+            (["click", "role=none"], "can't find"),
+            (["click", "text=role=none"], "P"),
+            (["click", "role=button[name=\"Go\"]"], "go"),
+            (["click", "role=button[name=goog]"], "google"),
+            (["click", "role=button[name=/^goa/i]"], "fake"),
+            (["click", "role=tab"], "tab"),
+            (["click", "role=link[name=\"Go\"]"], "link"),
+            (["click", "role=button[name=\"Go away\"]", "--in", "Empty"], "can't find"),
+            (["click", "role=button[name=Close]"], "x"),
+            (["click", "text=\"go\""], "low"),
+            (["click", "text=/^GOOG/i"], "google"),
+            (["click", "text=\"Total 12\""], "P"),
+            (["click", "text=/(/"], "Invalid regular expression"),
+            (["click", "testid=pay"], "sum"),
+            (["click", "testid=/^pay-/"], "two"),
+            (["click", "testid=in-shadow"], "deep"),
+            (["type", "label=Email", "a", "--in", "Order summary"], "bill"),
+            (["type", "Email", "a", "--in", "Cart"], "mail"),
+            (["type", "placeholder=address", "a"], "bill"),
+            (["type", "role=textbox[name=Email]", "a", "--nth", "2"], "bill"),
+            (["upload", "testid=photo", "$dir/page.html"], "page.html"),
+            (["click", "Pay", "--in", "Order summary"], "sum"),
+            (["click", "Pay", "--in", "Cart"], "cart"),
+            (["click", "Pay", "--in", "Deep"], "deep"),
+            (["click", "Pay", "--in", "css=#host"], "deep"),
+            (["click", "Pay", "--in", "Empty"], "can't find \"Pay\" in \"Empty\""),
+            (["click", "css=a", "--in", "Invoice 42"], "i42"),
+            (["click", "Delete", "--in", "role=row[name=/42/]"], "i42"),
+            (["click", "text=\"Go\"", "--in", "Tools"], "go +"),
+            (["wait", "testid=pay"], ""),
+            (["wait", "Ships today", "--in", "Order summary"], ""),
+            (["wait", "Ships today", "--in", "Cart", "--gone"], ""),
+            (["text", "role=heading", "--in", "Order summary"], ""),
+            (["click", "Pay", "--in", "Order summary", "--frame", "f"], "frame"),
+            (["click", "testid=pay", "--frame", "f"], "frame"),
+            (["see", "--in", "Cart"], "--in works with"),
+        ]
+        let asked: Vec<Vec<str>> = []
+        for t in cases { asked.push(t.0.clone()) }
+        let got = try {
+            let c = start(bin, dir)?
+            defer Chrome.hang_up(move c)
+            let got = try seek_all(mut c, dir, asked)
+            let _ = try c.call("Browser.close", "{}")
+            got?
+        }
+        for _ in 0..100 {
+            if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
+            std.sys.Clock.sleep(std.time.millis(30))
+        }
+        std.r#test.TempDir.close(move tmp)?
+        let all = got?
+        for i in 0..cases.len() {
+            let ok = if cases[i].1.contains(" ") { all[i].contains(cases[i].1) } else { all[i] == cases[i].1 }
+            let words = std.text.join(cases[i].0, " ")
+            std.r#test.assert_msg(ok, "$words: ${all[i]}")
+        }
+    }
+}
+
+test "crc32 matches the standard check value" {
+    assert crc32(std.bytes.of_str("123456789")) == 3421780262u64
+    assert crc32([]) == 0
+}
+
+fn tiny_png(w: u64, h: u64, payload: u8) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let sig: [u8] = [137u8, 80, 78, 71, 13, 10, 26, 10]
+    out.push_bytes(sig)
+    let ihdr = std.bytes.Bytes.new()
+    push_u32_be(mut ihdr, w)
+    push_u32_be(mut ihdr, h)
+    ihdr.push_byte(8u8)
+    ihdr.push_byte(6u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    push_chunk(mut out, "IHDR", ihdr.view_of())
+    push_chunk(mut out, "IDAT", [payload])
+    push_chunk(mut out, "IEND", [])
+    out.into_vec()
+}
+
+/// The (type, data) of every chunk in a PNG, for checking what the encoder wrote.
+fn chunks_of(b: [u8]) -> Vec<(str, Vec<u8>)> {
+    let out: Vec<(str, Vec<u8>)> = []
+    let at = 8u64
+    while at + 12 <= b.len() {
+        let n = u32_be(b, at)
+        let kind = std.text.from_utf8_slice(b[at + 4..at + 8]) ?? ""
+        out.push((kind, vec_of(b[at + 8..at + 8 + n])))
+        at = at + 12 + n
+    }
+    move out
+}
+
+test "an animated PNG carries each frame with its delay, in sequence" {
+    let frames: Vec<(u64, Vec<u8>)> = [(0u64, tiny_png(2, 3, 65u8)), (250u64, tiny_png(2, 3, 66u8)), (700u64, tiny_png(2, 3, 67u8))]
+    let .Some(apng) = apng_bytes(frames) else { fail Fail { msg: "no APNG" } }
+    assert apng.view_of()[0] == 137u8
+    let cs = chunks_of(apng.view_of())
+    let kinds: Vec<str> = []
+    for (k, _) in cs { kinds.push(k.clone()) }
+    assert kinds == ["IHDR", "acTL", "fcTL", "IDAT", "fcTL", "fdAT", "fcTL", "fdAT", "IEND"]
+    assert u32_be(cs[1].1, 0) == 3
+    assert u32_be(cs[1].1, 4) == 0
+    assert u32_be(cs[2].1, 0) == 0
+    assert u32_be(cs[4].1, 0) == 1
+    assert u32_be(cs[6].1, 0) == 3
+    // Delays: 250ms, 450ms, then the last frame again as the one before.
+    assert u32_be(cs[2].1, 20) == 250 * 65536 + 1000
+    assert u32_be(cs[4].1, 20) == 450 * 65536 + 1000
+    assert u32_be(cs[6].1, 20) == 450 * 65536 + 1000
+    // The second frame's byte rides in its fdAT, after the sequence number.
+    assert cs[5].1[4] == 66u8
+    assert cs[7].1[4] == 67u8
+    let wrong: Vec<(u64, Vec<u8>)> = [(0u64, tiny_png(2, 3, 65u8)), (100u64, tiny_png(3, 3, 66u8))]
+    assert apng_bytes(wrong) is .None
+    assert apng_bytes([]) is .None
+}
+
+test "trace html holds its steps without letting them break out of the script" {
+    let html = render_trace_html("[{\"cmd\":\"click </script><b>x</b>\"}]")
+    assert html.contains("trace-data")
+    assert html.contains("<\\/script>")
+    assert !html.contains("click </script>")
+    assert esc_html("<a&\"b\">") == "&lt;a&amp;&quot;b&quot;&gt;"
+    assert valid_arity("trace", 1) == false
+    assert valid_arity("trace", 2)
+    assert valid_arity("trace", 3)
+    assert valid_arity("trace", 4) == false
+    assert valid_arity("video", 2)
+    assert parse(["trace", "stop", "x.html"])?.words.len() == 3
+}
+
+test "frame delays" {
+    let frames: Vec<(u64, str)> = [(1000u64, "a"), (1250u64, "b"), (1700u64, "c")]
+    assert frame_delay(frames, 0) == 250
+    assert frame_delay(frames, 1) == 450
+    assert frame_delay(frames, 2) == 450
+    assert frame_delay([(5u64, "a")], 0) == 100
+}
+
+fn yes(b: bool) -> str { if b { "y" } else { "n" } }
+
+/// Records a trace over a click, a failing click and a navigation. Gives what the trace file holds.
+fn trace_flow(bin: str, dir: str) -> str needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    try {
+        std.sys.write_text("$dir/page.html", "<title>One</title><button onclick=\"document.title='Two';console.log('clicked-two')\">Go</button><a href=two.html>Next</a>")?
+        std.sys.write_text("$dir/two.html", "<title>Two</title>")?
+    } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
+    let _ = open(mut c, "$dir/page.html", "", [], dir)?
+    act_attached(mut c, parse(["trace", "start"])?, "", dir)?
+    act_attached(mut c, parse(["click", "Go"])?, "", dir)?
+    let failed = (try act_attached(mut c, parse(["click", "Missing"])?, "", dir)).is_err()
+    act_attached(mut c, parse(["click", "Next"])?, "", dir)?
+    act_attached(mut c, parse(["trace", "stop", "$dir/trace.html"])?, "", dir)?
+    let html = try { std.sys.Fs.read_text("$dir/trace.html")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => fail Fail { msg: "no trace file" } }
+    let steps = html.split("\"cmd\":").len() - 1
+    "${steps} ${yes(failed)} ${yes(html.contains("click Go"))} ${yes(html.contains("clicked-two"))} ${yes(html.contains("two.html"))} ${yes(html.contains("\"ok\":false"))} ${yes(html.contains("\"shot\":\"/9j/"))} ${yes(html.contains("\"cmd\":\"trace stop\""))} ${yes(!trace_on(dir))}"
+}
+
+@tag("browser")
+test "browser: a trace holds each command with its screenshot, console and network" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let dir = "$root/b"
+        let got = try trace_flow(bin, dir)
+        let _ = try shut(dir, false)
+        std.r#test.TempDir.close(move tmp)?
+        // start, click, the failed click, the navigation, stop -- text parts above; the signature is five yeses after the counts.
+        assert got? == "5 y y y y y y y y"
+    }
+}
+
+/// Records a short video as animated PNG and WebM where ffmpeg is, or shows both stops refuse without it.
+fn video_flow(bin: str, dir: str) -> str needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    let page = "<title>Vid</title><button onclick=\"document.body.style.background='red';document.title='Red'\">Paint</button>"
+    try { std.sys.write_text("$dir/page.html", page)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
+    let _ = open(mut c, "$dir/page.html", "", [], dir)?
+    act_attached(mut c, parse(["video", "start"])?, "", dir)?
+    let again = (try act_attached(mut c, parse(["video", "start"])?, "", dir)).is_err()
+    act_attached(mut c, parse(["click", "Paint"])?, "", dir)?
+    act_attached(mut c, parse(["eval", "new Promise(r=>setTimeout(r,250))"])?, "", dir)?
+    let nframes = 0u64
+    let mode = ""
+    if find_ffmpeg() is .Some(_) {
+        act_attached(mut c, parse(["video", "stop", "$dir/v.png"])?, "", dir)?
+        let png = try { std.sys.Fs.read("$dir/v.png")? } catch { std.sys.IoError { .. } => fail Fail { msg: "no video png" } }
+        let cs = chunks_of(png)
+        nframes = if cs.len() > 1 { u32_be(cs[1].1, 0) } else { 0 }
+        act_attached(mut c, parse(["video", "start"])?, "", dir)?
+        act_attached(mut c, parse(["eval", "document.body.style.background='blue'"])?, "", dir)?
+        act_attached(mut c, parse(["video", "stop", "$dir/v.webm"])?, "", dir)?
+        let head = try { std.sys.Fs.read("$dir/v.webm")? } catch { std.sys.IoError { .. } => fail Fail { msg: "no webm" } }
+        mode = if head.len() > 1000 && head[0] == 26u8 && head[1] == 69u8 && head[2] == 223u8 && head[3] == 163u8 { "webm" } else { "bad-webm" }
+    } else {
+        let refused_png = (try act_attached(mut c, parse(["video", "stop", "$dir/v.png"])?, "", dir)).is_err()
+        let refused_webm = (try act_attached(mut c, parse(["video", "stop", "$dir/v.webm"])?, "", dir)).is_err()
+        mode = if refused_png && refused_webm && there("$dir/video.json") { "none" } else { "lost" }
+    }
+    "again=${if again { "y" } else { "n" }} frames=$nframes $mode"
+}
+
+@tag("browser")
+test "browser: a video holds the page changing over time" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let dir = "$root/b"
+        let got = try video_flow(bin, dir)
+        let _ = try shut(dir, false)
+        std.r#test.TempDir.close(move tmp)?
+        let said = got?
+        assert said.starts_with("again=y frames=")
+        assert said.ends_with("webm") || said.ends_with("none")
+        if said.ends_with("webm") {
+            let n = std.num.parse_u64(said.split(" ")[1].split("=")[1]) ?? 0
+            assert n >= 2
+        }
+    }
+}
+
+const EXPECT_PAGE: str = r##"<title>Shop</title>
+<h1>Shop</h1>
+<section id=order><h2>Order summary</h2><button id=pay data-testid=paybtn>Pay</button><p id=total>Total: 12</p></section>
+<button style="display:none">Ghost</button>
+<button disabled>Save draft</button>
+<label>Agree <input type=checkbox id=agree checked></label>
+<label id=newsrow>News <input type=checkbox id=news></label>
+<label>Email <input id=email value="ana@example.com"></label>
+<select id=size><option value=s>Small</option><option value=l selected>Large</option></select>
+<ul id=items><li>Apple</li><li>Banana</li><li>Cherry</li></ul>
+"##
+
+/// Runs `cases` in order on one page; each outcome is "ok" or the failure message.
+fn expect_all(mut c: Chrome, dir: str, cases: Vec<Vec<str>>) -> Vec<str> needs { World } fails { Fail } {
+    try { std.sys.write_text("$dir/page.html", EXPECT_PAGE)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
+    let _ = open(mut c, "$dir/page.html", "", [], dir)?
+    let out: Vec<str> = []
+    for words in cases {
+        c.notes = []
+        try {
+            act_attached(mut c, parse(words)?, "1280x800", dir)?
+            out.push("ok")
+        } catch { Fail { msg } => out.push(move msg) }
+    }
+    move out
+}
+
+@tag("browser")
+test "browser: expect waits and flips, reports what it found, and compares screenshots" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let dir = "$root/b"
+        let cases: Vec<(Vec<str>, str)> = [
+            (["eval", "setTimeout(()=>{const b=document.createElement('button');b.textContent='LateParrot';document.body.append(b)},400)"], "ok"),
+            (["expect", "LateParrot", "visible", "--timeout", "5000"], "ok"),
+            (["expect", "Pay", "visible"], "ok"),
+            (["expect", "Ghost", "hidden"], "ok"),
+            (["expect", "MissingThing", "hidden"], "ok"),
+            (["expect", "Ghost", "visible", "--not"], "ok"),
+            (["expect", "Save draft", "disabled"], "ok"),
+            (["expect", "Save draft", "enabled", "--not"], "ok"),
+            (["expect", "Agree", "checked"], "ok"),
+            (["expect", "News", "unchecked"], "ok"),
+            (["expect", "News", "checked", "--not"], "ok"),
+            (["expect", "css=#total", "text", "Total:"], "ok"),
+            (["expect", "css=#total", "text", "total: 12"], "ok"),
+            (["expect", "css=#total", "text", "/^Total: 12$/"], "ok"),
+            (["expect", "Email", "value", "ana@example.com"], "ok"),
+            (["expect", "label=Email", "value", "ana@example.com"], "ok"),
+            (["expect", "css=#size", "value", "Large"], "ok"),
+            (["expect", "css=#size", "value", "l"], "ok"),
+            (["expect", "css=#items li", "count", "3"], "ok"),
+            (["expect", "Pay", "count", "1"], "ok"),
+            (["expect", "Pay", "visible", "--in", "Order summary"], "ok"),
+            (["expect", "Pay", "visible", "--nth", "1"], "ok"),
+            (["expect", "role=button[name=\"Pay\"]", "visible"], "ok"),
+            (["expect", "testid=paybtn", "visible"], "ok"),
+            (["expect", "url", "page.html"], "ok"),
+            (["expect", "url", "*/page.html"], "ok"),
+            (["expect", "url", "/^file:/"], "ok"),
+            (["expect", "title", "Shop"], "ok"),
+            (["expect", "title", "/^shop$/i"], "ok"),
+            (["expect", "MissingThing", "visible", "--timeout", "300"], "not found"),
+            (["expect", "Ghost", "visible", "--timeout", "300"], "hidden"),
+            (["expect", "css=#total", "text", "Tax", "--timeout", "300"], "Total: 12"),
+            (["expect", "Email", "value", "bob@example.com", "--timeout", "300"], "ana@example.com"),
+            (["expect", "css=#size", "value", "Medium", "--timeout", "300"], "Large"),
+            (["expect", "css=#items li", "count", "2", "--timeout", "300"], "found: 3 matches"),
+            (["expect", "url", "*/nope/*", "--timeout", "300"], "page.html"),
+            (["expect", "title", "Nope", "--timeout", "300"], "found: \"Shop\""),
+            (["expect", "Pay", "visible", "--not", "--timeout", "300"], "not be visible"),
+            (["expect", "News", "checked", "--timeout", "300"], "unchecked"),
+            (["expect", "Pay", "bogus"], "unknown expect check"),
+            (["expect", "Pay", "count", "x"], "count should be a number"),
+            (["expect", "css=#total", "text", "/(/", "--timeout", "300"], "Invalid regular expression"),
+            (["eval", "setTimeout(()=>document.getElementById('newsrow').remove(),400)"], "ok"),
+            (["expect", "News", "visible", "--not", "--timeout", "5000"], "ok"),
+            (["shot", "$dir/base.png"], "ok"),
+            (["expect", "shot", "$dir/base.png", "--timeout", "3000"], "ok"),
+            (["eval", "document.body.style.background='red'"], "ok"),
+            (["expect", "shot", "$dir/base.png", "--timeout", "600"], "differ; diff:"),
+            (["expect", "shot", "$dir/base.png", "--not", "--timeout", "3000"], "ok"),
+            (["expect", "shot", "$dir/missing.png"], "could not read"),
+        ]
+        let asked: Vec<Vec<str>> = []
+        for t in cases { asked.push(t.0.clone()) }
+        let got = try {
+            let c = start(bin, dir)?
+            defer Chrome.hang_up(move c)
+            let all = expect_all(mut c, dir, asked)?
+            let _ = try c.call("Browser.close", "{}")
+            let data = try { std.sys.Fs.read("$dir/base.diff.png")? } catch { std.sys.IoError { .. } => fail Fail { msg: "no diff image was written" } }
+            let .Some(d) = png_decode(data.view_of()) else { fail Fail { msg: "diff image did not decode" } }
+            let reds = 0u64
+            for i in 0..d.w * d.h {
+                if d.rgba[i * 4] == 255u8 && d.rgba[i * 4 + 1] == 0u8 && d.rgba[i * 4 + 2] == 0u8 { reds = reds + 1 }
+            }
+            (all, reds)
+        }
+        for _ in 0..100 {
+            if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
+            std.sys.Clock.sleep(std.time.millis(30))
+        }
+        std.r#test.TempDir.close(move tmp)?
+        let (all, reds) = got?
+        for i in 0..cases.len() {
+            let ok = if cases[i].1 == "ok" { all[i] == "ok" } else { all[i].contains(cases[i].1) }
+            let words = std.text.join(cases[i].0, " ")
+            std.r#test.assert_msg(ok, "$words: ${all[i]}")
+        }
+        std.r#test.assert_msg(reds > 0, "diff image has no red pixels")
+    }
+}
+
+/// Runs each step as a command on an empty page of http://shop.test. Gives what each one printed, or why
+/// it failed, and then the cookies that are left.
+fn transcript(bin: str, dir: str, steps: Vec<Vec<str>>) -> Vec<str> needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    let got = try transcript_in(mut c, dir, steps)
+    let _ = try c.call("Browser.close", "{}")
+    got?
+}
+
+fn transcript_in(mut c: Chrome, dir: str, steps: Vec<Vec<str>>) -> Vec<str> needs { World } fails { Fail } {
+    save_routes(dir, [RouteRule { pattern: "*.test*", abort: false, status: 200, content_type: "text/html", body: "" }])?
+    let _ = open(mut c, "http://shop.test/", "", [], dir)?
+    let out: Vec<str> = []
+    for s in steps {
+        let ask = parse(s)?
+        provide { std.sys.Stdio.Capture } {
+            let ran = try act_attached(mut c, ask, "1280x800", dir)
+            let said = try { std.sys.Stdio.Capture.stdout_text()? } catch { std.Malformed { .. } => "" }
+            out.push(match move ran { .Ok(_) => said.trim(), .Err(e) => "! ${e.msg}" })
+        }
+    }
+    for ck in cookies_like(mut c, "", "")? { out.push(ck.encode()) }
+    move out
+}
+
+fn transcript_of(bin: str, steps: Vec<Vec<str>>) -> Vec<str> needs { World } fails { Fail, std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    let root = tmp.path()
+    let dir = "$root/b"
+    let got = try transcript(bin, dir, steps)
+    for _ in 0..100 {
+        if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+    std.r#test.TempDir.close(move tmp)?
+    got?
+}
+
+@tag("browser")
+test "browser: cookies are read, filtered and deleted by name and domain" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        let said = transcript_of(bin, [
+            ["cookies", "set", "sid", "one"],
+            ["cookies", "get", "sid"],
+            ["cookies", "set", "sid", "two", ".api.other.test"],
+            ["cookies", "set", "lang", "en", "http://notother.test/"],
+            ["cookies", "get", "sid"],
+            ["cookies", "get", "sid", "--domain", "other.test"],
+            ["cookies", "--domain", "other.test"],
+            ["cookies", "delete", "sid", "--domain", "other.test"],
+            ["cookies", "get", "sid"],
+            ["cookies", "delete", "sid"],
+            ["cookies", "delete", "sid"],
+            ["cookies", "set", "tmp", "1", "--domain", "shop.test"],
+            ["cookies", "clear", "--domain", "shop.test"],
+            ["cookies"],
+        ])?
+        assert said[1] == "one"
+        assert said[4].starts_with("! 2 cookies are called sid; choose one with --domain\n")
+        assert said[4].contains("sid=two  .api.other.test/")
+        assert said[5] == "two"
+        assert said[6] == "sid=two  .api.other.test/"
+        assert said[7] == "deleted 1 cookie(s)"
+        assert said[8] == "one"
+        assert said[9] == "deleted 1 cookie(s)"
+        assert said[10] == "! no cookie is called sid"
+        assert said[12] == "cleared 1 cookie(s) of shop.test"
+        assert said[13] == "lang=en  notother.test/"
+    }
+}
+
+@tag("browser")
+test "browser: a cookie keeps HttpOnly, Secure, SameSite and expiry" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        let said = transcript_of(bin, [
+            ["cookies", "set", "plain", "1"],
+            ["cookies", "set", "full", "2", "https://shop.test/", "--http-only", "--secure", "--same-site", "Strict", "--expires", "4102444800"],
+            ["cookies", "set", "bad", "3", "--same-site", "None"],
+            ["eval", "document.cookie"],
+        ])?
+        assert said[2] == "! --same-site None needs --secure"
+        assert said[3] == "plain=1"
+        assert said[4].contains("\"name\":\"plain\"")
+        assert said[4].contains("\"session\":true")
+        assert said[5].contains("\"httpOnly\":true,\"secure\":true,\"session\":false,\"sameSite\":\"Strict\"")
+    }
+}
+
+@tag("browser")
+test "browser: one storage item is deleted, from the store asked for" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        let said = transcript_of(bin, [
+            ["storage", "set", "a", "1"],
+            ["storage", "set", "b", "2"],
+            ["storage", "set", "a", "3", "--session"],
+            ["storage", "delete", "a"],
+            ["storage"],
+            ["storage", "get", "a", "--session"],
+            ["storage", "delete", "a"],
+            ["storage", "delete", "a", "--session"],
+            ["storage", "--session"],
+        ])?
+        assert said[3] == "deleted a"
+        assert said[4] == "b=2"
+        assert said[5] == "3"
+        assert said[6] == "! localStorage has no a"
+        assert said[7] == "deleted a"
+        assert said[8] == "(empty)"
     }
 }

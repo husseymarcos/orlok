@@ -1,0 +1,260 @@
+namespace orlok
+
+/// Gives a window its own clock. `at` freezes the date there; otherwise it runs `shift` ms away from the real one.
+/// `by` also moves the timers the page has started since, and those that are now due fire once.
+const CLOCK: str = r##"(W,at,shift,by)=>{
+const K=Symbol.for("orlok.clock");let k=W[K];
+if(!k){
+ const D=W.Date,real=D.now.bind(D),start=W.setTimeout.bind(W),stop=W.clearTimeout.bind(W),timers=new Map();let skew=0;
+ k={at:null,shift:0,real};Object.defineProperty(W,K,{value:k});
+ const now=()=>k.at??real()+k.shift;
+ const arm=(t,ms)=>t.h=start(()=>{if(t.every===null)timers.delete(t.id);else{t.due=real()+skew+t.every;arm(t,t.every)}t.f.apply(W,t.a)},ms);
+ const add=(f,ms,a,again)=>{ms=Math.max(0,+ms||0);const t={f,a,every:again?ms:null,due:real()+skew+ms};t.id=arm(t,ms);timers.set(t.id,t);return t.id};
+ const drop=n=>{const t=timers.get(n);timers.delete(n);stop(t?t.h:n)};
+ const once=W.setTimeout.bind(W),loop=W.setInterval.bind(W);
+ W.setTimeout=function setTimeout(f,ms,...a){return typeof f==="function"?add(f,ms,a,false):once(f,ms,...a)};
+ W.setInterval=function setInterval(f,ms,...a){return typeof f==="function"?add(f,ms,a,true):loop(f,ms,...a)};
+ W.clearTimeout=function clearTimeout(n){drop(n)};
+ W.clearInterval=function clearInterval(n){drop(n)};
+ k.skip=ms=>{skew+=ms;for(const t of [...timers.values()].sort((a,b)=>a.due-b.due)){stop(t.h);arm(t,Math.max(0,t.due-real()-skew))}};
+ D.now=now;
+ W.Date=D.prototype.constructor=new Proxy(D,{construct:(d,a,n)=>Reflect.construct(d,a.length?a:[now()],n),apply:()=>new D(now()).toString()});
+}
+k.at=at;k.shift=shift;if(by)k.skip(by);return k}"##
+
+/// Works out the new clock from the saved one, sets it in the page and its frames, and returns it as JSON.
+const SET_CLOCK: str = r##"(op,arg,s)=>{
+const had=!!window[Symbol.for("orlok.clock")],real=clock(window,s.at??null,s.shift||0,0).real();
+let at=s.at??null,shift=s.shift||0,by=0;
+const time=arg===""?at??real+shift:typeof arg==="number"?0:Date.parse(arg);
+if(Number.isNaN(time))return"";
+if(op==="freeze"){at=time}else if(op==="set"){at=null;shift=time-real}else if(op==="reset"){at=null;shift=0}else{by=arg;if(at===null)shift+=by;else at+=by}
+const all=w=>{try{clock(w,at,shift,by)}catch{return}for(let i=0;i<w.length;i++)all(w[i])};all(window);
+return JSON.stringify({at,shift,had,now:new Date().toISOString()})}"##
+
+/// A file of `dir`, or "" when it was never written.
+fn note_of(dir: str, name: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text("$dir/$name")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+}
+
+fn keep_note(dir: str, name: str, text: str) needs { std.sys.Fs } fails { Fail } {
+    try { std.sys.write_text("$dir/$name", text)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write in $dir" } }
+}
+
+fn json_of(s: str) -> std.json.Value {
+    try { std.json.decode_value_bytes(std.bytes.of_str(s), 50)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+/// Brings the connection up to date with the saved scripts, clock, routes, logins and certificate choice.
+/// Without any of them it sends nothing.
+fn prepare(mut c: Chrome, dir: str) needs { World } fails { Fail } {
+    let scripts = note_of(dir, "scripts.json")
+    let clock = note_of(dir, "clock.json")
+    let routes = note_of(dir, "routes.json")
+    let auth = note_of(dir, "auth.json")
+    let proxy = note_of(dir, "proxy.json")
+    let insecure = note_of(dir, "insecure")
+    let want = "$scripts$clock$routes$auth$proxy$insecure"
+    if want == c.prepared { return }
+    for id in c.scripts { let _ = c.post("Page.removeScriptToEvaluateOnNewDocument", "{\"identifier\":${quote(id)}}")? }
+    c.scripts = []
+    if !clock.is_empty() {
+        let k = json_of(clock)
+        run_first(mut c, "($CLOCK)(window,${dig(k, "at").encode()},${dig(k, "shift").encode()},0)")?
+    }
+    let all = json_of(scripts)
+    let i = 0u64
+    while true {
+        let .Some(s) = at_index(all, i) else { break }
+        i = i + 1
+        // Two connections can be open for a moment, and each adds the script; only the first may run it.
+        run_first(mut c, "(()=>{const k=Symbol.for('orlok.script.$i');if(window[k])return;Object.defineProperty(window,k,{value:1});\n${s.as_str() ?? ""}\n})()")?
+    }
+    if !insecure.is_empty() { let _ = c.post("Security.setIgnoreCertificateErrors", "{\"ignore\":true}")? }
+    c.auth = load_str_map("$dir/auth.json")
+    c.proxy = load_str_map("$dir/proxy.json")
+    c.asked = Set.new<str>()
+    if !c.prepared.is_empty() { let _ = c.post("Fetch.disable", "{}")? }
+    apply_routes(mut c, dir)?
+    c.prepared = move want
+}
+
+fn run_first(mut c: Chrome, code: str) needs { Wire } fails { Fail } {
+    let r = c.call("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quote(code)}}")?
+    c.scripts.push(text_of(r, "identifier"))
+}
+
+/// After a change: this connection picks it up, and a daemon that still has the old settings makes way.
+fn changed(mut c: Chrome, dir: str) needs { World } fails { Fail } {
+    if !c.warm { stop_daemon(dir) }
+    prepare(mut c, dir)?
+}
+
+fn handle_script(mut c: Chrome, ask: Ask, dir: str) needs { World } fails { Fail } {
+    let all: Vec<str> = []
+    let saved = json_of(note_of(dir, "scripts.json"))
+    while true {
+        let .Some(s) = at_index(saved, all.len()) else { break }
+        all.push(s.as_str() ?? "")
+    }
+    if ask.words.len() == 1 {
+        if all.is_empty() { say("(no scripts)") }
+        for i in 0..all.len() { say("${i + 1}  ${all[i].trim().split("\n")[0]}") }
+        return
+    }
+    if ask.words[1] == "clear" && ask.words.len() == 2 {
+        let _ = try std.sys.Fs.remove("$dir/scripts.json")
+        changed(mut c, dir)?
+        say("cleared scripts")
+        return
+    }
+    if ask.words[1] != "add" || ask.words.len() != 3 { fail Fail { msg: "usage: orlok script [add CODE|FILE.js|clear]" } }
+    let code = ask.words[2].clone()
+    if code.ends_with(".js") {
+        code = try { std.sys.Fs.read_text(code)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => fail Fail { msg: "could not read $code" } }
+    }
+    all.push(move code)
+    let list = ""
+    for s in all { list = if list.is_empty() { quote(s) } else { "$list,${quote(s)}" } }
+    keep_note(dir, "scripts.json", "[$list]")?
+    changed(mut c, dir)?
+    say("added script ${all.len()}; it runs from the next page load")
+}
+
+/// Milliseconds in `90s`, `5m`, `2h`, `1d` or plain `250`.
+fn span(s: str) -> Option<u64> {
+    for (unit, ms) in [("ms", 1u64), ("s", 1000), ("m", 60000), ("h", 3600000), ("d", 86400000)] {
+        if s.ends_with(unit) {
+            let n = try { std.num.parse_u64(s[0..s.len() - unit.len()].clone())? } catch { _ => continue }
+            return if n <= 8640000000000 / ms { .Some(n * ms) } else { .None }
+        }
+    }
+    try { .Some(std.num.parse_u64(s)?) } catch { _ => .None }
+}
+
+fn handle_clock(mut c: Chrome, ask: Ask, dir: str) needs { World } fails { Fail } {
+    let saved = note_of(dir, "clock.json")
+    let n = ask.words.len()
+    if n == 1 {
+        let now = c.eval_top("new Date().toISOString()")?.as_str() ?? ""
+        let how = if saved.is_empty() { "" } else if dig(json_of(saved), "at") is std.json.Value.Null { "  (moved)" } else { "  (frozen)" }
+        say("$now$how")
+        return
+    }
+    let op = ask.words[1].clone()
+    let ok = if op == "freeze" { true } else if op == "set" || op == "advance" { n == 3 } else { op == "reset" && n == 2 }
+    if !ok { fail Fail { msg: "usage: orlok clock [freeze [TIME]|set TIME|advance 30m|reset]" } }
+    let arg = if n == 3 { quote(ask.words[2]) } else { "\"\"" }
+    if op == "advance" {
+        let .Some(ms) = span(ask.words[2]) else { fail Fail { msg: "${ask.words[2]} is not a length of time; try 90s, 5m or 2h" } }
+        arg = "$ms"
+    }
+    let was = if saved.is_empty() { "{}" } else { move saved }
+    let got = c.eval_top("(()=>{const clock=$CLOCK;return($SET_CLOCK)(\"$op\",$arg,$was)})()")?.as_str() ?? ""
+    if got.is_empty() { fail Fail { msg: "${ask.words[2]} is not a time; try 2026-01-31T09:00" } }
+    let k = json_of(got)
+    if op == "reset" {
+        let _ = try std.sys.Fs.remove("$dir/clock.json")
+    } else {
+        keep_note(dir, "clock.json", "{\"at\":${dig(k, "at").encode()},\"shift\":${dig(k, "shift").encode()}}")?
+        if op == "advance" && !(dig(k, "had").as_bool() ?? false) {
+            c.notes.push("this page started its timers before the clock was set; reload it to move them too")
+        }
+    }
+    changed(mut c, dir)?
+    c.settle()?
+    say("clock ${text_of(k, "now")}")
+}
+
+/// Never prints the password.
+fn handle_auth(mut c: Chrome, ask: Ask, dir: str) needs { World } fails { Fail } {
+    let n = ask.words.len()
+    if n == 1 {
+        let map = load_str_map("$dir/auth.json")
+        if map.is_empty() { say("(no login)"); return }
+        let origin = map.get("origin") ?? ""
+        say("${map.get("user") ?? ""}  ${if origin.is_empty() { "(any site)" } else { move origin }}")
+        return
+    }
+    if n == 2 {
+        if ask.words[1] != "clear" { fail Fail { msg: "usage: orlok auth [USER PASSWORD [SITE]|clear]" } }
+        let _ = try std.sys.Fs.remove("$dir/auth.json")
+        changed(mut c, dir)?
+        say("cleared login; sites already signed in stay so until: orlok close")
+        return
+    }
+    let map: Map<str, str> = Map.new<str, str>()
+    let _ = map.insert("user", ask.words[1].clone())
+    let _ = map.insert("pass", ask.words[2].clone())
+    if n == 4 {
+        let origin = c.eval_top("(u=>{try{return new URL(u).origin}catch{return''}})(${quote(full_url(ask.words[3]))})")?.as_str() ?? ""
+        if origin.is_empty() || origin == "null" { fail Fail { msg: "${ask.words[3]} is not a site; try localhost:3000" } }
+        let _ = map.insert("origin", move origin)
+    }
+    save_str_map("$dir/auth.json", map)?
+    changed(mut c, dir)?
+    say("will sign in as ${ask.words[1]}")
+}
+
+/// Answers a site or proxy that asks for a login, once per request: a wrong password would be asked for forever.
+fn handle_auth_required(mut c: Chrome, m: std.json.Value) needs { std.sys.Net, std.sys.Random } fails { Fail } {
+    let rid = text_of(m, "params.requestId")
+    let source = text_of(m, "params.authChallenge.source")
+    let from_proxy = source == "Proxy"
+    let user = if from_proxy { c.proxy.get("user") ?? "" } else { c.auth.get("user") ?? "" }
+    let pass = if from_proxy { c.proxy.get("pass") ?? "" } else { c.auth.get("pass") ?? "" }
+    let only = if from_proxy { "" } else { c.auth.get("origin") ?? "" }
+    let ours = !user.is_empty() && (only.is_empty() || only == text_of(m, "params.authChallenge.origin"))
+    // Not ours: answer with empty credentials, once. Chrome fails the visit outright
+    // (net::ERR_INVALID_AUTH_CREDENTIALS) on Default or CancelAuth, cached wrong ones included,
+    // instead of showing the site's own 401 page as chrome-headless-shell does.
+    let reply = if !c.asked.insert("$source $rid") {
+        "\"response\":\"CancelAuth\""
+    } else if ours {
+        "\"response\":\"ProvideCredentials\",\"username\":${quote(user)},\"password\":${quote(pass)}"
+    } else {
+        "\"response\":\"ProvideCredentials\",\"username\":\"\",\"password\":\"\""
+    }
+    let _ = c.post("Fetch.continueWithAuth", "{\"requestId\":${quote(rid)},\"authChallengeResponse\":{$reply}}")?
+}
+
+/// Splits `[scheme://][user:password@]host:port` into what Chrome is started with and the login.
+/// The login is not put on Chrome's command line, where other users could read it.
+fn split_proxy(s: str) -> Option<Map<str, str>> {
+    let cut = s.split("://")
+    if cut.len() > 2 { return .None }
+    let scheme = if cut.len() == 2 { cut[0].clone() } else { "http" }
+    if scheme != "http" && scheme != "https" && scheme != "socks4" && scheme != "socks5" { return .None }
+    let rest = cut[cut.len() - 1].clone()
+    let parts = rest.split("@")
+    let host = parts[parts.len() - 1].clone()
+    if host.ends_with("/") { host = host[0..host.len() - 1].clone() }
+    if host.is_empty() || host.contains(" ") || host.contains("/") { return .None }
+    let map: Map<str, str> = Map.new<str, str>()
+    let _ = map.insert("server", "$scheme://$host")
+    if parts.len() > 1 {
+        let login = rest[0..rest.len() - parts[parts.len() - 1].len() - 1].clone()
+        let user = login.split(":")[0].clone()
+        let pass = if login.len() > user.len() { login[user.len() + 1..login.len()].clone() } else { "" }
+        let _ = map.insert("user", plain(user))
+        let _ = map.insert("pass", plain(pass))
+    }
+    .Some(move map)
+}
+
+fn plain(s: str) -> str {
+    let out = ""
+    std.enc.push_percent_decode_lossy(mut out, s)
+    move out
+}
+
+/// Keeps `--insecure` and `--proxy` of an `open` for the pages after it. Only a new Chrome can get another proxy.
+fn keep_options(ask: Ask, dir: str, started: bool) needs { std.sys.Fs } fails { Fail } {
+    if ask.insecure { keep_note(dir, "insecure", "1")? }
+    if ask.proxy.is_empty() { return }
+    let map = split_proxy(ask.proxy) ?? Map.new<str, str>()
+    if !started && (load_str_map("$dir/proxy.json").get("server") ?? "") != (map.get("server") ?? "") {
+        fail Fail { msg: "Chrome is already open without that proxy; run orlok close first" }
+    }
+    save_str_map("$dir/proxy.json", map)?
+}

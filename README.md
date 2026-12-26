@@ -22,16 +22,100 @@ orlok close
 Chrome stays open between commands, so the page, the login and the form you were filling in are
 still there. Elements are found by the text a person would read, and clicks and typing go
 through Chrome's real input, not a script. Each command waits for the page to finish loading.
-Open shadow roots are searched too, by text and by `css=`; one selector can't cross from a page into
-a shadow root.
+Wherever text works, so do `role=button[name="Go"]`, `label=Email`, `placeholder=Search`,
+`testid=pay`, exact `text="Go"` or a pattern like `text=/^go$/i`, and `css=#save`. Add
+`--in "Order summary"` to look only inside one part of the page, such as a section or a table row.
+Open shadow roots and the selected iframe are searched too; one `css=` selector can't cross from
+a page into a shadow root.
 
 ## Commands
 
-- **Navigation & tabs:** `open` (`--profile DIR`), `attach PORT`, `back`, `forward`, `reload`, `tabs`, `tab N|new|close`, `frame SEL|top`
+- **Navigation & tabs:** `open` (`--profile DIR`), `attach PORT`, `back`, `forward`, `reload`, `resize WxH`, `tabs`, `tab N|new|close`, `frame SEL|top`
 - **Interaction:** `click` (`--follow` goes to the tab it opens), `dblclick`, `rightclick`, `hover`, `drag`, `drop` (`--path FILE`, `--data TYPE=VALUE`), `type` (`--append`; without a field it types into whatever has focus), `select`, `check`/`uncheck`, `upload`, `press` (supports chords like `Control+a`, `Shift+Tab`), `scroll`
 - **Keyboard & mouse:** `keydown`/`keyup KEY`, `mousemove X Y`, `mousedown`/`mouseup [left|right|middle]`, `mousewheel DX DY`, for canvas apps, games and maps
-- **Inspection & capture:** `see`, `url`, `title`, `text`, `html`, `wait` (`--gone`, `--url`, `--timeout`), `shot` (`--full`, `--scale`, `--el`), `pdf`, `downloads`, `console` (`error|warning|clear`), `network`, `eval`
-- **State, emulation & mocking:** `cookies`, `storage` (`--session`), `state save|load`, `header`, `emulate` (`dark|light|print|screen|offline|phone|geo|tz|ua`), `route` (mock/abort requests), `dialog`, `batch` (multi-step stdin over one connection), `close`
+- **Inspection & capture:** `see`, `url`, `title`, `text`, `html`, `wait` (`--gone`, `--url`, `--timeout`), `expect` (checks that retry, below), `shot` (`--full`, `--scale`, `--el`), `pdf`, `downloads`, `console` (`error|warning|clear`), `network`, `eval`, `trace start|stop FILE.html` (every command with its screenshot, console and network in one HTML file), `video start|stop FILE.webm|FILE.png` (record the page as a video)
+- **State, emulation & mocking:** `cookies` (`get|set|delete|clear`, `--domain`), `storage` (`get|set|delete|clear`, `--session`), `state save|load`, `header`, `emulate` (`dark|light|print|screen|offline|phone|geo|tz|ua|reduced-motion|forced-colors|contrast|locale|permissions|reset`), `route` (mock/abort requests), `script`, `clock`, `auth`, `dialog`, `batch` (multi-step stdin over one connection), `close`
+
+### Checks that wait
+
+`expect` retries until the check passes or `--timeout MS` runs out (default 10000, like `wait`). `--not` flips a check: it waits until the check stops holding. A failure prints what was expected and what was found, and exits 1.
+
+```sh
+orlok expect "Pay" visible
+orlok expect "css=.spinner" hidden --timeout 3000
+orlok expect css=#total text "Total: 12"
+orlok expect Email value ana@example.com
+orlok expect "css=.item" count 3
+orlok expect url "*/checkout/*"
+orlok expect title "Your cart"
+orlok expect shot baseline.png
+```
+
+- Element checks take the same locators as other commands, with `--in`, `--nth` and `--frame`. The checks are the words above: `visible`, `hidden`, `enabled`, `disabled`, `checked`, `unchecked`, `text VALUE` (a case-insensitive substring of the element's text, or a `/pattern/flags`), `value VALUE` (exact, or a pattern; for a `<select>`, the option's value or text counts) and `count N` (the best matches, visible or not; a `css=` selector counts every match).
+- `expect url|title PATTERN` checks the page itself. A pattern is a substring, a glob with `*` (URL only), or a `/pattern/flags`.
+- `expect shot FILE.png` captures the page (with `--shot`'s `--full`, `--scale` and `--el`) and compares every pixel with the saved PNG. On a mismatch it writes the differing pixels in red, the rest dark, to `FILE.diff.png` (or `--diff FILE`) and fails. Save a baseline once with `orlok shot FILE.png`. JPEG baselines are not compared: they are lossy.
+- For example, a failure looks like: `expected "css=#total" text to contain "Tax", found: "Total: 12"`.
+
+### Before the page loads
+
+These need an open browser (`orlok open about:blank` will do), apply to every later page and new
+tab, and last until `close`.
+
+```sh
+orlok script add "window.flags={beta:true}"  # or a FILE.js; runs before the page's own scripts
+orlok clock freeze 2030-01-31T09:00          # the date stands still; timers keep running
+orlok clock advance 30m                      # moves the date, and timers that are now due fire once
+orlok clock set 2030-01-31T09:00             # the date runs on from here; `clock reset` undoes it
+orlok auth ana made-up-password localhost:3000
+orlok open https://localhost:8443 --insecure
+orlok open example.com --proxy user:made-up-password@proxy.test:8080
+```
+
+- Each script runs inside a function: write `window.x = 1`, not `var x = 1`, to share a value.
+- `clock` changes `Date`, `setTimeout` and `setInterval`, not `performance.now()`, `Intl` defaults,
+  `Temporal` or workers.
+- `auth` answers any site that asks, unless you name one. Chrome remembers a login that worked:
+  to use another one on the same site, `close` first.
+- `--insecure` accepts self-signed certificates until `close`. It is off unless you ask for it.
+- `--proxy` is chosen when Chrome starts, and also carries requests to `localhost`. Write special
+  characters in the password as `%40`.
+- They don't reach frames from another site, or a window a page opens by itself until you switch
+  to it with `--follow` or `tab N` and reload.
+
+## JSON output and exit codes
+
+Every command accepts `--json`. It prints exactly one JSON object on stdout and nothing on
+stderr, so scripts never parse the text output:
+
+```sh
+$ orlok click Save --json
+{"ok":true,"command":"click","exit":0,"result":{"text":"clicked Save  (https://shop.test/cart)"},"notes":[]}
+$ orlok click Missing --json; echo $?
+{"ok":false,"command":"click","exit":1,"error":{"message":"can't find \"Missing\" on the page; run: orlok see"},"notes":[]}
+1
+```
+
+- `ok` and `exit` say whether the command worked; `command` is the command word.
+- `result.text` is what the command prints without `--json`, minus its trailing newline
+  (`""` when it prints nothing, like `close`). Multi-line output keeps its newlines.
+- `error.message` is the usual `orlok: ...` error without the prefix. When a command printed
+  something before failing (a click whose `--shot` then fails), that text is in `error.text`.
+- `notes` holds the other stderr lines of the run: page errors and hints such as several
+  elements matching one text.
+
+Exit codes are the same with and without `--json`:
+
+| Code | Meaning |
+|---|---|
+| 0 | The command worked. |
+| 1 | The command failed: not found, timed out, a Chrome or page error, or an invalid option value. |
+| 2 | Usage error: no command, an unknown command, or the wrong number of arguments. Without `--json` this prints the usage text; with `--json` it is the `error.message`. |
+
+`batch --json` prints one object for the whole batch: `result.text` is the combined output,
+and a failing line stops the batch with that line's error in `error.message`.
+
+Typed per-command results (elements for `see`, entries for `network`, file paths for
+screenshots) are follow-ups; the envelope, field names and exit codes above stay as they are.
 
 ## Your own Chrome, or a kept login
 
@@ -65,7 +149,7 @@ orlok open example.com --profile ./shop-login
 
 ## Install
 
-You need [`chrome-headless-shell`](https://googlechromelabs.github.io/chrome-for-testing/).
+You need [`chrome-headless-shell`](https://googlechromelabs.github.io/chrome-for-testing/) or a current Google Chrome; set `ORLOK_CHROME` to choose which one Orlok drives.
 
 **Homebrew (macOS Apple silicon, Linux x86_64):**
 
@@ -108,10 +192,17 @@ median of 9 runs):
 | `orlok shot` (PNG) | **54–71 ms** |
 | `orlok open --shot` (PNG) | **86–117 ms** |
 | `orlok batch` (5 commands, 1 connection) | **31.8 ms** |
+| `orlok expect TEXT visible` | **5.4 ms** |
+| `orlok expect shot` (identical PNG) | **137 ms** |
 
 ## Good to know
 
-- `--phone` sets the viewport to 360x740 with touch emulation and the user agent of Safari on iOS 26.
+- `--phone` is a 360x740 screen with 3 pixels per point, touch, mobile layout and the user agent of Safari on iOS 26.
+  `--device "iPhone 15"` emulates a real one: iPhone SE, 15, 15 Pro Max and 17, Pixel 8, Galaxy S24, iPad Mini and
+  iPad Air, at the size of their full screen. Either lasts until `orlok emulate reset`, which also brings back the
+  size from before.
+- Screenshots have the pixel density of the emulated device. `--scale 1` makes them smaller.
+- `orlok emulate permissions geolocation,camera=denied` answers permission prompts ahead of time.
 - Chrome closes by itself after 15 minutes without a command, and its cookies go with it. Files it
   downloaded stay until the next `open`. Set `ORLOK_IDLE` to other minutes, or to 0 to keep it open.
   A `--headed` window is never closed for you. After `attach`, only the session ends.
@@ -121,6 +212,11 @@ median of 9 runs):
 - For elements with `draggable=true`, use `drag`: Chrome stops sending mouse events once such a drag starts.
 - `state load` fills localStorage for every site in the file right away, so you can run it before
   opening any of them. `state save` writes every site visited since Chrome started.
+- `cookies set NAME VALUE [URL_OR_DOMAIN]` takes `--http-only`, `--secure`, `--same-site Strict|Lax|None`
+  and `--expires` with a Unix time in seconds (Chrome keeps cookies for 400 days at most). Without an
+  address, the cookie is for the open page.
+- `--domain example.com` limits `cookies`, `cookies get`, `cookies delete` and `cookies clear` to that
+  domain and its subdomains. Without it, `cookies delete NAME` deletes that cookie on every site.
 - An element that is moving is pressed once it stops, or after 5 seconds if it never does.
 - A click that opens a tab prints its number and address. You stay on the old tab unless you add
   `--follow`. Numbers can change when tabs open or close, so check `orlok tabs` before using an old one.
@@ -129,10 +225,9 @@ median of 9 runs):
 - Page errors are printed if they happen while a command runs, and console/network activity can be
   inspected with `orlok console` and `orlok network`. Both show failed requests with their address.
 - While Chrome is open, other programs on your computer can control it, as with any browser in
-  remote debugging mode. `close` quits it and deletes its cookies by default.
+  remote debugging mode. `close` quits it and deletes its cookies.
   After `attach` it only disconnects. With `--profile` it keeps the folder.
-- Every pull request is tested with `chrome-headless-shell` on Linux (x86_64) and macOS (Apple silicon).
-  Current versions of Google Chrome start but can't open pages yet.
+- Every pull request is tested with `chrome-headless-shell` on Linux (x86_64) and macOS (Apple silicon), and with Google Chrome on Linux.
 
 ## License
 
