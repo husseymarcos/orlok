@@ -11,8 +11,8 @@
 
 ```sh
 orlok open localhost:3000/login --phone
-orlok see                                # headings, buttons, links and fields on screen
-orlok type Email ana@example.com
+orlok see                                # headings, buttons, links, fields and text, each with a ref like e5
+orlok type e7 ana@example.com            # the ref works wherever text does
 orlok press Enter
 orlok click "Add product" --shot sheet.png
 orlok state save auth.json               # Playwright-compatible storageState
@@ -22,18 +22,23 @@ orlok close
 Chrome stays open between commands, so the page, the login and the form you were filling in are
 still there. Elements are found by the text a person would read, and clicks and typing go
 through Chrome's real input, not a script. Each command waits for the page to finish loading.
+`see` gives every line a short reference (`e5`) that all commands accept, so two buttons called
+"Go" stay apart without `--nth`; a reference whose element has left the page fails as stale
+instead of pressing whatever replaced it. `see --find TEXT` prints only the lines matching TEXT,
+with a line of context around each.
 Wherever text works, so do `role=button[name="Go"]`, `label=Email`, `placeholder=Search`,
 `testid=pay`, exact `text="Go"` or a pattern like `text=/^go$/i`, and `css=#save`. Add
 `--in "Order summary"` to look only inside one part of the page, such as a section or a table row.
 Open shadow roots and the selected iframe are searched too; one `css=` selector can't cross from
-a page into a shadow root.
+a page into a shadow root. `see` also lists the contents of iframes from this site (indented; use
+`frame` for one from another site) and the page's plain text.
 
 ## Commands
 
 - **Navigation & tabs:** `open` (`--profile DIR`), `attach PORT`, `back`, `forward`, `reload`, `resize WxH`, `tabs`, `tab N|new|close`, `frame SEL|top`
 - **Interaction:** `click` (`--follow` goes to the tab it opens), `dblclick`, `rightclick`, `hover`, `drag`, `drop` (`--path FILE`, `--data TYPE=VALUE`), `type` (`--append`; without a field it types into whatever has focus), `select`, `check`/`uncheck`, `upload`, `press` (supports chords like `Control+a`, `Shift+Tab`), `scroll`
 - **Keyboard & mouse:** `keydown`/`keyup KEY`, `mousemove X Y`, `mousedown`/`mouseup [left|right|middle]`, `mousewheel DX DY`, for canvas apps, games and maps
-- **Inspection & capture:** `see`, `url`, `title`, `text`, `html`, `wait` (`--gone`, `--url`, `--timeout`), `expect` (checks that retry, below), `shot` (`--full`, `--scale`, `--el`), `pdf`, `downloads`, `console` (`error|warning|clear`), `network`, `eval`, `trace start|stop FILE.html` (every command with its screenshot, console and network in one HTML file), `video start|stop FILE.webm|FILE.png` (record the page as a video)
+- **Inspection & capture:** `see` (`--find TEXT` filters it), `url`, `title`, `text`, `html`, `wait` (`--gone`, `--url`, `--timeout`), `expect` (checks that retry, below), `shot` (`--full`, `--scale`, `--el`), `pdf`, `downloads`, `console` (`error|warning|clear`), `network`, `eval`, `trace start|stop FILE.html` (every command with its screenshot, console and network in one HTML file), `video start|stop FILE.webm|FILE.png` (record the page as a video)
 - **State, emulation & mocking:** `cookies` (`get|set|delete|clear`, `--domain`), `storage` (`get|set|delete|clear`, `--session`), `state save|load`, `header`, `emulate` (`dark|light|print|screen|offline|phone|geo|tz|ua|reduced-motion|forced-colors|contrast|locale|permissions|reset`), `route` (mock/abort requests), `script`, `clock`, `auth`, `dialog`, `batch` (multi-step stdin over one connection), `close`
 
 ### Checks that wait

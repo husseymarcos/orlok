@@ -66,10 +66,17 @@ fn Chrome.mouse(mut c: Chrome, kind: str, x: f64, y: f64, button: str, clicks: u
     c.act("Input.dispatchMouseEvent", "{\"x\":$x,\"y\":$y,\"type\":\"$kind\",\"button\":\"$named\",\"buttons\":${c.held.buttons},\"clickCount\":$clicks,\"modifiers\":${c.held.mods()}}")?
 }
 
+/// Where to press `hit`, in the top page: inside a selected iframe the local point plus the frame's
+/// offset; from the top, the top-page point `find` worked out, for an element `see` listed in an iframe.
+fn Chrome.at(c: Chrome, hit: std.json.Value) -> (f64, f64) {
+    if c.context_id > 0 { return (num_of(hit, "x") + c.frame_x, num_of(hit, "y") + c.frame_y) }
+    if dig(hit, "tx").as_f64() is .Some(tx) { return (tx, num_of(hit, "ty")) }
+    (num_of(hit, "x"), num_of(hit, "y"))
+}
+
 /// Moves to a point and clicks there `times` times.
 fn Chrome.clicks(mut c: Chrome, hit: std.json.Value, button: str, times: u64) needs { std.sys.Net, std.sys.Random } fails { Fail } {
-    let x = num_of(hit, "x") + c.frame_x
-    let y = num_of(hit, "y") + c.frame_y
+    let (x, y) = c.at(hit)
     c.mouse("mouseMoved", x, y, "", 0)?
     for n in 1..times + 1 {
         c.mouse("mousePressed", x, y, button, n)?

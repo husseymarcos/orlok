@@ -1,7 +1,8 @@
 namespace orlok
 
 fn hover_at_async(mut c: Chrome, hit: std.json.Value) needs { std.sys.Net, std.sys.Random } fails { Fail } {
-    c.mouse("mouseMoved", num_of(hit, "x") + c.frame_x, num_of(hit, "y") + c.frame_y, "", 0)?
+    let (x, y) = c.at(hit)
+    c.mouse("mouseMoved", x, y, "", 0)?
 }
 
 /// Remembers in `window.__orlok_drag` whether the page starts a drag and takes a drop.
@@ -18,10 +19,8 @@ fn drag_between(mut c: Chrome, src: std.json.Value, dst: std.json.Value) needs {
 }
 
 fn drag_mouse(mut c: Chrome, src: std.json.Value, dst: std.json.Value) needs { Wire } fails { Fail } {
-    let x1 = num_of(src, "x") + c.frame_x
-    let y1 = num_of(src, "y") + c.frame_y
-    let x2 = num_of(dst, "x") + c.frame_x
-    let y2 = num_of(dst, "y") + c.frame_y
+    let (x1, y1) = c.at(src)
+    let (x2, y2) = c.at(dst)
     let ids: Vec<u64> = [
         c.post("Input.dispatchMouseEvent", "{\"x\":$x1,\"y\":$y1,\"type\":\"mouseMoved\"}")?,
         c.post("Input.dispatchMouseEvent", "{\"x\":$x1,\"y\":$y1,\"type\":\"mousePressed\",\"button\":\"left\",\"clickCount\":1,\"buttons\":1}")?,
@@ -88,8 +87,7 @@ fn do_drop(mut c: Chrome, target: str, paths: Vec<str>, data: Vec<str>, nth: u64
     }
     let hit = find(mut c, target, false, "", nth, false)?
     let name = text_of(hit, "name")
-    let x = num_of(hit, "x") + c.frame_x
-    let y = num_of(hit, "y") + c.frame_y
+    let (x, y) = c.at(hit)
     let _ = c.eval(DRAG_WATCH)?
     if !drop_data(mut c, "{\"items\":[$items],\"files\":[$files],\"dragOperationsMask\":1}", x, y, x, y)? {
         fail Fail { msg: "$name did not accept the drop" }
@@ -140,7 +138,7 @@ fn do_select(mut c: Chrome, field: str, option: str, nth: u64) needs { World } f
 
 fn do_upload(mut c: Chrome, field: str, files_arg: str, nth: u64) needs { World } fails { Fail } {
     let js = "(q,nth,part)=>{${EYES}${SEEK}const hits=seek(q,'file',part),el=nth?hits[nth-1]:hits[0];if(!el)return null;window.__orlok_up=el;return names(el)[0]||el.name||'file'}"
-    let found = c.eval("($js)(${quote(field)},$nth,${quote(c.part)})")?
+    let found = try { c.eval("($js)(${quote(field)},$nth,${quote(c.part)})")? } catch { Fail { msg } => fail Fail { msg: stale_msg(msg, field) } }
     if found is std.json.Value.Null { fail Fail { msg: "can't find file input \"$field\"" } }
     let name = found.as_str() ?? "file"
     let paths: Vec<str> = []

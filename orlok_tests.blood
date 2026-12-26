@@ -31,6 +31,11 @@ test "options" {
     assert parse(["open", "x", "--phone", "--size", "400x700"])?.size == "400x700"
     assert parse(["click", "Terms", "--follow"])?.follow
     assert parse(["click", "Pay", "--in", "Order summary"])?.part == "Order summary"
+    assert parse(["see", "--find", "Go"])?.find == "Go"
+    assert filter_see("u\nt\ne1 # A\ne2 [button] Go\ne3 [text] Mid\ne4 [button] Go again\ne5 [field] Mail", "go") == "e1 # A\ne2 [button] Go\ne3 [text] Mid\ne4 [button] Go again\ne5 [field] Mail"
+    assert filter_see("u\nt\ne1 # A\ne2 [button] Go\ne3 [text] Mid\ne4 [button] Nope\ne5 [field] Mail", "MAIL") == "e4 [button] Nope\ne5 [field] Mail"
+    assert filter_see("u\nt\ne1 # A", "zzz") == "(no matches)"
+    assert ascii_lower("Go Éx") == "go Éx"
     provide { std.sys.Host } {
         assert absolutize_args(["upload", "--in", "Form", "Photo", "/a.png"])[4] == "/a.png"
     }
@@ -39,7 +44,7 @@ test "options" {
 }
 
 test "bad options are refused" {
-    let all: Vec<Vec<str>> = [["--size", "9"], ["--scale", "4"], ["--nth", "0"], ["--name", "../x"], ["--nope", ""], ["--same-site", "maybe"], ["--expires", "soon"], ["--domain", "."], ["--device", "nokia"], ["see", "--shot"], ["url", "--json=1"], ["open", "a.b", "--profile", ""], ["--share", "../x"]]
+    let all: Vec<Vec<str>> = [["--size", "9"], ["--scale", "4"], ["--nth", "0"], ["--name", "../x"], ["--nope", ""], ["--same-site", "maybe"], ["--expires", "soon"], ["--domain", "."], ["--device", "nokia"], ["see", "--shot"], ["url", "--json=1"], ["open", "a.b", "--profile", ""], ["--share", "../x"], ["see", "--find"], ["click", "Go", "--find", "Go"]]
     for bad in all {
         assert (try parse(bad)).is_err()
     }
@@ -442,7 +447,7 @@ test "browser: elements in open shadow roots are found and used" {
             std.sys.Clock.sleep(std.time.millis(30))
         }
         std.r#test.TempDir.close(move tmp)?
-        assert got? == "# Light\n[button] Outer\n[field] Mail\n[button] Nested\n[field] Avatar\n[button] Save draft\n--\nouter,nested,nested,saved a@b.c page.html\n--\nLight Outer Mail Deep para NestedAvatar Save draftChart\n--\n(only the dialog on top)\n# Sure?\n[button] Slotted"
+        assert got? == "e1 # Light\ne2 [button] Outer\ne3 [field] Mail\ne4 [text] Deep para\ne5 [button] Nested\ne6 [field] Avatar\ne7 [text] Save\ne8 [button] Save draft\ne9 [text] Chart\n--\nouter,nested,nested,saved a@b.c page.html\n--\nLight Outer Mail Deep para NestedAvatar Save draftChart\n--\n(only the dialog on top)\ne1 ## Sure?\ne2 [button] Slotted"
     }
 }
 
@@ -1710,6 +1715,114 @@ test "browser: elements are found by role, label, placeholder, test id, exact te
             let words = std.text.join(cases[i].0, " ")
             std.r#test.assert_msg(ok, "$words: ${all[i]}")
         }
+    }
+}
+
+/// The reference `eN` of the `n`th `see` line containing `needle`, or "" when there is none.
+fn ref_for_nth(look: str, needle: str, n: u64) -> str {
+    let seen = 0u64
+    for line in look.split("\n") {
+        if line.contains(needle) {
+            seen = seen + 1
+            if seen == n { return line.trim().split(" ")[0].clone() }
+        }
+    }
+    ""
+}
+
+/// A shop page for references: two buttons called Go, a paragraph, fields, an image and an iframe.
+const REFERRED: str = r##"<h1>Shop</h1><h4>Details</h4><p>2 items</p><div>Ships today</div>
+<button id=first>Go</button><button id=second>Go</button>
+<label>Email <input id=mail></label><label>Agree <input type=checkbox id=agree></label>
+<svg width=20 height=20><title>Tip</title></svg><img alt="Red shoe" width=20 height=20 src="data:,">
+<div style="height:900px"></div><button id=low>Low</button>
+<iframe name=f width=300 height=150 srcdoc="<h2>Inner</h2><p>Inner text</p><button onclick='parent.pushFrame()'>Pay</button>"></iframe>
+<script>window.log=[];window.pushFrame=()=>log.push("frame");
+addEventListener("click",e=>{const t=e.composedPath()[0];if(t.id)log.push(t.id)},true)</script>"##
+
+/// Runs the reference steps on `REFERRED` and gives the `see` lines plus what each step did or said.
+fn refs_walk(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
+    try { std.sys.write_text("$dir/page.html", REFERRED)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
+    let _ = open(mut c, "$dir/page.html", "", [], dir)?
+    let code = "(()=>{$EYES$LOOK})()"
+    let look = c.eval(code)?.as_str() ?? ""
+    let out: Vec<str> = []
+    out.push(move look.clone())
+    let second_go = ref_for_nth(look, "[button] Go", 2)
+    let steps: Vec<Vec<str>> = [
+        ["click", second_go.clone()],
+        ["type", ref_for_nth(look, "[field] Email", 1), "a@b.c"],
+        ["check", ref_for_nth(look, "[check] Agree", 1)],
+        ["wait", ref_for_nth(look, "[button] Go", 1)],
+        ["scroll", ref_for_nth(look, "[button] Low", 1)],
+        ["click", ref_for_nth(look, "[button] Pay", 1)],
+    ]
+    for words in steps {
+        c.notes = []
+        try {
+            act_attached(mut c, parse(words)?, "1280x800", dir)?
+        } catch { Fail { msg } => out.push(move msg) }
+    }
+    out.push(c.eval_top("[...log,mail.value,agree.checked,scrollY>0].join()")?.as_str() ?? "")
+    // Reading by reference, and a reference reused inside its own frame.
+    let first_go = ref_for_nth(look, "[button] Go", 1)
+    let para = ref_for_nth(look, "[text] 2 items", 1)
+    try {
+        read_dom(mut c, para, false)?
+        read_dom(mut c, first_go.clone(), true)?
+    } catch { Fail { msg } => out.push(move msg) }
+    act_attached(mut c, parse(["frame", ref_for_nth(look, "[iframe]", 1)])?, "1280x800", dir)?
+    let inner = c.eval(code)?.as_str() ?? ""
+    out.push(move inner.clone())
+    act_attached(mut c, parse(["click", ref_for_nth(inner, "[button] Pay", 1)])?, "1280x800", dir)?
+    act_attached(mut c, parse(["frame", "top"])?, "1280x800", dir)?
+    out.push(c.eval_top("log.join()")?.as_str() ?? "")
+    // Stale once the element is removed, once it is replaced by a lookalike, and once it never existed.
+    let _ = c.eval_top("document.querySelector('#second').remove();0")?
+    try {
+        act_attached(mut c, parse(["click", second_go.clone()])?, "1280x800", dir)?
+        out.push("removed second_go clicked")
+    } catch { Fail { msg } => out.push(move msg) }
+    let _ = c.eval_top("(()=>{const b=document.querySelector('#first');const n=b.cloneNode(true);n.id='clone';b.replaceWith(n);return 0})()")?
+    try {
+        act_attached(mut c, parse(["click", first_go.clone()])?, "1280x800", dir)?
+        out.push("replaced first_go clicked")
+    } catch { Fail { msg } => out.push(move msg) }
+    try {
+        act_attached(mut c, parse(["click", "e999"])?, "1280x800", dir)?
+        out.push("e999 clicked")
+    } catch { Fail { msg } => out.push(move msg) }
+    out.push(c.eval_top("log.join()")?.as_str() ?? "")
+    std.text.join(out, "\n--\n")
+}
+
+@tag("browser")
+test "browser: see references work everywhere, list iframes and text, and go stale" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let dir = "$root/b"
+        let got = try {
+            let c = start(bin, dir)?
+            defer Chrome.hang_up(move c)
+            let got = try refs_walk(mut c, dir)
+            let _ = try c.call("Browser.close", "{}")
+            got?
+        }
+        for _ in 0..100 {
+            if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
+            std.sys.Clock.sleep(std.time.millis(30))
+        }
+        std.r#test.TempDir.close(move tmp)?
+        let all = got?
+        for want in ["#### Details", "[text] 2 items", "[text] Ships today", "[img] Red shoe", "[iframe] f", "## Inner", "[button] Pay", "second,agree,frame,a@b.c,true,true", "stale reference"] {
+            std.r#test.assert_msg(all.contains(want), "missing $want in:\n$all")
+        }
+        std.r#test.assert_msg(!all.contains("removed second_go clicked"), "removed element was clicked:\n$all")
+        std.r#test.assert_msg(!all.contains("replaced first_go clicked"), "replaced element was clicked:\n$all")
+        std.r#test.assert_msg(!all.contains("e999 clicked"), "unknown reference clicked:\n$all")
+        std.r#test.assert_msg(!all.contains(",clone"), "the lookalike was clicked:\n$all")
     }
 }
 

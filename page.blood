@@ -498,8 +498,9 @@ fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails {
         let src = find(mut c, arg, false, "", ask.nth, false)?
         let dst = find(mut c, ask.words[2], false, "", 0, false)?
         drag_between(mut c, src, dst)?
-        c.held.x = num_of(dst, "x") + c.frame_x
-        c.held.y = num_of(dst, "y") + c.frame_y
+        let (dx, dy) = c.at(dst)
+        c.held.x = dx
+        c.held.y = dy
         if need_paint { c.settle()? } else { c.settle_fast()? }
         say("dragged ${text_of(src, "name")} -> ${text_of(dst, "name")}")
     } else if cmd == "drop" {
@@ -557,7 +558,7 @@ fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails {
             "(()=>{$EYES return location.href+\"\\n\"+document.title+\"\\n\"+(()=>{$LOOK})()})()"
         }
         let out = c.eval(code)?.as_str() ?? ""
-        say(out)
+        say(if ask.find.is_empty() { move out } else { filter_see(out, ask.find) })
     } else if cmd == "url" {
         say(c.eval("location.href")?.as_str() ?? "")
     } else if cmd == "title" {
@@ -611,7 +612,7 @@ fn read_dom(mut c: Chrome, target: str, want_html: bool) needs { World } fails {
         return
     }
     let js = "(()=>{${EYES}${SEEK}const el=seek(${quote(target)},'read',${quote(c.part)})[0];return el?$get:null})()"
-    let v = c.eval(js)?
+    let v = try { c.eval(js)? } catch { Fail { msg } => fail Fail { msg: stale_msg(msg, target) } }
     if v is std.json.Value.Null { fail Fail { msg: "can't find ${c.named(target)} on the page" } }
     say(v.as_str() ?? "")
 }
@@ -682,6 +683,16 @@ fn Chrome.named(c: Chrome, q: str) -> str {
     if c.part.is_empty() { "\"$q\"" } else { "\"$q\" in \"${c.part}\"" }
 }
 
+/// A page-side stale-reference halt, worded for the person reading it; anything else passes through.
+fn stale_msg(msg: str, q: str) -> str {
+    if msg.contains("stale reference") { "stale reference $q; run: orlok see" } else { msg.clone() }
+}
+
+fn eval_find(mut c: Chrome, code: str, q: str) -> std.json.Value needs { Wire } fails { Fail } {
+    let r = try { c.eval(code)? } catch { Fail { msg } => fail Fail { msg: stale_msg(msg, q) } }
+    move r
+}
+
 fn find(mut c: Chrome, q: str, typing: bool, val: str, nth: u64, append: bool) -> std.json.Value needs { World } fails { Fail } {
     let code = if c.warm && c.context_id == 0 {
         "__orlok_kit.find(${quote(q)},$typing,${quote(val)},$nth,$append,${quote(c.part)})"
@@ -689,11 +700,11 @@ fn find(mut c: Chrome, q: str, typing: bool, val: str, nth: u64, append: bool) -
         "(async(q,typing,val,nth,append,part)=>{$EYES$SEEK$STILL$FIND})(${quote(q)},$typing,${quote(val)},$nth,$append,${quote(c.part)})"
     }
     let until = std.sys.Clock.now() + PATIENCE / 2
-    let r = c.eval(code)?
+    let r = eval_find(mut c, code, q)?
     let nap = 5u64
     while (num_of(r, "x") == 0.0 || (dig(r, "off").as_bool() ?? false)) && std.sys.Clock.now() < until {
         nap = rest(nap)
-        r = c.eval(code)?
+        r = eval_find(mut c, code, q)?
     }
     let n = num_of(r, "found").to_u64()
     let over = text_of(r, "covered")
@@ -749,10 +760,12 @@ fn wait_for(mut c: Chrome, text: str, gone: bool, url_wait: bool, timeout_ms: u6
         return
     }
     // Plain text can run across elements, so it is looked up in the text of the page or of the part.
-    let code = "((q,part)=>{${EYES}${SEEK}if(/^(css|role|testid|label|placeholder|text)=/.test(q))return!!seek(q,'wait',part).length;return(part?parts(part):[document.body]).some(e=>low(words(e)).includes(low(q)))})(${quote(text)},${quote(c.part)})"
+    // A reference from `see` is looked up as itself.
+    let code = "((q,part)=>{${EYES}${SEEK}if(/^e\\d+$/.test(q)||/^(css|role|testid|label|placeholder|text)=/.test(q))return!!seek(q,'wait',part).length;return(part?parts(part):[document.body]).some(e=>low(words(e)).includes(low(q)))})(${quote(text)},${quote(c.part)})"
     let nap = 5u64
     while true {
-        let present = c.eval(code)?.as_bool() ?? false
+        let present = false
+        try { present = c.eval(code)?.as_bool() ?? false } catch { Fail { msg } => fail Fail { msg: stale_msg(msg, text) } }
         if (gone && !present) || (!gone && present) { break }
         if std.sys.Clock.now() >= until {
             let verb = if gone { "never disappeared" } else { "never appeared" }
@@ -761,6 +774,39 @@ fn wait_for(mut c: Chrome, text: str, gone: bool, url_wait: bool, timeout_ms: u6
         nap = rest(nap)
     }
     c.settle()?
+}
+
+/// `s` with ASCII capitals lowered; other characters stay as they are.
+fn ascii_lower(s: str) -> str {
+    let out = ""
+    for ch in s.chars() {
+        if ch >= 65 && ch <= 90 { out = "$out${std.text.from_scalar(ch + 32)}" } else { out = "$out${std.text.from_scalar(ch)}" }
+    }
+    move out
+}
+
+/// The entry lines of `see` output matching `find` (case-insensitive), each with the line before and
+/// after it; the URL and title lines go. `(no matches)` when nothing matches.
+fn filter_see(out: str, find: str) -> str {
+    let lines = out.split("\n")
+    if lines.len() <= 2 { return "(no matches)" }
+    let want = ascii_lower(find)
+    let keep: Set<u64> = Set.new<u64>()
+    for i in 2..lines.len() {
+        if lines[i].contains(find) || ascii_lower(lines[i]).contains(want) {
+            let _ = keep.insert(i)
+            if i > 2 { let _ = keep.insert(i - 1) }
+            if i + 1 < lines.len() { let _ = keep.insert(i + 1) }
+        }
+    }
+    let shown = ""
+    for i in 2..lines.len() {
+        if keep.contains(i) {
+            if !shown.is_empty() { shown = "$shown\n" }
+            shown = "$shown${lines[i]}"
+        }
+    }
+    if shown.is_empty() { "(no matches)" } else { move shown }
 }
 
 /// Width and height in pixels, read from the header of a PNG or JPEG.
@@ -790,7 +836,8 @@ fn grab(mut c: Chrome, jpg: bool, full: bool, scale: u64, el: str) -> Vec<u8> ne
         let px = num_of(m, "cssLayoutViewport.pageX")
         let py = num_of(m, "cssLayoutViewport.pageY")
         let (x, y, w, h) = if !el.is_empty() {
-            (num_of(hit, "rx") + c.frame_x + px, num_of(hit, "ry") + c.frame_y + py, num_of(hit, "rw"), num_of(hit, "rh"))
+            let (hx, hy) = if c.context_id > 0 { (num_of(hit, "rx") + c.frame_x, num_of(hit, "ry") + c.frame_y) } else if dig(hit, "trx").as_f64() is .Some(_) { (num_of(hit, "trx"), num_of(hit, "try")) } else { (num_of(hit, "rx"), num_of(hit, "ry")) }
+            (hx + px, hy + py, num_of(hit, "rw"), num_of(hit, "rh"))
         } else if full {
             (0.0f64, 0.0f64, num_of(m, "cssContentSize.width"), num_of(m, "cssContentSize.height"))
         } else {
