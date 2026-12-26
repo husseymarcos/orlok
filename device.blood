@@ -57,13 +57,43 @@ fn use_device(mut c: Chrome, dir: str, name: str, size: str) needs { World } fai
     apply_emulation(mut c, dir)?
 }
 
+/// Whether tabs share a window with a toolbar, as in Google Chrome. In chrome-headless-shell each tab
+/// is a window of its own, exactly as big as its page.
+fn windowed(mut c: Chrome) -> bool needs { Wire } fails { Fail } {
+    !text_of(c.call("Browser.getVersion", "{}")?, "product").starts_with("HeadlessChrome")
+}
+
+/// Makes the page in tab `id` `w` by `h`, whatever its window adds around it.
+fn fit(mut c: Chrome, id: str, w: u64, h: u64) needs { Wire } fails { Fail } {
+    let win = num_of(c.call("Browser.getWindowForTarget", "{\"targetId\":${quote(id)}}")?, "windowId").to_u64()
+    if windowed(mut c)? {
+        let _ = c.call("Browser.setContentsSize", "{\"windowId\":$win,\"width\":$w,\"height\":$h}")?
+    } else {
+        let _ = c.call("Browser.setWindowBounds", "{\"windowId\":$win,\"bounds\":{\"width\":$w,\"height\":$h}}")?
+    }
+}
+
+/// Opens an empty tab whose page has that size, and gives its target ID.
+fn create_tab(mut c: Chrome, w: u64, h: u64) -> str needs { Wire } fails { Fail } {
+    // Chrome only takes a size for new windows.
+    let own = !windowed(mut c)?
+    let size = if own { ",\"width\":$w,\"height\":$h" } else { "" }
+    let id = text_of(c.call("Target.createTarget", "{\"url\":\"about:blank\"$size}")?, "targetId")
+    if !own { fit(mut c, id, w, h)? }
+    move id
+}
+
+/// Shows the tab of `c` again after the page opened another one over it: Chrome doesn't draw covered tabs.
+fn to_front(mut c: Chrome) needs { Wire } fails { Fail } {
+    if windowed(mut c)? { let _ = c.call("Page.bringToFront", "{}")? }
+}
+
 /// Resizes the window itself, so the size outlives this connection.
 fn resize(mut c: Chrome, dir: str, size: str) needs { World } fails { Fail } {
     let .Some((w, h)) = parse_size(size) else { fail Fail { msg: "$size is not a size; try 390x844" } }
     let had = open_tab(dir)
     if had.len() != 2 { fail Fail { msg: NOTHING_OPEN } }
-    let win = num_of(c.call("Browser.getWindowForTarget", "{\"targetId\":${quote(had[0])}}")?, "windowId").to_u64()
-    let _ = c.call("Browser.setWindowBounds", "{\"windowId\":$win,\"bounds\":{\"width\":$w,\"height\":$h}}")?
+    fit(mut c, had[0], w, h)?
     save_size(dir, had[0], size)?
     apply_screen(mut c, dir, load_str_map("$dir/emulate.json"))?
 }

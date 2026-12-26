@@ -59,6 +59,7 @@ fn tell_opened(mut c: Chrome, aloud: bool) needs { World } fails { Fail } {
             if aloud { say(line) } else { c.notes.push(move line) }
         }
     }
+    to_front(mut c)?
 }
 
 /// Moves `c`, and the commands after this one, to the last tab the page opened.
@@ -111,8 +112,7 @@ fn handle_tab(mut c: Chrome, ask: Ask, dir: str, had: Vec<str>) needs { World } 
     let dim = if !ask.size.is_empty() { ask.size.clone() } else if had.len() == 2 { had[1].clone() } else { "1280x800" }
     if sub == "new" {
         let (w, h) = parse_size(dim) ?? (1280, 800)
-        let r = c.call("Target.createTarget", "{\"url\":\"about:blank\",\"width\":$w,\"height\":$h}")?
-        let id = text_of(r, "targetId")
+        let id = create_tab(mut c, w, h)?
         save_tab(dir, id, dim)?
         attach(mut c, id)?
         apply_emulation(mut c, dir)?
@@ -146,6 +146,7 @@ fn handle_tab(mut c: Chrome, ask: Ask, dir: str, had: Vec<str>) needs { World } 
                 }
             }
             if !next.is_empty() {
+                let _ = try c.call("Target.activateTarget", "{\"targetId\":${quote(next)}}")
                 save_tab(dir, next, dim)?
             } else {
                 let _ = try std.sys.Fs.remove("$dir/tab")

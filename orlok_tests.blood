@@ -790,6 +790,40 @@ test "browser: a followed tab keeps the device and its size, and reset still und
     }
 }
 
+/// Opens a page, shoots it, resizes and shoots again. Gives both screenshot sizes.
+fn shot_sizes(bin: str, dir: str) -> (u64, u64, u64, u64) needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    try { std.sys.write_text("$dir/page.html", "<h1>Hi</h1>")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
+    let _ = open(mut c, "$dir/page.html", "", [], dir)?
+    act_attached(mut c, parse(["shot", "$dir/a.png"])?, "", dir)?
+    let a = try { std.sys.Fs.read("$dir/a.png")? } catch { std.sys.IoError { .. } => fail Fail { msg: "no screenshot" } }
+    act_attached(mut c, parse(["resize", "900x700"])?, "", dir)?
+    act_attached(mut c, parse(["shot", "$dir/b.png"])?, "", dir)?
+    let b = try { std.sys.Fs.read("$dir/b.png")? } catch { std.sys.IoError { .. } => fail Fail { msg: "no screenshot" } }
+    let _ = try c.call("Browser.close", "{}")
+    let (w, h) = image_size(a) ?? (0, 0)
+    let (w2, h2) = image_size(b) ?? (0, 0)
+    (w, h, w2, h2)
+}
+
+@tag("browser")
+test "browser: the page and its screenshot have the requested size" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let dir = "$root/b"
+        let got = try shot_sizes(bin, dir)
+        sweep(move tmp, "$root/b")?
+        let (w, h, w2, h2) = got?
+        assert w == 1280
+        assert h == 800
+        assert w2 == 900
+        assert h2 == 700
+    }
+}
+
 test "the site of an address" {
     assert origin_of("http://localhost:3000/a?b=http://c.d/") == "http://localhost:3000"
     assert origin_of("https://me:pw@a.b/") == "https://a.b"
@@ -914,6 +948,12 @@ test "proxy addresses, lengths of time and options that prepare a page" {
 
 /// Forgets a test's browser folder; Chrome may still be writing its last files.
 fn sweep(move tmp: std.r#test.TempDir, dir: str) needs { World } fails { std.sys.IoError } {
+    // Chrome writes its last files while quitting, and would bring the folder back (see shut).
+    let pid = pid_of(dir)
+    let until = std.sys.Clock.now() + PATIENCE
+    while running(pid) && std.sys.Clock.now() < until {
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
     for _ in 0..100 {
         if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
         std.sys.Clock.sleep(std.time.millis(30))
