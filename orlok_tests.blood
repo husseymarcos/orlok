@@ -1573,6 +1573,9 @@ test "browser: expect waits and flips, reports what it found, and compares scree
             std.r#test.assert_msg(ok, "$words: ${all[i]}")
         }
         std.r#test.assert_msg(reds > 0, "diff image has no red pixels")
+    }
+}
+
 /// Runs each step as a command on an empty page of http://shop.test. Gives what each one printed, or why
 /// it failed, and then the cookies that are left.
 fn transcript(bin: str, dir: str, steps: Vec<Vec<str>>) -> Vec<str> needs { World } fails { Fail } {
