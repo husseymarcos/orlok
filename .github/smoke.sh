@@ -9,6 +9,19 @@ echo '<title>Smoke</title><label>Name <input></label><button onclick="document.t
 "$orlok" type Name Ana --name smoke
 "$orlok" click Save --name smoke
 [ "$("$orlok" title --name smoke)" = Ana ]
+"$orlok" url --name smoke --json | grep -F '"ok":true,"command":"url","exit":0'
+if "$orlok" click Missing --name smoke --json >"$page/missing.json" 2>/dev/null; then echo "click Missing should exit 1"; exit 1; fi
+grep -F '"ok":false,"command":"click","exit":1' "$page/missing.json"
+grep -F '"message":"can'"'"'t find \"Missing\" on the page; run: orlok see"' "$page/missing.json"
+if "$orlok" bogus --json >"$page/bogus.json" 2>/dev/null; then echo "bogus should exit 2"; exit 1; fi
+grep -F '"exit":2' "$page/bogus.json"
+# --json as an option value stays a value (plain text error, nothing on stdout).
+if "$orlok" open x --size --json >"$page/lit.txt" 2>"$page/lit.err"; then echo "--size --json should fail as a size"; exit 1; fi
+[ ! -s "$page/lit.txt" ]
+grep -F 'is not a size' "$page/lit.err"
+# --in before the command, and batch stdin through --json.
+"$orlok" --in css=body click Save --name smoke --json | grep -F '"ok":true,"command":"click","exit":0'
+printf 'url\ntitle\n' | "$orlok" batch --name smoke --json | grep -F '"ok":true,"command":"batch","exit":0'
 "$orlok" shot "$page/a.png" --name smoke
 [ -s "$page/a.png" ]
 # A device has to outlive the connection that set it: across commands, a batch and a followed tab.
