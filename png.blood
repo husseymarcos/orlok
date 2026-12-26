@@ -1,0 +1,430 @@
+namespace orlok
+
+/// A decoded PNG: width, height, and RGBA bytes (4 per pixel, row by row).
+struct Png {
+    w: u64,
+    h: u64,
+    rgba: Vec<u8>,
+}
+
+fn put_be32(mut b: std.bytes.Bytes, v: u64) {
+    b.push_byte(((v >> 24) & 255u64).to_u8())
+    b.push_byte(((v >> 16) & 255u64).to_u8())
+    b.push_byte(((v >> 8) & 255u64).to_u8())
+    b.push_byte((v & 255u64).to_u8())
+}
+
+fn put_le16(mut b: std.bytes.Bytes, v: u64) {
+    b.push_byte((v & 255u64).to_u8())
+    b.push_byte(((v >> 8) & 255u64).to_u8())
+}
+
+fn crc_table() -> Vec<u64> {
+    let t: Vec<u64> = Vec.filled(256, 0u64)
+    for n in 0..256u64 {
+        let c = n
+        for _ in 0..8 {
+            c = if c & 1 == 1 { 3988292384u64 ^ (c >> 1) } else { c >> 1 }
+        }
+        t[n] = c
+    }
+    move t
+}
+
+fn crc32_update(crc: u64, data: [u8], table: [u64]) -> u64 {
+    let c = crc
+    for b in data {
+        c = table[(c ^ b.to_u64()) & 255] ^ (c >> 8)
+    }
+    c
+}
+
+fn write_chunk(mut out: std.bytes.Bytes, kind: str, data: [u8], table: [u64]) {
+    put_be32(mut out, data.len())
+    out.push_str(kind)
+    out.push_bytes(data)
+    let kb: [u8] = kind
+    let crc = crc32_update(4294967295u64, kb, table)
+    let crc = crc32_update(crc, data, table)
+    put_be32(mut out, crc ^ 4294967295u64)
+}
+
+fn adler32(data: [u8]) -> (u64, u64) {
+    let a = 1u64
+    let b = 0u64
+    for byte in data {
+        a = (a + byte.to_u64()) % 65521
+        b = (b + a) % 65521
+    }
+    (a, b)
+}
+
+/// Reads `want` bits, least significant first. Past the end reads as zero;
+/// the caller checks the length it produced, so a truncated stream is refused there.
+fn get_bits(data: [u8], mut pos: u64, mut acc: u64, mut nbits: u64, want: u64) -> u64 {
+    while nbits < want {
+        let b = if pos < data.len() { data[pos].to_u64() } else { 0 }
+        acc = acc | (b << nbits)
+        pos = pos + 1
+        nbits = nbits + 8
+    }
+    let v = acc & ((1u64 << want) - 1)
+    acc = acc >> want
+    nbits = nbits - want
+    v
+}
+
+/// One canonical Huffman code: how many codes of each length, and the symbols in code order.
+struct Huff {
+    counts: Vec<u64>,
+    symbols: Vec<u64>,
+}
+
+fn huff_build(lengths: [u8]) -> Option<Huff> {
+    let counts: Vec<u64> = Vec.filled(16, 0u64)
+    for l in lengths {
+        if l > 15u8 { return .None }
+        if l > 0u8 { counts[l.to_u64()] = counts[l.to_u64()] + 1 }
+    }
+    let left = 1i64
+    for len in 1..16u64 {
+        left = left * 2 - counts[len].to_i64()
+        if left < 0 { return .None }
+    }
+    let offs: Vec<u64> = Vec.filled(16, 0u64)
+    for len in 1..16u64 {
+        offs[len] = offs[len - 1] + counts[len - 1]
+    }
+    let symbols: Vec<u64> = Vec.filled(offs[15] + counts[15], 0u64)
+    for sym in 0..lengths.len() {
+        let l = lengths[sym].to_u64()
+        if l > 0 {
+            symbols[offs[l]] = sym
+            offs[l] = offs[l] + 1
+        }
+    }
+    .Some(Huff { counts: move counts, symbols: move symbols })
+}
+
+fn huff_decode(h: Huff, data: [u8], mut pos: u64, mut acc: u64, mut nbits: u64) -> Option<u64> {
+    let code = 0i64
+    let first = 0i64
+    let index = 0i64
+    for len in 1..16u64 {
+        code = code * 2 + get_bits(data, mut pos, mut acc, mut nbits, 1).to_i64()
+        let count = h.counts[len].to_i64()
+        if code - first < count {
+            let at = (index + (code - first)).to_u64()
+            if at >= h.symbols.len() { return .None }
+            return .Some(h.symbols[at])
+        }
+        index = index + count
+        first = (first + count) * 2
+    }
+    .None
+}
+
+/// The literal and distance Huffman codes of one compressed block (fixed, or read from the stream).
+fn inflate_tables(data: [u8], mut pos: u64, mut acc: u64, mut nbits: u64, btype: u64) -> Option<(Huff, Huff)> {
+    if btype == 1 {
+        let lit: Vec<u8> = Vec.filled(288, 8u8)
+        for i in 144..256u64 { lit[i] = 9u8 }
+        for i in 256..280u64 { lit[i] = 7u8 }
+        let dist: Vec<u8> = Vec.filled(32, 5u8)
+        let .Some(lh) = huff_build(lit.view_of()) else { return .None }
+        let .Some(dh) = huff_build(dist.view_of()) else { return .None }
+        return .Some((move lh, move dh))
+    }
+    let hlit = get_bits(data, mut pos, mut acc, mut nbits, 5) + 257
+    let hdist = get_bits(data, mut pos, mut acc, mut nbits, 5) + 1
+    let hclen = get_bits(data, mut pos, mut acc, mut nbits, 4) + 4
+    let order: Vec<u64> = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+    let meta: Vec<u8> = Vec.filled(19, 0u8)
+    for i in 0..hclen {
+        meta[order[i]] = get_bits(data, mut pos, mut acc, mut nbits, 3).to_u8()
+    }
+    let .Some(mh) = huff_build(meta.view_of()) else { return .None }
+    let total = hlit + hdist
+    let lengths: Vec<u8> = Vec.filled(total, 0u8)
+    let at = 0u64
+    while at < total {
+        let .Some(sym) = huff_decode(mh, data, mut pos, mut acc, mut nbits) else { return .None }
+        if sym < 16 {
+            lengths[at] = sym.to_u8()
+            at = at + 1
+        } else if sym == 16 {
+            if at == 0 { return .None }
+            let prev = lengths[at - 1]
+            let rep = 3 + get_bits(data, mut pos, mut acc, mut nbits, 2)
+            let i = 0u64
+            while i < rep {
+                if at >= total { return .None }
+                lengths[at] = prev
+                at = at + 1
+                i = i + 1
+            }
+        } else if sym == 17 {
+            let rep = 3 + get_bits(data, mut pos, mut acc, mut nbits, 3)
+            let i = 0u64
+            while i < rep {
+                if at >= total { return .None }
+                lengths[at] = 0u8
+                at = at + 1
+                i = i + 1
+            }
+        } else if sym == 18 {
+            let rep = 11 + get_bits(data, mut pos, mut acc, mut nbits, 7)
+            let i = 0u64
+            while i < rep {
+                if at >= total { return .None }
+                lengths[at] = 0u8
+                at = at + 1
+                i = i + 1
+            }
+        } else {
+            return .None
+        }
+    }
+    if lengths[256] == 0u8 { return .None }
+    let .Some(lh) = huff_build(lengths.view_of()[0..hlit]) else { return .None }
+    let .Some(dh) = huff_build(lengths.view_of()[hlit..total]) else { return .None }
+    .Some((move lh, move dh))
+}
+
+/// Inflates one zlib stream. The result must be exactly `expected` bytes.
+fn inflate(data: [u8], expected: u64) -> Option<Vec<u8>> {
+    if data.len() < 2 { return .None }
+    let lbase: Vec<u64> = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+    let lext: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+    let dbase: Vec<u64> = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+    let dext: Vec<u64> = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+    let pos = 2u64
+    let acc = 0u64
+    let nbits = 0u64
+    let out: Vec<u8> = []
+    let done = false
+    while !done {
+        let bfinal = get_bits(data, mut pos, mut acc, mut nbits, 1)
+        let btype = get_bits(data, mut pos, mut acc, mut nbits, 2)
+        if btype == 0 {
+            let drop = nbits % 8
+            acc = acc >> drop
+            nbits = nbits - drop
+            let len = get_bits(data, mut pos, mut acc, mut nbits, 16)
+            let nlen = get_bits(data, mut pos, mut acc, mut nbits, 16)
+            if len != 65535 - nlen { return .None }
+            let i = 0u64
+            while i < len {
+                if out.len() >= expected { return .None }
+                out.push(get_bits(data, mut pos, mut acc, mut nbits, 8).to_u8())
+                i = i + 1
+            }
+        } else if btype == 1 || btype == 2 {
+            let .Some((lit, dist)) = inflate_tables(data, mut pos, mut acc, mut nbits, btype) else { return .None }
+            let block_done = false
+            while !block_done {
+                let .Some(sym) = huff_decode(lit, data, mut pos, mut acc, mut nbits) else { return .None }
+                if sym < 256 {
+                    if out.len() >= expected { return .None }
+                    out.push(sym.to_u8())
+                } else if sym == 256 {
+                    block_done = true
+                } else {
+                    let li = sym - 257
+                    if li >= 29 { return .None }
+                    let length = lbase[li] + get_bits(data, mut pos, mut acc, mut nbits, lext[li])
+                    let .Some(dsym) = huff_decode(dist, data, mut pos, mut acc, mut nbits) else { return .None }
+                    if dsym >= 30 { return .None }
+                    let distv = dbase[dsym] + get_bits(data, mut pos, mut acc, mut nbits, dext[dsym])
+                    if distv == 0 || distv > out.len() { return .None }
+                    let i = 0u64
+                    while i < length {
+                        if out.len() >= expected { return .None }
+                        let at = out.len() - distv
+                        out.push(out[at])
+                        i = i + 1
+                    }
+                }
+            }
+        } else {
+            return .None
+        }
+        if bfinal == 1 { done = true }
+    }
+    if out.len() != expected { return .None }
+    .Some(move out)
+}
+
+fn paeth(a: u64, b: u64, c: u64) -> u64 {
+    let p = a.to_i64() + b.to_i64() - c.to_i64()
+    let pa = if p - a.to_i64() < 0 { a.to_i64() - p } else { p - a.to_i64() }
+    let pb = if p - b.to_i64() < 0 { b.to_i64() - p } else { p - b.to_i64() }
+    let pc = if p - c.to_i64() < 0 { c.to_i64() - p } else { p - c.to_i64() }
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+/// Decodes an 8-bit non-interlaced PNG (gray, gray+alpha, RGB or RGBA) to RGBA.
+/// Anything else, or any broken chunk or stream, gives none.
+fn png_decode(data: [u8]) -> Option<Png> {
+    if data.len() < 8 || data[0] != 137u8 || data[1] != 80u8 || data[2] != 78u8 || data[3] != 71u8 || data[4] != 13u8 || data[5] != 10u8 || data[6] != 26u8 || data[7] != 10u8 { return .None }
+    let w = 0u64
+    let h = 0u64
+    let depth = 0u8
+    let ctype = 0u8
+    let interlace = 0u8
+    let seen_ihdr = false
+    let idat = std.bytes.Bytes.new()
+    let pos = 8u64
+    let ended = false
+    while !ended {
+        if pos + 12 > data.len() { return .None }
+        let clen = u32_be(data, pos)
+        if clen > data.len() { return .None }
+        let cstart = pos + 8
+        let cend = cstart + clen
+        if cend + 4 > data.len() { return .None }
+        let t0 = data[pos + 4]
+        let t1 = data[pos + 5]
+        let t2 = data[pos + 6]
+        let t3 = data[pos + 7]
+        if t0 == 73u8 && t1 == 72u8 && t2 == 68u8 && t3 == 82u8 {
+            if clen < 13 { return .None }
+            w = u32_be(data, cstart)
+            h = u32_be(data, cstart + 4)
+            depth = data[cstart + 8]
+            ctype = data[cstart + 9]
+            interlace = data[cstart + 12]
+            seen_ihdr = true
+        } else if t0 == 73u8 && t1 == 68u8 && t2 == 65u8 && t3 == 84u8 {
+            idat.push_bytes(data[cstart..cend])
+        } else if t0 == 73u8 && t1 == 69u8 && t2 == 78u8 && t3 == 68u8 {
+            ended = true
+        }
+        pos = cend + 4
+    }
+    if !seen_ihdr || w == 0 || h == 0 || w > 20000 || h > 20000 || interlace != 0u8 { return .None }
+    let channels = if depth == 8u8 && ctype == 6u8 { 4u64 } else if depth == 8u8 && ctype == 2u8 { 3 } else if depth == 8u8 && ctype == 0u8 { 1 } else if depth == 8u8 && ctype == 4u8 { 2 } else { 0 }
+    if channels == 0 { return .None }
+    let stride = w * channels
+    let .Some(raw) = inflate(idat.view_of(), h * (stride + 1)) else { return .None }
+    let rgba: Vec<u8> = Vec.with_capacity(w * h * 4)
+    let prev: Vec<u8> = Vec.filled(stride, 0u8)
+    for y in 0..h {
+        let base = y * (stride + 1)
+        let ftype = raw[base]
+        if ftype > 4u8 { return .None }
+        let row: Vec<u8> = []
+        for i in 0..stride {
+            row.push(raw[base + 1 + i])
+        }
+        for i in 0..stride {
+            let a = if i >= channels { row[i - channels].to_u64() } else { 0 }
+            let b = prev[i].to_u64()
+            let c = if i >= channels { prev[i - channels].to_u64() } else { 0 }
+            let pred = if ftype == 0u8 { 0 } else if ftype == 1u8 { a } else if ftype == 2u8 { b } else if ftype == 3u8 { (a + b) / 2 } else { paeth(a, b, c) }
+            row[i] = ((row[i].to_u64() + pred) % 256).to_u8()
+        }
+        if channels == 4 {
+            for v in row { rgba.push(v) }
+        } else if channels == 3 {
+            let x = 0u64
+            while x < stride {
+                rgba.push(row[x])
+                rgba.push(row[x + 1])
+                rgba.push(row[x + 2])
+                rgba.push(255u8)
+                x = x + 3
+            }
+        } else if channels == 1 {
+            for v in row {
+                rgba.push(v)
+                rgba.push(v)
+                rgba.push(v)
+                rgba.push(255u8)
+            }
+        } else {
+            let x = 0u64
+            while x < stride {
+                rgba.push(row[x])
+                rgba.push(row[x])
+                rgba.push(row[x])
+                rgba.push(row[x + 1])
+                x = x + 2
+            }
+        }
+        prev = move row
+    }
+    .Some(Png { w, h, rgba: move rgba })
+}
+
+/// Encodes RGBA as a PNG. The zlib stream stores blocks uncompressed, which every decoder reads.
+fn png_encode(w: u64, h: u64, rgba: [u8]) -> Vec<u8> {
+    if w == 0 || h == 0 || rgba.len() != w * h * 4 { return [] }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8])
+    let table = crc_table()
+    let ihdr = std.bytes.Bytes.new()
+    put_be32(mut ihdr, w)
+    put_be32(mut ihdr, h)
+    ihdr.push_byte(8u8)
+    ihdr.push_byte(6u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    write_chunk(mut out, "IHDR", ihdr.view_of(), table.view_of())
+    let raw = std.bytes.Bytes.with_capacity(h * (1 + w * 4))
+    for y in 0..h {
+        raw.push_byte(0u8)
+        raw.push_bytes(rgba[y * w * 4..(y + 1) * w * 4])
+    }
+    let z = std.bytes.Bytes.with_capacity(raw.len() + raw.len() / 65535 * 5 + 6)
+    z.push_byte(120u8)
+    z.push_byte(1u8)
+    let at = 0u64
+    while true {
+        let left = raw.len() - at
+        let take = if left > 65535 { 65535u64 } else { left }
+        let last = at + take == raw.len()
+        z.push_byte(if last { 1u8 } else { 0u8 })
+        put_le16(mut z, take)
+        put_le16(mut z, 65535 - take)
+        z.push_bytes(raw.view_of()[at..at + take])
+        at = at + take
+        if last { break }
+    }
+    let (a, b) = adler32(raw.view_of())
+    put_be32(mut z, b * 65536 + a)
+    write_chunk(mut out, "IDAT", z.view_of(), table.view_of())
+    write_chunk(mut out, "IEND", [], table.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// How many pixels of `shot` differ from `base`, and the difference as RGBA at `shot`'s size:
+/// differing pixels in red, the rest dark gray. A pixel outside `base` differs.
+fn png_difference(bw: u64, bh: u64, base: [u8], cw: u64, ch: u64, shot: [u8]) -> (u64, Vec<u8>) {
+    let count = 0u64
+    let out: Vec<u8> = Vec.with_capacity(cw * ch * 4)
+    for y in 0..ch {
+        for x in 0..cw {
+            let si = (y * cw + x) * 4
+            let same = false
+            if x < bw && y < bh {
+                let bi = (y * bw + x) * 4
+                same = base[bi] == shot[si] && base[bi + 1] == shot[si + 1] && base[bi + 2] == shot[si + 2] && base[bi + 3] == shot[si + 3]
+            }
+            if same {
+                out.push(40u8)
+                out.push(40u8)
+                out.push(40u8)
+                out.push(255u8)
+            } else {
+                count = count + 1
+                out.push(255u8)
+                out.push(0u8)
+                out.push(0u8)
+                out.push(255u8)
+            }
+        }
+    }
+    (count, move out)
+}

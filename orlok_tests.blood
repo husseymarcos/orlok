@@ -145,6 +145,84 @@ test "key chords and new CLI options" {
     assert ck.expires == 4102444800
 }
 
+test "expect options are parsed and bad ones refused" {
+    let ask = parse(["expect", "Pay", "visible", "--not", "--timeout", "2500"])?
+    assert ask.negate
+    assert ask.timeout_ms == 2500
+    assert ask.words.len() == 3
+    let shot = parse(["expect", "shot", "base.png", "--diff", "d.png"])?
+    assert shot.diff == "d.png"
+    let bad: Vec<Vec<str>> = [["click", "Pay", "--not"], ["expect", "Pay", "visible", "--diff", "d.png"], ["expect", "url", "x", "--diff", "d.png"]]
+    for b in bad {
+        assert (try parse(b)).is_err()
+    }
+    assert valid_arity("expect", 3)
+    assert valid_arity("expect", 4)
+    assert !valid_arity("expect", 2)
+    assert !valid_arity("expect", 5)
+    provide { std.sys.Host } {
+        let abs = absolutize_args(["expect", "shot", "base.png", "--diff", "d.png"])
+        assert abs[2].ends_with("/base.png")
+        assert abs[4].ends_with("/d.png")
+        let plain = absolutize_args(["expect", "Pay", "visible"])
+        assert plain[1] == "Pay"
+    }
+    assert count_of("3") == .Some(3u64)
+    assert count_of("0") == .Some(0u64)
+    assert count_of("x") is .None
+    assert count_of("-1") is .None
+    assert default_diff("/a/b.png") == "/a/b.diff.png"
+}
+
+test "png files from other encoders decode, and ours round trip" {
+    // Made with Python's zlib: 3x3 RGBA with none/sub/up row filters, and 2x2 RGB with paeth.
+    let rgba_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAMAAAADCAYAAABWKLW/AAAAKklEQVR42mP4z8DwHwwZ/jcwconI/ZeTk2MAYabv756y3r1ymvPwro28ABGcDv3eyYdVAAAAAElFTkSuQmCC"
+    let rgb_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR42mNJYWCYk8LAwpCSciIlBQAWGgPFDJpcZAAAAABJRU5ErkJggg=="
+    let raw = try { std.enc.base64_decode_vec(std.bytes.of_str(rgba_b64), .Standard)? } catch { std.Malformed { .. } => fail Fail { msg: "bad fixture" } }
+    let .Some(p) = png_decode(raw.view_of()) else { fail Fail { msg: "rgba fixture did not decode" } }
+    assert p.w == 3 && p.h == 3
+    let want: Vec<u8> = [255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8, 0u8, 0u8, 255u8, 128u8, 10u8, 20u8, 30u8, 255u8, 40u8, 50u8, 60u8, 255u8, 70u8, 80u8, 90u8, 255u8, 1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8]
+    assert p.rgba == want
+    assert image_size(png_encode(p.w, p.h, p.rgba.view_of())) == .Some((3u64, 3u64))
+    let .Some(back) = png_decode(png_encode(p.w, p.h, p.rgba.view_of()).view_of()) else { fail Fail { msg: "our png did not decode" } }
+    assert back.rgba == want
+    let raw2 = try { std.enc.base64_decode_vec(std.bytes.of_str(rgb_b64), .Standard)? } catch { std.Malformed { .. } => fail Fail { msg: "bad fixture" } }
+    let .Some(q) = png_decode(raw2.view_of()) else { fail Fail { msg: "rgb fixture did not decode" } }
+    assert q.w == 2 && q.h == 2
+    let want2: Vec<u8> = [100u8, 0u8, 0u8, 255u8, 0u8, 100u8, 0u8, 255u8, 100u8, 100u8, 100u8, 255u8, 200u8, 200u8, 200u8, 255u8]
+    assert q.rgba == want2
+    assert png_decode([137u8, 80u8, 78u8]) is .None
+    let (count, diff) = png_difference(2, 1, [10u8, 20u8, 30u8, 255u8, 1u8, 2u8, 3u8, 255u8], 2, 1, [10u8, 20u8, 30u8, 255u8, 9u8, 2u8, 3u8, 255u8])
+    assert count == 1
+    assert diff[0] == 40u8 && diff[4] == 255u8 && diff[5] == 0u8
+    let (wide, _) = png_difference(1, 1, [0u8, 0u8, 0u8, 255u8], 2, 1, [0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8])
+    assert wide == 1
+}
+
+test "expect verdicts read probe answers" {
+    let r = std.json.decode_value_bytes(std.bytes.of_str("{\"hits\":[{\"name\":\"Pay\",\"seen\":true,\"dis\":false,\"chk\":false},{\"name\":\"Ghost\",\"seen\":false,\"dis\":true,\"chk\":true}]}"), 10)?
+    assert judge_element(r, "visible", 0).0
+    assert !judge_element(r, "visible", 2).0
+    assert judge_element(r, "visible", 2).1 == "hidden"
+    assert judge_element(r, "visible", 3).1 == "only 2 matches"
+    assert judge_element(r, "hidden", 2).0
+    assert judge_element(r, "hidden", 0).1 == "visible"
+    assert judge_element(r, "enabled", 0).0
+    assert judge_element(r, "enabled", 2).1 == "disabled (\"Ghost\")"
+    assert judge_element(r, "disabled", 2).0
+    assert judge_element(r, "checked", 2).0
+    assert judge_element(r, "checked", 0).1 == "unchecked (\"Pay\")"
+    assert judge_element(r, "unchecked", 0).0
+    let empty = std.json.decode_value_bytes(std.bytes.of_str("{\"hits\":[]}"), 10)?
+    assert judge_element(empty, "visible", 0).1 == "not found"
+    assert judge_element(empty, "enabled", 0).1 == "not found"
+    let text = std.json.decode_value_bytes(std.bytes.of_str("{\"hits\":[{\"name\":\"Total\",\"seen\":true,\"dis\":false,\"chk\":false}],\"pass\":false,\"found\":\"Total: 12\"}"), 10)?
+    assert !judge_element(text, "text", 0).0
+    assert judge_element(text, "text", 0).1 == "Total: 12"
+    let gone = std.json.decode_value_bytes(std.bytes.of_str("{\"hits\":[{\"name\":\"Total\",\"seen\":true,\"dis\":false,\"chk\":false}],\"pass\":false,\"found\":\"not found\"}"), 10)?
+    assert judge_element(gone, "text", 5).1 == "only 1 match"
+}
+
 test "what is held survives the file, and a broken file holds nothing" {
     let h = read_held(Held { x: 1.5, y: 20.0, buttons: 5, keys: ["ShiftLeft", "KeyA"] }.text())
     assert h.x == 1.5
@@ -1379,6 +1457,122 @@ test "browser: elements are found by role, label, placeholder, test id, exact te
             let words = std.text.join(cases[i].0, " ")
             std.r#test.assert_msg(ok, "$words: ${all[i]}")
         }
+    }
+}
+
+const EXPECT_PAGE: str = r##"<title>Shop</title>
+<h1>Shop</h1>
+<section id=order><h2>Order summary</h2><button id=pay data-testid=paybtn>Pay</button><p id=total>Total: 12</p></section>
+<button style="display:none">Ghost</button>
+<button disabled>Save draft</button>
+<label>Agree <input type=checkbox id=agree checked></label>
+<label id=newsrow>News <input type=checkbox id=news></label>
+<label>Email <input id=email value="ana@example.com"></label>
+<select id=size><option value=s>Small</option><option value=l selected>Large</option></select>
+<ul id=items><li>Apple</li><li>Banana</li><li>Cherry</li></ul>
+"##
+
+/// Runs `cases` in order on one page; each outcome is "ok" or the failure message.
+fn expect_all(mut c: Chrome, dir: str, cases: Vec<Vec<str>>) -> Vec<str> needs { World } fails { Fail } {
+    try { std.sys.write_text("$dir/page.html", EXPECT_PAGE)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
+    let _ = open(mut c, "$dir/page.html", "", [], dir)?
+    let out: Vec<str> = []
+    for words in cases {
+        c.notes = []
+        try {
+            act_attached(mut c, parse(words)?, "1280x800", dir)?
+            out.push("ok")
+        } catch { Fail { msg } => out.push(move msg) }
+    }
+    move out
+}
+
+@tag("browser")
+test "browser: expect waits and flips, reports what it found, and compares screenshots" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let dir = "$root/b"
+        let cases: Vec<(Vec<str>, str)> = [
+            (["eval", "setTimeout(()=>{const b=document.createElement('button');b.textContent='LateParrot';document.body.append(b)},400)"], "ok"),
+            (["expect", "LateParrot", "visible", "--timeout", "5000"], "ok"),
+            (["expect", "Pay", "visible"], "ok"),
+            (["expect", "Ghost", "hidden"], "ok"),
+            (["expect", "MissingThing", "hidden"], "ok"),
+            (["expect", "Ghost", "visible", "--not"], "ok"),
+            (["expect", "Save draft", "disabled"], "ok"),
+            (["expect", "Save draft", "enabled", "--not"], "ok"),
+            (["expect", "Agree", "checked"], "ok"),
+            (["expect", "News", "unchecked"], "ok"),
+            (["expect", "News", "checked", "--not"], "ok"),
+            (["expect", "css=#total", "text", "Total:"], "ok"),
+            (["expect", "css=#total", "text", "total: 12"], "ok"),
+            (["expect", "css=#total", "text", "/^Total: 12$/"], "ok"),
+            (["expect", "Email", "value", "ana@example.com"], "ok"),
+            (["expect", "label=Email", "value", "ana@example.com"], "ok"),
+            (["expect", "css=#size", "value", "Large"], "ok"),
+            (["expect", "css=#size", "value", "l"], "ok"),
+            (["expect", "css=#items li", "count", "3"], "ok"),
+            (["expect", "Pay", "count", "1"], "ok"),
+            (["expect", "Pay", "visible", "--in", "Order summary"], "ok"),
+            (["expect", "Pay", "visible", "--nth", "1"], "ok"),
+            (["expect", "role=button[name=\"Pay\"]", "visible"], "ok"),
+            (["expect", "testid=paybtn", "visible"], "ok"),
+            (["expect", "url", "page.html"], "ok"),
+            (["expect", "url", "*/page.html"], "ok"),
+            (["expect", "url", "/^file:/"], "ok"),
+            (["expect", "title", "Shop"], "ok"),
+            (["expect", "title", "/^shop$/i"], "ok"),
+            (["expect", "MissingThing", "visible", "--timeout", "300"], "not found"),
+            (["expect", "Ghost", "visible", "--timeout", "300"], "hidden"),
+            (["expect", "css=#total", "text", "Tax", "--timeout", "300"], "Total: 12"),
+            (["expect", "Email", "value", "bob@example.com", "--timeout", "300"], "ana@example.com"),
+            (["expect", "css=#size", "value", "Medium", "--timeout", "300"], "Large"),
+            (["expect", "css=#items li", "count", "2", "--timeout", "300"], "found: 3 matches"),
+            (["expect", "url", "*/nope/*", "--timeout", "300"], "page.html"),
+            (["expect", "title", "Nope", "--timeout", "300"], "found: \"Shop\""),
+            (["expect", "Pay", "visible", "--not", "--timeout", "300"], "not be visible"),
+            (["expect", "News", "checked", "--timeout", "300"], "unchecked"),
+            (["expect", "Pay", "bogus"], "unknown expect check"),
+            (["expect", "Pay", "count", "x"], "count should be a number"),
+            (["expect", "css=#total", "text", "/(/", "--timeout", "300"], "Invalid regular expression"),
+            (["eval", "setTimeout(()=>document.getElementById('newsrow').remove(),400)"], "ok"),
+            (["expect", "News", "visible", "--not", "--timeout", "5000"], "ok"),
+            (["shot", "$dir/base.png"], "ok"),
+            (["expect", "shot", "$dir/base.png", "--timeout", "3000"], "ok"),
+            (["eval", "document.body.style.background='red'"], "ok"),
+            (["expect", "shot", "$dir/base.png", "--timeout", "600"], "differ; diff:"),
+            (["expect", "shot", "$dir/base.png", "--not", "--timeout", "3000"], "ok"),
+            (["expect", "shot", "$dir/missing.png"], "could not read"),
+        ]
+        let asked: Vec<Vec<str>> = []
+        for t in cases { asked.push(t.0.clone()) }
+        let got = try {
+            let c = start(bin, dir)?
+            defer Chrome.hang_up(move c)
+            let all = expect_all(mut c, dir, asked)?
+            let _ = try c.call("Browser.close", "{}")
+            let data = try { std.sys.Fs.read("$dir/base.diff.png")? } catch { std.sys.IoError { .. } => fail Fail { msg: "no diff image was written" } }
+            let .Some(d) = png_decode(data.view_of()) else { fail Fail { msg: "diff image did not decode" } }
+            let reds = 0u64
+            for i in 0..d.w * d.h {
+                if d.rgba[i * 4] == 255u8 && d.rgba[i * 4 + 1] == 0u8 && d.rgba[i * 4 + 2] == 0u8 { reds = reds + 1 }
+            }
+            (all, reds)
+        }
+        for _ in 0..100 {
+            if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
+            std.sys.Clock.sleep(std.time.millis(30))
+        }
+        std.r#test.TempDir.close(move tmp)?
+        let (all, reds) = got?
+        for i in 0..cases.len() {
+            let ok = if cases[i].1 == "ok" { all[i] == "ok" } else { all[i].contains(cases[i].1) }
+            let words = std.text.join(cases[i].0, " ")
+            std.r#test.assert_msg(ok, "$words: ${all[i]}")
+        }
+        std.r#test.assert_msg(reds > 0, "diff image has no red pixels")
     }
 }
 
