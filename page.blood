@@ -200,8 +200,9 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
         }
     }
     if !ask.share.is_empty() { let _ = pick_host(ask, dir)? }
+    if cmd == "test" { return handle_test(ask)? }
     // Ultra-fast path: proxy to the persistent Unix-socket daemon BEFORE touching any files on disk.
-    let use_daemon = cmd != "close" && cmd != "downloads" && cmd != "tabs" && cmd != "tab" && cmd != "batch" && cmd != "record" && !ask.follow && !(cmd == "open" && ask.headed)
+    let use_daemon = cmd != "close" && cmd != "downloads" && cmd != "tabs" && cmd != "tab" && cmd != "batch" && cmd != "record" && cmd != "test" && !ask.follow && !(cmd == "open" && ask.headed)
     if use_daemon {
         if try_daemon(dir, raw_args) is .Some(code) { return code }
     }

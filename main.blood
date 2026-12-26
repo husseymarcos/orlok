@@ -77,6 +77,8 @@ state, emulation & interception:
   auth [USER PASS]    answer HTTP logins, for one SITE if given after PASS (clear forgets it)
   dialog MODE [TEXT]  accept|dismiss|prompt TEXT|reset
   batch               run multiple commands from stdin over one connection
+  test DIR            run the *.test files in DIR in parallel, each in its own session;
+                      setup.txt in DIR runs before every file (see README)
   close               quit Chrome and forget its cookies; after attach, only disconnect
 
 options:
@@ -123,6 +125,12 @@ options:
                       --type and --resp-header then change it, --delay holds it)
   --replace OLD=NEW   replace text in a real response body; repeat for more (with --pass)
   --name NAME         a separate browser with its own cookies
+  --grep TEXT         only run test files whose path or name contains TEXT (with test)
+  --shard I/N         run only shard I of N (with test)
+  --workers N         run N test files at once (with test; default 4)
+  --retries N         retry a failed test file N more times (with test)
+  --out DIR           folder for the JUnit report and failure artifacts (with test; default test-results)
+  --report FILE       where to write the JUnit report (with test; default DIR/results.xml in --out)
   --json              print one JSON object with the result instead of text
   --share GROUP       use one Chrome for all sessions opened with this GROUP; each --name
                       keeps its own cookies, storage, downloads and tabs (with open)
@@ -163,6 +171,10 @@ struct Ask {
     name: str = "main",
     profile: str = "",
     share: str = "",
+    grep: str = "",
+    shard: str = "",
+    out: str = "",
+    report: str = "",
     phone: bool = false,
     domain: str = "",
     same_site: str = "",
@@ -185,6 +197,8 @@ struct Ask {
     /// 0 keeps the density of the emulated screen.
     scale: u64 = 0,
     nth: u64 = 0,
+    workers: u64 = 0,
+    retries: u64 = 0,
     timeout_ms: u64 = 0,
     status: u64 = 0,
     expires: u64 = 0,
@@ -195,7 +209,7 @@ struct Ask {
 /// rewriting and the `--json` scan read this one list, so a value is never mistaken
 /// for a flag. A new value option joins here and in `parse` below.
 fn takes_value(a: str) -> bool {
-    a == "--size" || a == "--shot" || a == "--el" || a == "--in" || a == "--frame" || a == "--header" || a == "--body" || a == "--type" || a == "--name" || a == "--device" || a == "--scale" || a == "--nth" || a == "--timeout" || a == "--status" || a == "--path" || a == "--data" || a == "--proxy" || a == "--domain" || a == "--same-site" || a == "--expires" || a == "--diff" || a == "--profile" || a == "--share" || a == "--find" || a == "--response" || a == "--method" || a == "--delay" || a == "--resp-header" || a == "--replace"
+    a == "--size" || a == "--shot" || a == "--el" || a == "--in" || a == "--frame" || a == "--header" || a == "--body" || a == "--type" || a == "--name" || a == "--device" || a == "--scale" || a == "--nth" || a == "--timeout" || a == "--status" || a == "--path" || a == "--data" || a == "--proxy" || a == "--domain" || a == "--same-site" || a == "--expires" || a == "--diff" || a == "--profile" || a == "--share" || a == "--find" || a == "--response" || a == "--method" || a == "--delay" || a == "--resp-header" || a == "--replace" || a == "--grep" || a == "--shard" || a == "--workers" || a == "--retries" || a == "--out" || a == "--report"
 }
 
 fn parse(args: Vec<str>) -> Ask fails { Fail } {
@@ -295,6 +309,21 @@ fn parse(args: Vec<str>) -> Ask fails { Fail } {
             } else if a == "--name" || a == "--share" {
                 if !good_name(v) { fail Fail { msg: "$v is not a valid name; use letters, digits, - and _" } }
                 if a == "--name" { ask.name = move v } else { ask.share = move v }
+            } else if a == "--grep" {
+                ask.grep = move v
+            } else if a == "--out" {
+                if v.is_empty() { fail Fail { msg: "--out needs a folder" } }
+                ask.out = move v
+            } else if a == "--report" {
+                if v.is_empty() { fail Fail { msg: "--report needs a file" } }
+                ask.report = move v
+            } else if a == "--shard" {
+                if parse_shard(v) is .None { fail Fail { msg: "--shard should look like 2/5, not $v" } }
+                ask.shard = move v
+            } else if a == "--retries" {
+                let n = std.num.parse_u64(v) ?? 0
+                if v != "0" && n == 0 { fail Fail { msg: "--retries can't be $v" } }
+                ask.retries = n
             } else {
                 let n = std.num.parse_u64(v) ?? 0
                 if n == 0 || (a == "--scale" && n > 3) { fail Fail { msg: "$a can't be $v" } }
@@ -303,6 +332,7 @@ fn parse(args: Vec<str>) -> Ask fails { Fail } {
                 else if a == "--timeout" { ask.timeout_ms = n }
                 else if a == "--expires" { ask.expires = n }
                 else if a == "--delay" { ask.delay_ms = n }
+                else if a == "--workers" { ask.workers = n }
                 else { ask.status = n }
             }
         } else if a.starts_with("--") {
@@ -316,6 +346,8 @@ fn parse(args: Vec<str>) -> Ask fails { Fail } {
     if ask.negate && (ask.words.is_empty() || ask.words[0] != "expect") { fail Fail { msg: "--not works with expect" } }
     if !ask.diff.is_empty() && (ask.words.len() < 3 || ask.words[0] != "expect" || ask.words[1] != "shot") { fail Fail { msg: "--diff works with expect shot" } }
     if !ask.find.is_empty() && (ask.words.is_empty() || ask.words[0] != "see") { fail Fail { msg: "--find goes with see" } }
+    let is_test = !ask.words.is_empty() && ask.words[0] == "test"
+    if !is_test && (!ask.grep.is_empty() || !ask.shard.is_empty() || !ask.out.is_empty() || !ask.report.is_empty() || ask.workers > 0 || ask.retries > 0) { fail Fail { msg: "--grep, --shard, --workers, --retries, --out and --report go with test" } }
     move ask
 }
 
@@ -360,6 +392,9 @@ pub fn main() -> u8 {
                 watch(raw[1], std.num.parse_u64(raw[2]) ?? 0, std.num.parse_u64(raw[3]) ?? 0)?
                 return 0u8
             }
+            if raw.len() == 7 && raw[0] == "_testone" {
+                return test_worker(raw[1].clone(), raw[2].clone(), std.num.parse_u64(raw[3]) ?? 0, raw[4].clone(), raw[5].clone(), raw[6].clone())
+            }
             if wants_json(raw) { return main_json(raw) }
             let ask = parse(raw)?
             let cmd = if ask.words.is_empty() { "" } else { ask.words[0].clone() }
@@ -397,6 +432,7 @@ fn valid_arity(cmd: str, n: u64) -> bool {
     else if cmd == "expect" { n == 3 || n == 4 }
     else if cmd == "record" { n == 1 || n == 2 }
     else if cmd == "wait" { n == 1 || n == 2 }
+    else if cmd == "test" { n == 2 }
     else if cmd == "open" || cmd == "click" || cmd == "dblclick" || cmd == "rightclick" || cmd == "hover" || cmd == "drop" || cmd == "check" || cmd == "uncheck" || cmd == "scroll" || cmd == "press" || cmd == "resize" || cmd == "shot" || cmd == "pdf" || cmd == "eval" || cmd == "frame" || cmd == "attach" || cmd == "locator" { n == 2 }
     else { false }
 }

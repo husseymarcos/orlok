@@ -75,4 +75,24 @@ grep -q "Ana" "$page/trace.html"
 "$orlok" expect shot "$page/b.png" --timeout 5000 --name smoke
 if "$orlok" expect Nope visible --timeout 300 --name smoke 2>/dev/null; then echo "expect Nope visible should have failed"; exit 1; fi
 "$orlok" close --name smoke
+# Test files: setup runs before each file, files run in parallel sessions, failures keep artifacts.
+mkdir -p "$page/suite"
+printf '<title>Smoke</title><button id=go onclick="document.title='\''Done'\''">Go</button>' > "$page/suite/page.html"
+printf 'open %s/suite/page.html\n' "$page" > "$page/suite/setup.txt"
+printf 'click Go\nexpect title Done\n' > "$page/suite/good.test"
+printf 'expect MissingThing visible --timeout 300\n' > "$page/suite/bad.test"
+if "$orlok" test "$page/suite" --out "$page/results" --workers 2 --retries 1 >"$page/test.out" 2>&1; then echo "test with a failing file should exit 1"; exit 1; fi
+grep -F 'tests="2" failures="1"' "$page/results/results.xml"
+grep -F '(tried 2 times)' "$page/results/results.xml"
+[ -s "$page/results/failures/bad.png" ]
+[ -s "$page/results/failures/bad.console.log" ]
+[ -s "$page/results/failures/bad.network.log" ]
+[ -s "$page/results/logs/good.log" ]
+if [ -e "$page/results/failures/good.png" ]; then echo "a passing file should keep no screenshot"; exit 1; fi
+"$orlok" test "$page/suite" --out "$page/results2" --grep good >/dev/null
+grep -F 'tests="1" failures="0"' "$page/results2/results.xml"
+# Shard 1 of 2 over the sorted files (bad.test, good.test) runs only bad.test.
+if "$orlok" test "$page/suite" --out "$page/results3" --shard 1/2 --report "$page/shard.xml" >/dev/null 2>&1; then echo "the shard's failing file should exit 1"; exit 1; fi
+grep -F 'classname="bad.test"' "$page/shard.xml"
+if grep -F 'classname="good.test"' "$page/shard.xml"; then echo "shard 1/2 should not run good.test"; exit 1; fi
 echo "smoke test passed"
