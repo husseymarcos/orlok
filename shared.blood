@@ -1,0 +1,140 @@
+namespace orlok
+
+// Sessions opened with `--share GROUP` use one Chrome, which lives in the folder `+GROUP` beside theirs.
+// Each has its own browser context: cookies, storage, downloads and tabs the others don't see.
+// `$dir/shared` holds the Chrome's folder and the context, one per line.
+
+/// Folder of the shared Chrome that session `dir` joined, and its context there.
+fn joined(dir: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let note = try { std.sys.Fs.read_text("$dir/shared")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    let lines = note.lines()
+    if lines.len() < 2 { return .None }
+    .Some((lines[0].clone(), lines[1].clone()))
+}
+
+/// Folder of the Chrome that session `dir` uses.
+fn chrome_of(dir: str) -> str needs { std.sys.Fs } {
+    if joined(dir) is .Some(j) { j.0.clone() } else { dir.clone() }
+}
+
+/// Browser context of session `dir`, empty when it has a Chrome of its own.
+fn context_of(dir: str) -> str needs { std.sys.Fs } {
+    if joined(dir) is .Some(j) { j.1.clone() } else { "" }
+}
+
+/// The folder of the shared Chrome to open session `dir` in, or empty for a Chrome of its own.
+fn pick_host(ask: Ask, dir: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Fail } {
+    let now = joined(dir)
+    if ask.share.is_empty() { return if now is .Some(j) { j.0.clone() } else { "" } }
+    if ask.words[0] != "open" { fail Fail { msg: "--share goes with open; later commands only need --name" } }
+    if ask.headed { fail Fail { msg: "--share can't be used with --headed" } }
+    if !ask.profile.is_empty() { fail Fail { msg: "--share and --profile can't be used together" } }
+    if borrowed(dir) is .Some(_) { fail Fail { msg: "--share can't be used in a session attached to another Chrome; run orlok close first" } }
+    let host = home("+${ask.share}")?
+    if chrome_of(dir) != host && running(pid_of(dir)) {
+        fail Fail { msg: "${ask.name} is already open in another Chrome; close it first" }
+    }
+    move host
+}
+
+/// Holds the shared Chrome of `host` still: nobody else can start, join or leave it until the lock is closed.
+fn lock_host(host: str) -> std.os.Fd needs { std.sys.Fs } fails { Fail } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(host) ?? host)?
+        while true {
+            let fd = std.sys.Fs.open("$host.lock", .ReadWriteCreate)?
+            errdefer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.lock(fd, .Exclusive)?
+            // The last session to leave deletes the file, and then this lock is on nothing.
+            let same = match (try std.sys.Fs.stat("$host.lock")) { .Ok(s) => s.inode == std.sys.Fs.stat_fd(fd)?.inode, .Err(_) => false }
+            if same { return move fd }
+            std.sys.Fs.close_quiet(move fd)
+        }
+    } catch { std.sys.IoError { .. } => {} }
+    fail Fail { msg: "could not lock $host.lock" }
+}
+
+/// Connects to the shared Chrome of `host`, or gives none if it is not running.
+fn dial_host(host: str) -> Option<Chrome> needs { World } fails { Fail } {
+    if door(host) is .Some(d) {
+        if (try Chrome.dial(d.0, d.1)) is .Ok(c) { return .Some(move c) }
+    }
+    // A busy Chrome can miss the deadline. Taking it for dead would leave it running with nobody to close it.
+    let line = try { std.sys.Fs.read_text("/proc/${pid_of(host)}/cmdline")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    if line.contains("--user-data-dir=$host/profile") { fail Fail { msg: "Chrome is not answering" } }
+    .None
+}
+
+/// Gives session `dir` its context in the shared Chrome of `host`, starting that Chrome if needed.
+fn join(dir: str, host: str) -> Chrome needs { World } fails { Fail } {
+    let lock = lock_host(host)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let live = dial_host(host)?
+    let c = if move live is .Some(c) { move c } else { start_browser(find_browser()?, host, false, "1280x800", "", "")? }
+    errdefer Chrome.hang_up(move c)
+    c.context = context_of(dir)
+    if !c.context.is_empty() && contexts(mut c)?.contains(c.context) { return move c }
+    try { enroll(mut c, dir, host)? } catch {
+        Fail { msg } => {
+            let _ = try drop_context(mut c, dir, host)
+            fail Fail { msg }
+        }
+    }
+    move c
+}
+
+/// Makes a context and an empty folder for session `dir`.
+fn enroll(mut c: Chrome, dir: str, host: str) needs { World } fails { Fail } {
+    c.context = text_of(c.call("Target.createBrowserContext", "{}")?, "browserContextId")
+    try {
+        if there(dir) { std.sys.Fs.remove_tree(dir)? }
+        std.sys.Fs.create_dir_mode(dir, 448u32)?
+        std.sys.Fs.make_dir_all("$dir/downloads")?
+        std.sys.write_text("$dir/shared", "$host\n${c.context}\n")?
+    } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write in $dir" } }
+}
+
+/// Closes the tabs of session `dir` and, when no other session is left, the shared Chrome too.
+fn leave(dir: str, keep_downloads: bool) needs { World } fails { Fail } {
+    let .Some((host, context)) = joined(dir) else { return }
+    let lock = lock_host(host)?
+    defer std.sys.Fs.close_quiet(move lock)
+    // Closed, or closed and opened again, while this waited for the lock.
+    if context_of(dir) != context { return }
+    let live = dial_host(host)?
+    stop_daemon(dir)
+    if move live is .Some(c) {
+        defer Chrome.hang_up(move c)
+        c.context = context.clone()
+        drop_context(mut c, dir, host)?
+    } else {
+        // It crashed, and nobody else can start it again before the lock is closed.
+        clear(host, false)?
+        let _ = try std.sys.Fs.remove("$host.lock")
+    }
+    clear(dir, keep_downloads)?
+}
+
+/// Deletes the context of `c` and quits Chrome unless a session other than `dir` still has one. Needs the lock.
+fn drop_context(mut c: Chrome, dir: str, host: str) needs { World } fails { Fail } {
+    let _ = try c.call("Target.disposeBrowserContext", "{\"browserContextId\":${quote(c.context)}}")
+    let open = contexts(mut c)?
+    let root = std.path.parent(host) ?? host
+    // A context alone proves nothing: a command killed halfway can leave one that no session knows of.
+    for e in (try { std.sys.Fs.list(root)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not read $root" } }) {
+        if "$root/${e.name}" == dir { continue }
+        if joined("$root/${e.name}") is .Some(j) {
+            if j.0 == host && open.contains(j.1) { return }
+        }
+    }
+    shut(host, false)?
+    let _ = try std.sys.Fs.remove("$host.lock")
+}
+
+/// Browser contexts open in this Chrome, besides the one it starts with.
+fn contexts(mut c: Chrome) -> Vec<str> needs { Wire } fails { Fail } {
+    let ids = dig(c.call("Target.getBrowserContexts", "{}")?, "browserContextIds")
+    let out: Vec<str> = []
+    while at_index(ids, out.len()) is .Some(id) { out.push(id.as_str() ?? "") }
+    move out
+}

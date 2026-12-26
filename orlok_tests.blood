@@ -39,7 +39,7 @@ test "options" {
 }
 
 test "bad options are refused" {
-    let all: Vec<Vec<str>> = [["--size", "9"], ["--scale", "4"], ["--nth", "0"], ["--name", "../x"], ["--nope", ""], ["--same-site", "maybe"], ["--expires", "soon"], ["--domain", "."], ["--device", "nokia"], ["see", "--shot"], ["url", "--json=1"], ["open", "a.b", "--profile", ""]]
+    let all: Vec<Vec<str>> = [["--size", "9"], ["--scale", "4"], ["--nth", "0"], ["--name", "../x"], ["--nope", ""], ["--same-site", "maybe"], ["--expires", "soon"], ["--domain", "."], ["--device", "nokia"], ["see", "--shot"], ["url", "--json=1"], ["open", "a.b", "--profile", ""], ["--share", "../x"]]
     for bad in all {
         assert (try parse(bad)).is_err()
     }
@@ -1114,6 +1114,133 @@ test "browser: failed requests are shown with their address" {
         assert logs.split("gone.png").len() == 2
         assert net.contains("GET FAILED (net::ERR_FILE_NOT_FOUND) file://$dir/gone.png")
         assert net.contains("POST FAILED (net::ERR_UNSAFE_PORT) http://127.0.0.1:1/api")
+    }
+}
+
+/// Opens `page` in session `dir` of the shared Chrome at `root/+g`, ready for downloads.
+fn open_shared(root: str, name: str, page: str) -> Chrome needs { World } fails { Fail } {
+    let c = join("$root/$name", "$root/+g")?
+    errdefer Chrome.hang_up(move c)
+    let _ = open(mut c, page, "", [], "$root/$name")?
+    prep_active(mut c, "$root/$name", "")?
+    move c
+}
+
+/// What a session can see: its cookies, stored value, number of tabs and downloads.
+fn sights(mut c: Chrome, dir: str) -> str needs { World } fails { Fail, std.sys.IoError } {
+    let cookies = dig(c.call("Network.getAllCookies", "{}")?, "cookies")
+    let n = 0u64
+    while at_index(cookies, n) is .Some(_) { n = n + 1 }
+    let kept = c.eval("localStorage.k||'none'")?.as_str() ?? ""
+    "$n $kept ${page_targets(mut c)?.len()} ${std.sys.Fs.list("$dir/downloads")?.len()}"
+}
+
+/// Session `a` stores things, opens a tab and goes unused while `b` stays. Gives what each saw,
+/// and whether Chrome was open after `a` closed and after `b` did.
+fn two_share(root: str) -> (str, str, str, bool, bool) needs { World } fails { Fail, std.sys.IoError } {
+    let page = "$root/page.html"
+    std.sys.write_text(page, "<title>shared</title><a href=f.bin>Save</a>")?
+    std.sys.write_text("$root/f.bin", "x")?
+    let a = open_shared(root, "a", page)?
+    defer Chrome.hang_up(move a)
+    let b = open_shared(root, "b", page)?
+    defer Chrome.hang_up(move b)
+    let _ = a.call("Network.setCookie", "{\"name\":\"who\",\"value\":\"a\",\"url\":\"http://a.test\"}")?
+    let _ = a.eval("localStorage.k='a';open('about:blank');0")?
+    press_at_async(mut a, find(mut a, "Save", false, "", 0, false)?)?
+    a.settle()?
+    let (hidden, id) = blank_tab("$root/a")?
+    let visible = (try page_targets(mut hidden)).ok() ?? []
+    close_blank(move hidden, id)
+    if visible.len() != 3 { fail Fail { msg: "state tab outside session a" } }
+    let saw_a = sights(mut a, "$root/a")?
+    let saw_b = sights(mut b, "$root/b")?
+    let pid = pid_of("$root/a")
+    touch("$root/a", 0)
+    watch("$root/a", pid, 100)?
+    let title = b.eval("document.title")?.as_str() ?? ""
+    let stays = running(pid) && !there("$root/a/shared") && there("$root/a/downloads/f.bin")
+    shut("$root/b", false)?
+    (saw_a, saw_b, title, stays, running(pid) || there("$root/+g") || there("$root/+g.lock"))
+}
+
+@tag("browser")
+test "browser: sessions share a Chrome without seeing each other, and the last one closes it" {
+    provide { std.sys.Host } {
+        let _ = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let got: Option<(str, str, str, bool, bool)> = try two_share(root)
+        for name in ["a", "b"] { let _ = try shut("$root/$name", false) }
+        std.r#test.TempDir.close(move tmp)?
+        let .Some((saw_a, saw_b, title, stays, left)) = got else { fail Fail { msg: "could not use two sessions" } }
+        assert saw_a == "1 a 2 1"
+        assert saw_b == "0 none 1 0"
+        assert title == "shared"
+        assert stays
+        assert !left
+    }
+}
+
+/// The settings a thread needs to start the browser.
+layer Settings(bin: str, no_sandbox: bool): std.sys.Env {
+    fn var(name: str) -> Option<str> {
+        if name == "ORLOK_CHROME" { .Some(bin.clone()) } else if name == "ORLOK_NO_SANDBOX" && no_sandbox { .Some("1") } else { .None }
+    }
+    fn var_bytes(_name: str) -> Option<std.bytes.Bytes> { .None }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { [] }
+    fn arg(_i: u64) -> Option<str> { .None }
+    fn arg0_bytes() -> Option<std.bytes.Bytes> { .None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { .None }
+    fn hostname() -> str fails { std.sys.IoError } { "" }
+}
+
+/// Opens or closes a session, and says whether that worked.
+fn come_or_go(bin: str, no_sandbox: bool, root: str, step: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Process, std.sys.Stdio } {
+    let dir = "$root/${step.split(" ")[1]}"
+    // Threads can't be handed these services, so each one makes its own.
+    provide { std.sys.Unix.Live, Settings(bin.clone(), no_sandbox) } {
+        if step.starts_with("close") { return (try shut(dir, false)).is_ok() }
+        match (try join(dir, "$root/+g")) {
+            .Ok(c) => {
+                Chrome.hang_up(move c)
+                true
+            }
+            .Err(_) => false,
+        }
+    }
+}
+
+/// Whether session `name` still has its context in the shared Chrome.
+fn has_place(root: str, name: str) -> bool needs { World } {
+    let .Some(d) = door("$root/$name") else { return false }
+    let .Ok(c) = (try Chrome.dial(d.0, d.1)) else { return false }
+    defer Chrome.hang_up(move c)
+    let open = (try contexts(mut c)).ok() ?? []
+    open.contains(context_of("$root/$name"))
+}
+
+@tag("browser")
+test "browser: sessions that open and close at the same moment never lose or leave a Chrome" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let bin = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let no_sandbox = std.sys.Env.var("ORLOK_NO_SANDBOX") is .Some(_)
+        let wrong: Vec<str> = []
+        // The last step of every round leaves one session, which closes while the next round opens.
+        let rounds: Vec<Vec<str>> = [["open a", "open b", "open c"], ["close a", "close b", "open d", "close c"], ["close d", "open a"], ["close a", "open b"]]
+        let stay: Vec<str> = ["a b c", "d", "a", "b"]
+        for i in 0..rounds.len() {
+            let went = std.tasks.par_map(rounds[i], |step| come_or_go(bin, no_sandbox, root, step))
+            for j in 0..went.len() { if !went[j] { wrong.push("failed: ${rounds[i][j]}") } }
+            for name in stay[i].split(" ") { if !has_place(root, name) { wrong.push("round $i lost $name") } }
+        }
+        let pid = pid_of("$root/b")
+        for name in ["a", "b", "c", "d"] { let _ = try shut("$root/$name", false) }
+        if pid == 0 || running(pid) || there("$root/+g") { wrong.push("Chrome was left open") }
+        std.r#test.TempDir.close(move tmp)?
+        assert wrong == []
     }
 }
 

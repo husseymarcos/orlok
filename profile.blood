@@ -20,7 +20,7 @@ fn borrowed(dir: str) -> Option<(u16, str)> needs { std.sys.Fs } { read_door("$d
 fn own_door(dir: str) -> Option<(u16, str)> needs { std.sys.Fs } {
     // With a kept profile, the address in the profile folder can already be another session's.
     if read_door("$dir/door") is .Some(d) { return .Some(d) }
-    read_door("$dir/profile/DevToolsActivePort")
+    read_door("${chrome_of(dir)}/profile/DevToolsActivePort")
 }
 
 fn door(dir: str) -> Option<(u16, str)> needs { std.sys.Fs } {

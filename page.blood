@@ -145,9 +145,11 @@ fn say_download(dir: str, file: str) needs { std.sys.Fs, std.sys.Stdio } {
     say(if borrowed(dir) is .Some(_) { "downloaded $file to that browser's own folder" } else { "downloaded $dir/downloads/$file" })
 }
 
-/// Ends the session of `dir` and deletes its files, except finished downloads when `keep_downloads`.
+/// Ends session `dir`, quitting its Chrome unless other sessions share it, and deletes its files,
+/// except finished downloads when `keep_downloads`.
 /// Quits its browser only if Orlok started it, and leaves a --profile folder alone.
 fn shut(dir: str, keep_downloads: bool) needs { World } fails { Fail } {
+    if joined(dir) is .Some(_) { return leave(dir, keep_downloads)? }
     let d: Option<(u16, str)> = if borrowed(dir) is .Some(_) { .None } else { own_door(dir) }
     stop_daemon(dir)
     if d is .Some(info) {
@@ -162,6 +164,11 @@ fn shut(dir: str, keep_downloads: bool) needs { World } fails { Fail } {
     while running(pid) && std.sys.Clock.now() < until {
         std.sys.Clock.sleep(std.time.millis(5))
     }
+    clear(dir, keep_downloads)?
+}
+
+/// Deletes the files of `dir`, except finished downloads when `keep_downloads`.
+fn clear(dir: str, keep_downloads: bool) needs { World } fails { Fail } {
     let kept = if keep_downloads { try { std.sys.Fs.list("$dir/downloads")? } catch { std.sys.IoError { .. } => [] } } else { [] }
     for _ in 0..100 {
         if !there(dir) { return }
@@ -192,6 +199,7 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
             fail Fail { msg: "a browser is already open here without that profile; run orlok close first, or add --name for a separate one" }
         }
     }
+    if !ask.share.is_empty() { let _ = pick_host(ask, dir)? }
     // Ultra-fast path: proxy to the persistent Unix-socket daemon BEFORE touching any files on disk.
     let use_daemon = cmd != "close" && cmd != "downloads" && cmd != "tabs" && cmd != "tab" && cmd != "batch" && !ask.follow && !(cmd == "open" && ask.headed)
     if use_daemon {
@@ -251,10 +259,12 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
         }
     }
     stop_daemon(dir)
-    let live: Option<Chrome> = match d {
+    let host = pick_host(ask, dir)?
+    let before = context_of(dir)
+    let live: Option<Chrome> = if cmd == "open" && !host.is_empty() { .Some(join(dir, host)?) } else { match d {
         .Some(info) => (try Chrome.dial(info.0, info.1)).ok(),
         .None => .None,
-    }
+    } }
     let started = false
     let c = if move live is .Some(c) { move c } else {
         if borrowed(dir) is .Some(b) { fail Fail { msg: "the Chrome on port ${b.0} is gone; end this session with: orlok close" } }
@@ -267,6 +277,7 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
         move fresh
     }
     defer Chrome.hang_up(move c)
+    if c.context != before && !c.context.is_empty() { spawn_watcher(dir) }
     if cmd != "open" {
         if had.len() != 2 { fail Fail { msg: NOTHING_OPEN } }
         fail Fail { msg: "that tab is gone; start again with: orlok open URL" }
@@ -303,6 +314,7 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
 fn on_browser(info: (u16, str), ask: Ask, dir: str, had: Vec<str>) needs { World } fails { Fail } {
     let c = Chrome.dial(info.0, info.1)?
     defer Chrome.hang_up(move c)
+    c.context = context_of(dir)
     if ask.words[0] == "tabs" {
         list_tabs(mut c, if had.len() == 2 { had[0].clone() } else { "" })?
     } else {
@@ -336,8 +348,9 @@ fn prep_active(mut c: Chrome, dir: str, one_shot_header: str) needs { World } fa
     // Requests that the last connection saw start can still fail on this one.
     c.requests = load_str_map("$dir/requests.json")
     enable_async(mut c)?
+    c.context = context_of(dir)
     // That setting is for the whole browser, so one that someone else uses keeps its own.
-    if borrowed(dir) is .None { let _ = c.post("Browser.setDownloadBehavior", "{\"behavior\":\"allow\",\"downloadPath\":${quote("$dir/downloads")},\"eventsEnabled\":true}")? }
+    if borrowed(dir) is .None { let _ = c.post("Browser.setDownloadBehavior", "{${in_context(c)}\"behavior\":\"allow\",\"downloadPath\":${quote("$dir/downloads")},\"eventsEnabled\":true}")? }
     apply_headers(mut c, dir, one_shot_header)?
     apply_emulation(mut c, dir)?
     prepare(mut c, dir)?

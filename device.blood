@@ -78,7 +78,7 @@ fn create_tab(mut c: Chrome, w: u64, h: u64) -> str needs { Wire } fails { Fail 
     // Chrome only takes a size for new windows.
     let own = !windowed(mut c)?
     let size = if own { ",\"width\":$w,\"height\":$h" } else { "" }
-    let id = text_of(c.call("Target.createTarget", "{\"url\":\"about:blank\"$size}")?, "targetId")
+    let id = text_of(c.call("Target.createTarget", "{${in_context(c)}\"url\":\"about:blank\"$size}")?, "targetId")
     if !own { fit(mut c, id, w, h)? }
     move id
 }
