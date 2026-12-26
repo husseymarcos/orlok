@@ -56,6 +56,18 @@ echo 'clock freeze 2031-06-01' | "$orlok" batch --name smoke
 "$orlok" tab new "$page/b.html" --name smoke
 made "1 2031 One"
 "$orlok" close --name smoke
+# A trace holds each command with its screenshot, console and network; a video holds the page moving.
+"$orlok" open "$page/a.html" --name smoke
+"$orlok" trace start "$page/trace.html" --name smoke
+"$orlok" type Name Ana --name smoke
+"$orlok" click Save --name smoke
+"$orlok" trace stop --name smoke
+grep -q "click Save" "$page/trace.html"
+grep -q "Ana" "$page/trace.html"
+"$orlok" video start --name smoke
+"$orlok" eval "document.body.style.background='red'" --name smoke
+"$orlok" video stop "$page/v.webm" --name smoke
+[ -s "$page/v.webm" ]
 "$orlok" open "$page/b.html" --name smoke
 "$orlok" expect title One --name smoke
 "$orlok" expect Next visible --name smoke

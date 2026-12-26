@@ -46,6 +46,9 @@ inspect & capture:
   console [error|warning|clear] print console messages, or only one level, or clear them
   network [clear]     print or clear captured network requests
   eval CODE           run JavaScript in the page and print the result
+  trace start|stop    record every command with its screenshot, console and network activity
+                      in one HTML file (stop takes FILE.html)
+  video start|stop    record the page as a video (stop takes FILE.webm, or FILE.png)
 
 state, emulation & interception:
   cookies [clear]     list or clear browser cookies (--domain to pick a site)
@@ -331,6 +334,7 @@ fn valid_arity(cmd: str, n: u64) -> bool {
     else if cmd == "text" || cmd == "html" || cmd == "console" || cmd == "network" { n == 1 || n == 2 }
     else if cmd == "tab" || cmd == "emulate" || cmd == "dialog" { n == 2 || n == 3 }
     else if cmd == "header" || cmd == "route" || cmd == "script" || cmd == "clock" { n >= 1 && n <= 3 }
+    else if cmd == "trace" || cmd == "video" { n == 2 || n == 3 }
     else if cmd == "storage" || cmd == "auth" { n >= 1 && n <= 4 }
     else if cmd == "cookies" { n >= 1 && n <= 5 }
     else if cmd == "select" || cmd == "drag" || cmd == "upload" || cmd == "state" || cmd == "mousemove" || cmd == "mousewheel" { n == 3 }

@@ -198,6 +198,16 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
     if cmd == "network" { handle_network(ask, dir)?; return 0u8 }
     if cmd == "route" { handle_route(ask, dir)?; return 0u8 }
     if cmd == "dialog" { handle_dialog(ask, dir)?; return 0u8 }
+    if cmd == "video" {
+        // A video is the daemon's screencast; a one-shot connection would end it with the command.
+        if try_daemon(dir, raw_args) is .Some(code) { return code }
+        let .Some(info) = d else { fail Fail { msg: NOTHING_OPEN } }
+        if had.len() != 2 { fail Fail { msg: NOTHING_OPEN } }
+        stop_daemon(dir)
+        hand_over(dir, info.0, had[0].clone(), had[1].clone())
+        let .Some(code) = try_daemon(dir, raw_args) else { fail Fail { msg: "could not record video; the log is $dir/daemon.log" } }
+        return code
+    }
     // Browser-level commands (`tabs`, `tab`) talk to the browser WebSocket.
     if cmd == "tabs" || cmd == "tab" {
         let .Some(info) = d else { fail Fail { msg: NOTHING_OPEN } }
@@ -254,6 +264,7 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
         let .Some(code) = try_daemon(dir, raw_args) else { fail Fail { msg: "could not emulate a device; the log is $dir/daemon.log" } }
         return code
     }
+    let tracing = trace_on(dir)
     let dim = open_new(mut c, arg, ask.size, had, dir, ask.header)?
     c.part = ask.part.clone()
     if !ask.shot.is_empty() { capture(mut c, ask.shot, ask.full, ask.scale, dim, ask.el)? }
@@ -261,6 +272,7 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
     flush_net_log(dir, c.net_log)
     flush_sites(mut c, dir)
     save_str_map("$dir/requests.json", c.requests)?
+    if tracing { record_step(mut c, dir, std.text.join(ask.words, " "), true, "") }
     for n in c.notes { std.sys.Stdio.eprintln(n) }
     if door(dir) is .Some(info) {
         let now = open_tab(dir)
@@ -298,6 +310,7 @@ fn on_tab(move c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails { 
 fn prep_active(mut c: Chrome, dir: str, one_shot_header: str) needs { World } fails { Fail } {
     if c.warm {
         prepare(mut c, dir)?
+        let _ = try resume_video(mut c, dir)
         if !one_shot_header.is_empty() { apply_headers(mut c, dir, one_shot_header)? }
         return
     }
@@ -309,9 +322,27 @@ fn prep_active(mut c: Chrome, dir: str, one_shot_header: str) needs { World } fa
     apply_headers(mut c, dir, one_shot_header)?
     apply_emulation(mut c, dir)?
     prepare(mut c, dir)?
+    let _ = try resume_video(mut c, dir)
 }
 
+/// Runs one command, and when a trace is recording, saves it as a step afterwards -- failed commands too.
 fn act_attached(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails { Fail } {
+    let cmd = ask.words[0].clone()
+    let rec = trace_on(dir) && cmd != "trace" && cmd != "video" && cmd != "batch"
+    let got = try act_body(mut c, ask, dim, dir)
+    if rec {
+        let (ok, why): (bool, str) = match got {
+            .Ok(_) => (true, ""),
+            .Err(e) => (false, e.msg),
+        }
+        record_step(mut c, dir, std.text.join(ask.words, " "), ok, why)
+        if ok { return }
+        fail Fail { msg: why }
+    }
+    got?
+}
+
+fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails { Fail } {
     let cmd = ask.words[0].clone()
     c.part = ask.part.clone()
     if !c.part.is_empty() && ask.el.is_empty() && (ask.words.len() < 2 || !TAKES_TEXT.contains(cmd)) { fail Fail { msg: "--in works with commands that take TEXT and with --el" } }
@@ -326,6 +357,8 @@ fn act_attached(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fai
     if cmd == "network" { handle_network(ask, dir)?; return }
     if cmd == "route" { handle_route(ask, dir)?; return }
     if cmd == "dialog" { handle_dialog(ask, dir)?; return }
+    if cmd == "trace" { handle_trace(mut c, ask, dir)?; return }
+    if cmd == "video" { handle_video(mut c, ask, dim, dir)?; return }
     if cmd == "cookies" { handle_cookies(mut c, ask)?; return }
     if cmd == "storage" { handle_storage(mut c, ask)?; return }
     if cmd == "state" { handle_state(mut c, ask, dir)?; return }
