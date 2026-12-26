@@ -1,0 +1,267 @@
+namespace orlok
+
+/// Judges a URL or title pattern in the page, where `/pattern/flags` and globs (`*`) both work.
+/// Returns `{pass, found}`, or `{error}` for a pattern the page cannot compile.
+const PAGE_PROBE: str = r##"((mode,want)=>{try{const flat=s=>(s||"").replace(/\s+/g," ").trim();const s=mode==="url"?location.href:document.title;const m=/^\/(.+)\/([a-z]*)$/s.exec(want);if(m)return{pass:new RegExp(m[1],m[2].replace(/[gy]/g,"")).test(s),found:s};if(mode==="url"&&want.includes("*")){const g="^"+want.split("*").map(p=>p.replace(/[.+?^$()|[\]\\]/g,"\\$&").replace(/\{/g,"\\{").replace(/\}/g,"\\}")).join(".*")+"$";return{pass:new RegExp(g).test(s),found:s}}return{pass:flat(s).toLowerCase().includes(flat(want).toLowerCase()),found:s}}catch(e){return{error:e.message}}})"##
+
+fn expect_budget(timeout_ms: u64) -> u64 {
+    if timeout_ms > 0 { timeout_ms * MS } else { PATIENCE }
+}
+
+fn shorten(s: str, n: u64) -> str {
+    if s.len() <= n { return s.clone() }
+    "${s[0..s.floor_char_boundary(n)]}..."
+}
+
+fn matches_word(n: u64) -> str {
+    if n == 1 { "1 match" } else { "$n matches" }
+}
+
+fn list_len(v: std.json.Value) -> u64 {
+    match v {
+        std.json.Value.List { items } => items.len(),
+        _ => 0u64,
+    }
+}
+
+fn count_of(s: str) -> Option<u64> {
+    let r: Option<u64> = try { std.num.parse_u64(s)? }
+    r
+}
+
+/// Asks the page what matches `q` in `c.part`: every best match, visible or not, with
+/// its name, visibility, disabled and checked state, and (for text/value) the verdict.
+fn probe_element(mut c: Chrome, q: str, mode: str, want: str, nth: u64) -> std.json.Value needs { World } fails { Fail } {
+    let code = if c.warm && c.context_id == 0 {
+        "__orlok_kit.expect(${quote(q)},${quote(c.part)},$nth,${quote(mode)},${quote(want)})"
+    } else {
+        "((q,part,nth,mode,want)=>{${EYES}${SEEK}${EXPECT}return probe(q,part,nth,mode,want)})(${quote(q)},${quote(c.part)},$nth,${quote(mode)},${quote(want)})"
+    }
+    c.eval(code)?
+}
+
+fn probe_page(mut c: Chrome, mode: str, want: str) -> (bool, str) needs { World } fails { Fail } {
+    let r = c.eval("${PAGE_PROBE}(${quote(mode)},${quote(want)})")?
+    let err = text_of(r, "error")
+    if !err.is_empty() { fail Fail { msg: "invalid pattern \"$want\" ($err)" } }
+    ((dig(r, "pass").as_bool() ?? false), text_of(r, "found"))
+}
+
+/// The positive verdict on one probe, and what was found, for the failure message.
+fn judge_element(r: std.json.Value, check: str, nth: u64) -> (bool, str) {
+    let hits = dig(r, "hits")
+    let n = list_len(hits)
+    if check == "text" || check == "value" {
+        let found = text_of(r, "found")
+        if nth > 0 && n > 0 && nth > n && found == "not found" {
+            return ((dig(r, "pass").as_bool() ?? false), "only ${matches_word(n)}")
+        }
+        return ((dig(r, "pass").as_bool() ?? false), move found)
+    }
+    if check == "visible" || check == "hidden" {
+        let seen = false
+        if nth > 0 {
+            match at_index(hits, nth - 1) {
+                .Some(h) => seen = dig(h, "seen").as_bool() ?? false,
+                .None => seen = false,
+            }
+        } else {
+            for i in 0..n {
+                match at_index(hits, i) {
+                    .Some(h) => {
+                        if dig(h, "seen").as_bool() ?? false { seen = true }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        let absent = if n == 0 { "not found" } else if nth > n { "only ${matches_word(n)}" } else { "hidden" }
+        if check == "hidden" {
+            return (!seen, if seen { "visible" } else { absent })
+        }
+        return (seen, if seen { "visible" } else { absent })
+    }
+    let target = if nth > 0 { at_index(hits, nth - 1) } else { at_index(hits, 0) }
+    let .Some(h) = target else {
+        if n == 0 { return (false, "not found") }
+        return (false, "only ${matches_word(n)}")
+    }
+    let label = text_of(h, "name")
+    let named_hit = if label.is_empty() { "" } else { " (\"$label\")" }
+    let dis = dig(h, "dis").as_bool() ?? false
+    let chk = dig(h, "chk").as_bool() ?? false
+    if check == "enabled" { return (!dis, if dis { "disabled$named_hit" } else { "enabled$named_hit" }) }
+    if check == "disabled" { return (dis, if dis { "disabled$named_hit" } else { "enabled$named_hit" }) }
+    if check == "checked" { return (chk, if chk { "checked$named_hit" } else { "unchecked$named_hit" }) }
+    (!chk, if chk { "checked$named_hit" } else { "unchecked$named_hit" })
+}
+
+fn expect_describe(c: Chrome, q: str, check: str, want: str, ask: Ask) -> str {
+    let neg = if ask.negate { "not " } else { "" }
+    if check == "text" { "${c.named(q)} ${neg}text \"$want\"" }
+    else if check == "value" { "${c.named(q)} ${neg}value \"$want\"" }
+    else { "${c.named(q)} $neg$check" }
+}
+
+fn expect_failure(c: Chrome, q: str, check: str, want: str, ask: Ask, found: str) -> str {
+    let neg = if ask.negate { "not " } else { "" }
+    let named = c.named(q)
+    if check == "text" { "expected $named text to ${neg}contain \"$want\", found: \"${shorten(found, 120)}\"" }
+    else if check == "value" { "expected $named value to ${neg}be \"$want\", found: \"${shorten(found, 120)}\"" }
+    else { "expected $named to ${neg}be $check, found: $found" }
+}
+
+/// Polls an element check until it holds (or, with `--not`, stops holding) or time runs out.
+fn expect_wait(mut c: Chrome, ask: Ask, q: str, check: str, mode: str, want: str) needs { World } fails { Fail } {
+    let until = std.sys.Clock.now() + expect_budget(ask.timeout_ms)
+    let nap = 5u64
+    let last_found = ""
+    while true {
+        let r = probe_element(mut c, q, mode, want, ask.nth)?
+        let (positive, found) = judge_element(r, check, ask.nth)
+        if positive != ask.negate {
+            say("ok ${expect_describe(c, q, check, want, ask)}")
+            return
+        }
+        last_found = move found
+        if std.sys.Clock.now() >= until { fail Fail { msg: expect_failure(c, q, check, want, ask, last_found) } }
+        nap = rest(nap)
+    }
+}
+
+fn expect_count(mut c: Chrome, ask: Ask, q: str, want_n: u64) needs { World } fails { Fail } {
+    let until = std.sys.Clock.now() + expect_budget(ask.timeout_ms)
+    let nap = 5u64
+    let last = 0u64
+    while true {
+        let r = probe_element(mut c, q, "state", "", 0)?
+        let n = list_len(dig(r, "hits"))
+        if (n == want_n) != ask.negate {
+            let neg = if ask.negate { "not " } else { "" }
+            say("ok ${c.named(q)} ${neg}count $want_n")
+            return
+        }
+        last = n
+        if std.sys.Clock.now() >= until {
+            let neg = if ask.negate { "not " } else { "" }
+            fail Fail { msg: "expected ${c.named(q)} to ${neg}have ${matches_word(want_n)}, found: ${matches_word(last)}" }
+        }
+        nap = rest(nap)
+    }
+}
+
+fn expect_page(mut c: Chrome, ask: Ask, mode: str) needs { World } fails { Fail } {
+    let want = ask.words[2].clone()
+    let until = std.sys.Clock.now() + expect_budget(ask.timeout_ms)
+    let nap = 5u64
+    let last = ""
+    while true {
+        let (positive, found) = probe_page(mut c, mode, want)?
+        if positive != ask.negate {
+            let neg = if ask.negate { "not " } else { "" }
+            say("ok $neg$mode \"$want\"")
+            return
+        }
+        last = move found
+        if std.sys.Clock.now() >= until {
+            let neg = if ask.negate { "not " } else { "" }
+            fail Fail { msg: "expected $mode to ${neg}match \"$want\", found: \"${shorten(last, 200)}\"" }
+        }
+        nap = rest(nap)
+    }
+}
+
+fn default_diff(file: str) -> str {
+    if file.ends_with(".png") { "${file[0..file.len() - 4]}.diff.png" } else { "$file.diff.png" }
+}
+
+fn write_diff(file: str, w: u64, h: u64, rgba: [u8]) needs { std.sys.Fs } fails { Fail } {
+    let data = png_encode(w, h, rgba)
+    try { save(file, data)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write $file" } }
+}
+
+/// Polls a screenshot comparison until the page matches the saved PNG (or, with `--not`, differs).
+/// The difference found last is written to `ask.diff`, or `FILE.diff.png` beside the baseline.
+fn expect_shot(mut c: Chrome, ask: Ask, dim: str, file: str) needs { World } fails { Fail } {
+    if !file.ends_with(".png") { fail Fail { msg: "expect shot compares with a PNG saved by orlok shot; $file should end in .png" } }
+    if !ask.diff.is_empty() && !ask.diff.ends_with(".png") { fail Fail { msg: "--diff should end in .png" } }
+    if !c.part.is_empty() { fail Fail { msg: "--in doesn't work with expect shot" } }
+    if ask.nth > 0 { fail Fail { msg: "--nth doesn't work with expect shot" } }
+    let want_bytes = try { std.sys.Fs.read(file)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not read $file; save one first with: orlok shot $file" } }
+    let .Some(want) = png_decode(want_bytes.view_of()) else { fail Fail { msg: "$file is not a readable PNG; save one with: orlok shot $file" } }
+    let diff_file = if ask.diff.is_empty() { default_diff(file) } else { ask.diff.clone() }
+    c.settle()?
+    let until = std.sys.Clock.now() + expect_budget(ask.timeout_ms)
+    let nap = 5u64
+    let last_count = 0u64
+    let last_w = 0u64
+    let last_h = 0u64
+    let last_diff: Vec<u8> = []
+    while true {
+        let got_bytes = grab(mut c, false, ask.full, ask.scale, ask.el)?
+        let .Some(got) = png_decode(got_bytes.view_of()) else { fail Fail { msg: "Chrome sent a broken image" } }
+        let (count, diff) = png_difference(want.w, want.h, want.rgba.view_of(), got.w, got.h, got.rgba.view_of())
+        let positive = count == 0 && want.w == got.w && want.h == got.h
+        if positive != ask.negate {
+            if positive {
+                say("ok shot $file")
+            } else {
+                write_diff(diff_file, got.w, got.h, diff.view_of())?
+                say("ok shot differs from $file (diff: $diff_file)")
+            }
+            return
+        }
+        last_count = count
+        last_w = got.w
+        last_h = got.h
+        last_diff = move diff
+        if std.sys.Clock.now() >= until {
+            if ask.negate { fail Fail { msg: "expected shot to differ from $file, found: identical" } }
+            write_diff(diff_file, last_w, last_h, last_diff.view_of())?
+            if last_w == want.w && last_h == want.h {
+                let differ = if last_count == 1 { "1 match differs" } else { "$last_count matches differ" }
+                fail Fail { msg: "expected shot to match $file, found: $differ; diff: $diff_file" }
+            }
+            fail Fail { msg: "expected shot to match $file, found: ${last_w}x$last_h, not ${want.w}x${want.h}; diff: $diff_file" }
+        }
+        nap = rest(nap)
+    }
+}
+
+fn expect_element(mut c: Chrome, ask: Ask) needs { World } fails { Fail } {
+    let q = ask.words[1].clone()
+    let check = ask.words[2].clone()
+    let states: Vec<str> = ["visible", "hidden", "enabled", "disabled", "checked", "unchecked"]
+    let is_state = states.contains(check)
+    if !is_state && check != "text" && check != "value" && check != "count" {
+        fail Fail { msg: "unknown expect check \"$check\"; use visible, hidden, enabled, disabled, checked, unchecked, text, value or count" }
+    }
+    if is_state && ask.words.len() != 3 { fail Fail { msg: "expect \"$q\" $check takes no value" } }
+    if !is_state && ask.words.len() != 4 { fail Fail { msg: "expect $check needs a value; try: orlok expect \"$q\" $check VALUE" } }
+    let want = if ask.words.len() == 4 { ask.words[3].clone() } else { "" }
+    if check == "count" {
+        if ask.nth > 0 { fail Fail { msg: "--nth doesn't work with count" } }
+        let .Some(n) = count_of(want) else { fail Fail { msg: "count should be a number, not \"$want\"" } }
+        expect_count(mut c, ask, q, n)?
+        return
+    }
+    let mode = if check == "text" { "text" } else if check == "value" { "value" } else { "state" }
+    expect_wait(mut c, ask, q, check, mode, want)?
+}
+
+fn handle_expect(mut c: Chrome, ask: Ask, dim: str) needs { World } fails { Fail } {
+    let first = ask.words[1].clone()
+    if first == "shot" {
+        if ask.words.len() != 3 { fail Fail { msg: "expect shot takes one file; try: orlok expect shot FILE.png" } }
+        expect_shot(mut c, ask, dim, ask.words[2].clone())?
+        return
+    }
+    if first == "url" || first == "title" {
+        if ask.words.len() != 3 { fail Fail { msg: "expect $first takes one pattern; for an element, use a locator like css=#save" } }
+        if !c.part.is_empty() { fail Fail { msg: "--in doesn't work with expect $first" } }
+        if ask.nth > 0 { fail Fail { msg: "--nth doesn't work with expect $first" } }
+        expect_page(mut c, ask, first)?
+        return
+    }
+    expect_element(mut c, ask)?
+}

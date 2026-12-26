@@ -33,8 +33,28 @@ a page into a shadow root.
 - **Navigation & tabs:** `open`, `back`, `forward`, `reload`, `resize WxH`, `tabs`, `tab N|new|close`, `frame SEL|top`
 - **Interaction:** `click` (`--follow` goes to the tab it opens), `dblclick`, `rightclick`, `hover`, `drag`, `drop` (`--path FILE`, `--data TYPE=VALUE`), `type` (`--append`; without a field it types into whatever has focus), `select`, `check`/`uncheck`, `upload`, `press` (supports chords like `Control+a`, `Shift+Tab`), `scroll`
 - **Keyboard & mouse:** `keydown`/`keyup KEY`, `mousemove X Y`, `mousedown`/`mouseup [left|right|middle]`, `mousewheel DX DY`, for canvas apps, games and maps
-- **Inspection & capture:** `see`, `url`, `title`, `text`, `html`, `wait` (`--gone`, `--url`, `--timeout`), `shot` (`--full`, `--scale`, `--el`), `pdf`, `downloads`, `console` (`error|warning|clear`), `network`, `eval`
+- **Inspection & capture:** `see`, `url`, `title`, `text`, `html`, `wait` (`--gone`, `--url`, `--timeout`), `expect` (checks that retry, below), `shot` (`--full`, `--scale`, `--el`), `pdf`, `downloads`, `console` (`error|warning|clear`), `network`, `eval`
 - **State, emulation & mocking:** `cookies`, `storage` (`--session`), `state save|load`, `header`, `emulate` (`dark|light|print|screen|offline|phone|geo|tz|ua|reduced-motion|forced-colors|contrast|locale|permissions|reset`), `route` (mock/abort requests), `script`, `clock`, `auth`, `dialog`, `batch` (multi-step stdin over one connection), `close`
+
+### Checks that wait
+
+`expect` retries until the check passes or `--timeout MS` runs out (default 10000, like `wait`). `--not` flips a check: it waits until the check stops holding. A failure prints what was expected and what was found, and exits 1.
+
+```sh
+orlok expect "Pay" visible
+orlok expect "css=.spinner" hidden --timeout 3000
+orlok expect css=#total text "Total: 12"
+orlok expect Email value ana@example.com
+orlok expect "css=.item" count 3
+orlok expect url "*/checkout/*"
+orlok expect title "Your cart"
+orlok expect shot baseline.png
+```
+
+- Element checks take the same locators as other commands, with `--in`, `--nth` and `--frame`. The checks are the words above: `visible`, `hidden`, `enabled`, `disabled`, `checked`, `unchecked`, `text VALUE` (a case-insensitive substring of the element's text, or a `/pattern/flags`), `value VALUE` (exact, or a pattern; for a `<select>`, the option's value or text counts) and `count N` (the best matches, visible or not; a `css=` selector counts every match).
+- `expect url|title PATTERN` checks the page itself. A pattern is a substring, a glob with `*` (URL only), or a `/pattern/flags`.
+- `expect shot FILE.png` captures the page (with `--shot`'s `--full`, `--scale` and `--el`) and compares every pixel with the saved PNG. On a mismatch it writes the differing pixels in red, the rest dark, to `FILE.diff.png` (or `--diff FILE`) and fails. Save a baseline once with `orlok shot FILE.png`. JPEG baselines are not compared: they are lossy.
+- For example, a failure looks like: `expected "css=#total" text to contain "Tax", found: "Total: 12"`.
 
 ### Before the page loads
 
@@ -107,6 +127,8 @@ median of 9 runs):
 | `orlok shot` (PNG) | **54–71 ms** |
 | `orlok open --shot` (PNG) | **86–117 ms** |
 | `orlok batch` (5 commands, 1 connection) | **31.8 ms** |
+| `orlok expect TEXT visible` | **5.4 ms** |
+| `orlok expect shot` (identical PNG) | **137 ms** |
 
 ## Good to know
 

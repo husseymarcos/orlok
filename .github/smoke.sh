@@ -43,4 +43,11 @@ echo 'clock freeze 2031-06-01' | "$orlok" batch --name smoke
 "$orlok" tab new "$page/b.html" --name smoke
 made "1 2031 One"
 "$orlok" close --name smoke
+"$orlok" open "$page/b.html" --name smoke
+"$orlok" expect title One --name smoke
+"$orlok" expect Next visible --name smoke
+"$orlok" shot "$page/b.png" --name smoke
+"$orlok" expect shot "$page/b.png" --timeout 5000 --name smoke
+if "$orlok" expect Nope visible --timeout 300 --name smoke 2>/dev/null; then echo "expect Nope visible should have failed"; exit 1; fi
+"$orlok" close --name smoke
 echo "smoke test passed"
