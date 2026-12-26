@@ -1,0 +1,619 @@
+namespace orlok
+
+/// One test file: its steps (one command per line), its display name and its own retries count.
+/// `problem` is set instead of steps when the file cannot be run at all.
+struct OneFile {
+    path: str = "",
+    rel: str = "",
+    name: str = "",
+    retries: u64 = 0,
+    has_retries: bool = false,
+    steps: Vec<Vec<str>> = [],
+    problem: str = "",
+}
+
+/// The outcome of one test file, as the worker measured it and the runner reports it.
+struct TestOutcome {
+    rel: str = "",
+    name: str = "",
+    ok: bool = false,
+    message: str = "",
+    attempts: u64 = 0,
+    ms: u64 = 0,
+    shot: str = "",
+    console_file: str = "",
+    network_file: str = "",
+}
+
+/// `--shard I/N` as (I, N), 1-based; none when the shape or the numbers are wrong.
+fn parse_shard(s: str) -> Option<(u64, u64)> {
+    let parts = s.split("/")
+    if parts.len() != 2 { return .None }
+    let (i, n) = match (count_of(parts[0].clone()), count_of(parts[1].clone())) {
+        (.Some(i), .Some(n)) => (i, n),
+        _ => return .None,
+    }
+    if n == 0 || i == 0 || i > n { return .None }
+    .Some((i, n))
+}
+
+/// Whether the j-th (0-based) file of the sorted list belongs to shard `i` of `n`.
+fn in_shard(j: u64, shard: (u64, u64)) -> bool {
+    j % shard.1 == shard.0 - 1
+}
+
+/// Why `tokens` cannot be a step, or "" when it can. The runner owns the session, so steps
+/// may not open their own, close it, or say which browser to use.
+fn step_problem(tokens: Vec<str>) -> str {
+    if tokens.is_empty() { return "empty step" }
+    let cmd = tokens[0].clone()
+    let owned: Vec<str> = ["batch", "close", "tab", "tabs", "attach", "test"]
+    if owned.contains(cmd) || cmd.starts_with("_") {
+        return "$cmd can't be a test step; the runner owns the browser session"
+    }
+    for t in tokens {
+        if t == "--name" || t == "--share" || t == "--profile" || t == "--headed" || t == "--proxy" {
+            return "$t can't be in a test step; the runner owns the browser session"
+        }
+    }
+    match try { parse(tokens)? } {
+        .Ok(ask) => {
+            let c = if ask.words.is_empty() { "" } else { ask.words[0].clone() }
+            if !valid_arity(c, ask.words.len()) { "invalid test step: ${std.text.join(tokens, " ")}" } else { "" }
+        }
+        .Err(e) => e.msg.clone(),
+    }
+}
+
+/// The last path segment, without a trailing `.test`.
+fn stem_of(path: str) -> str {
+    let parts = path.split("/")
+    last_seg(parts)
+}
+
+fn last_seg(parts: Vec<str>) -> str {
+    if parts.is_empty() { return "" }
+    let last = parts[parts.len() - 1].clone()
+    if last.ends_with(".test") { last[0..last.len() - 5].clone() } else { last }
+}
+
+/// Parses one test file's text. `# name: TEXT` and `# retries: N` directives are comments
+/// like any other `#` line; every other line is a step, optionally starting with `orlok`.
+/// Problems are collected in `problem` (with the line number) instead of failing.
+fn parse_test_text(text: str, stem: str) -> OneFile {
+    let f = OneFile { name: stem.clone() }
+    let ln = 0u64
+    for raw in text.lines() {
+        ln = ln + 1
+        let line = raw.trim()
+        if line.is_empty() { continue }
+        if line.starts_with("#") {
+            let body = line[1..].trim()
+            if body.starts_with("name:") {
+                let v = body[5..].trim()
+                if !v.is_empty() { f.name = v.clone() }
+            } else if body.starts_with("retries:") {
+                let v = body[8..].trim()
+                match count_of(v.clone()) {
+                    .Some(n) => {
+                        f.retries = n
+                        f.has_retries = true
+                    }
+                    .None => {
+                        f.problem = "bad retries directive \"$v\" on line $ln"
+                        return move f
+                    }
+                }
+            }
+            continue
+        }
+        let tokens = split_line(line.clone())
+        if !tokens.is_empty() && tokens[0] == "orlok" {
+            tokens = tokens.slice(1, tokens.len())
+        }
+        if tokens.is_empty() { continue }
+        let why = step_problem(tokens.clone())
+        if !why.is_empty() {
+            f.problem = "$why (line $ln)"
+            return move f
+        }
+        f.steps.push(move tokens)
+    }
+    move f
+}
+
+/// `p` made absolute against the working directory.
+fn abs_path(p: str) -> str needs { std.sys.Fs } {
+    if p.starts_with("/") { return std.path.normalize(p) }
+    let cwd = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => return p.clone() }
+    std.path.normalize("$cwd/$p")
+}
+
+fn is_dir(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.list(path)).is_ok()
+}
+
+fn read_text_or(path: str, fallback: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => fallback }
+}
+
+/// Every `*.test` file under `root`, innermost folders included, sorted by path so that
+/// shards agree on every machine.
+fn find_test_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { Fail } {
+    let out: Vec<str> = []
+    let stack: Vec<str> = [root.clone()]
+    while !stack.is_empty() {
+        let dir = match try { stack.pop()? } {
+            .Ok(d) => d,
+            .Err(_) => break,
+        }
+        let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not read $dir" } }
+        for e in entries {
+            let p = "$dir/${e.name}"
+            if is_dir(p.clone()) {
+                stack.push(move p)
+            } else if e.name.ends_with(".test") {
+                out.push(move p)
+            }
+        }
+    }
+    out.sort()
+    move out
+}
+
+/// `path` under `root`, as written in reports (`auth/login.test`).
+fn rel_of(root: str, path: str) -> str {
+    let base = if root.len() > 1 && root.ends_with("/") { root[0..root.len() - 1].clone() } else { root.clone() }
+    if path.starts_with("$base/") { path[base.len() + 1..].clone() } else { stem_of(path) }
+}
+
+/// The setup steps of `setup.txt` beside the tests, validated like a test file's steps.
+/// A missing setup file means no setup; a broken one fails the whole run.
+fn load_setup(setup_path: str) -> Vec<Vec<str>> needs { std.sys.Fs } fails { Fail } {
+    if !there(setup_path) { return [] }
+    let text = read_text_or(setup_path.clone(), "")
+    let f = parse_test_text(text, "setup")
+    if !f.problem.is_empty() { fail Fail { msg: "setup.txt: ${f.problem}" } }
+    move f.steps
+}
+
+/// Grep (a case-insensitive substring of the relative path or the name) and shard selection,
+/// on the sorted list. Sharding strides over the filtered list: file j goes to shard j % N + 1.
+fn pick_files(move files: Vec<OneFile>, grep: str, shard: str) -> Vec<OneFile> {
+    let want_shard = parse_shard(shard)
+    let out: Vec<OneFile> = []
+    let j = 0u64
+    for f in move files {
+        let g = ascii_lower(f.rel.clone())
+        let hit = grep.is_empty() || g.contains(ascii_lower(grep.clone())) || ascii_lower(f.name.clone()).contains(ascii_lower(grep.clone()))
+        if !hit { continue }
+        let at = j
+        j = j + 1
+        match want_shard {
+            .Some(s) => {
+                if in_shard(at, s) { out.push(move f) }
+            }
+            .None => out.push(move f),
+        }
+    }
+    move out
+}
+
+/// A file-safe name for failure artifacts: `auth/login.test` becomes `auth__login`.
+fn artifact_base(rel: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let b: [u8] = rel
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == 47u8 {
+            out.push_byte(95u8)
+            out.push_byte(95u8)
+            continue
+        }
+        let ok = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 45u8 || c == 95u8 || c == 46u8
+        out.push_byte(if ok { c } else { 95u8 })
+    }
+    let s = try { std.text.from_utf8_slice(out.view_of())? } catch { std.Malformed { .. } => "" }
+    if s.ends_with(".test") { s[0..s.len() - 5].clone() } else { s }
+}
+
+/// Escapes text for XML, dropping control characters a parser would refuse.
+fn xml_escape(s: str) -> str {
+    let b: [u8] = s
+    let kept = std.bytes.Bytes.new()
+    for i in 0..b.len() {
+        let c = b[i]
+        if c < 32u8 && c != 9u8 && c != 10u8 && c != 13u8 { continue }
+        kept.push_byte(c)
+    }
+    let clean = try { std.text.from_utf8_slice(kept.view_of())? } catch { std.Malformed { .. } => "" }
+    clean.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&apos;")
+}
+
+/// Milliseconds as seconds with three decimals, as JUnit `time` attributes are written.
+fn secs_str(ms: u64) -> str {
+    let frac = ms % 1000
+    let pad = if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }
+    "${ms / 1000}.$pad$frac"
+}
+
+/// The failure body: what went wrong, how often it was tried, and where its artifacts are.
+fn failure_body(o: TestOutcome) -> str {
+    let tries = if o.attempts > 1 { "\n(tried ${o.attempts} times)" } else { "" }
+    let shot = if o.shot.is_empty() { "" } else { "\nscreenshot: ${o.shot}" }
+    let con = if o.console_file.is_empty() { "" } else { "\nconsole: ${o.console_file}" }
+    let net = if o.network_file.is_empty() { "" } else { "\nnetwork: ${o.network_file}" }
+    "${o.message}$tries$shot$con$net"
+}
+
+/// One JUnit XML document for the run: totals on both levels, one testcase per file.
+fn junit_report(suite: str, outcomes: Vec<TestOutcome>) -> str {
+    let failures = 0u64
+    let total_ms = 0u64
+    for o in outcomes {
+        if !o.ok { failures = failures + 1 }
+        total_ms = total_ms + o.ms
+    }
+    let n = outcomes.len()
+    let head = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites tests=\"$n\" failures=\"$failures\" errors=\"0\" skipped=\"0\" time=\"${secs_str(total_ms)}\">\n"
+    let suit = "  <testsuite name=\"${xml_escape(suite)}\" tests=\"$n\" failures=\"$failures\" errors=\"0\" skipped=\"0\" time=\"${secs_str(total_ms)}\">\n"
+    let body = ""
+    for o in outcomes {
+        let case = "    <testcase classname=\"${xml_escape(o.rel)}\" name=\"${xml_escape(o.name)}\" time=\"${secs_str(o.ms)}\""
+        if o.ok {
+            body = "$body$case/>\n"
+        } else {
+            body = "$body$case>\n      <failure message=\"${xml_escape(o.message)}\" type=\"failure\">${xml_escape(failure_body(o.clone()))}</failure>\n    </testcase>\n"
+        }
+    }
+    "${head}${suit}${body}  </testsuite>\n</testsuites>\n"
+}
+
+/// Runs one step on the worker's connection.
+fn test_step(mut c: Chrome, tokens: Vec<str>, dim: str, dir: str) needs { World } fails { Fail } {
+    let ask = parse(tokens)?
+    let cmd = if ask.words.is_empty() { "" } else { ask.words[0].clone() }
+    if !valid_arity(cmd, ask.words.len()) { fail Fail { msg: "invalid test step: ${std.text.join(tokens, " ")}" } }
+    touch(dir, ask.timeout_ms)
+    act_attached(mut c, ask, dim, dir)?
+}
+
+/// Keeps the failure artifacts of `base`: a screenshot, and the console and network logs
+/// flushed out of the session before it goes away. Best effort where Chrome is already gone.
+fn keep_artifacts(mut c: Chrome, dir: str, base: str, dim: str) needs { World } {
+    let shot = "$base.png"
+    let _ = try capture(mut c, shot.clone(), false, 0, dim, "")
+    flush_logs(dir, c.logs.clone())
+    flush_net_log(dir, c.net_log.clone())
+    let _ = try std.sys.write_text("$base.console.log", read_text_or("$dir/console.log", "(no console messages)\n"))
+    let _ = try std.sys.write_text("$base.network.log", read_text_or("$dir/network.log", "(no network activity)\n"))
+}
+
+/// One attempt at a file in a fresh session: the shared Chrome at `host` gets a new browser
+/// context for `dir`, so cookies and storage start empty and stay this file's own.
+/// Gives whether it passed and, if not, why; artifacts land under `base` on failure.
+fn test_attempt(dir: str, host: str, setup_steps: Vec<Vec<str>>, steps: Vec<Vec<str>>, base: str) -> (bool, str) needs { World } {
+    let _ = try shut(dir, false)
+    let c = match try join(dir, host) {
+        .Ok(c) => c,
+        .Err(e) => return (false, e.msg.clone()),
+    }
+    let failure = ""
+    let dim = "1280x800"
+    try {
+        dim = open_new(mut c, "about:blank", "", [], dir, "")?
+        prep_active(mut c, dir, "")?
+        for s in setup_steps { test_step(mut c, s.clone(), dim.clone(), dir)? }
+        for s in steps { test_step(mut c, s.clone(), dim.clone(), dir)? }
+    } catch {
+        Fail { msg } => failure = move msg,
+    }
+    if failure.is_empty() {
+        Chrome.hang_up(move c)
+        let _ = try leave(dir, false)
+        return (true, "")
+    }
+    keep_artifacts(mut c, dir, base, dim)
+    Chrome.hang_up(move c)
+    let _ = try leave(dir, false)
+    (false, move failure)
+}
+
+/// Runs one file: setup then steps, in a fresh session per attempt, up to `retries` extra
+/// tries after a failure. On a passing retry the earlier failure's artifacts are removed.
+fn run_test_file(dir: str, host: str, setup_steps: Vec<Vec<str>>, steps: Vec<Vec<str>>, retries: u64, base: str) -> TestOutcome needs { World } {
+    let o = TestOutcome {}
+    let tries = retries + 1
+    let n = 0u64
+    let msg = ""
+    while n < tries {
+        let (ok, why) = test_attempt(dir.clone(), host.clone(), setup_steps.clone(), steps.clone(), base.clone())
+        o.attempts = n + 1
+        if ok {
+            o.ok = true
+            o.message = ""
+            for ext in [".png", ".console.log", ".network.log"] {
+                let _ = try std.sys.Fs.remove("$base$ext")
+            }
+            return move o
+        }
+        msg = move why
+        n = n + 1
+    }
+    o.message = move msg
+    o.shot = "$base.png"
+    o.console_file = "$base.console.log"
+    o.network_file = "$base.network.log"
+    move o
+}
+
+/// The worker's verdict, as one log line the runner reads back:
+/// `orlok-test: {"ok":true,"attempts":1,"message":"","shot":"","console":"","network":""}`.
+fn result_line(o: TestOutcome) -> str {
+    "orlok-test: {\"ok\":${o.ok},\"attempts\":${o.attempts},\"message\":${quote(o.message)},\"shot\":${quote(o.shot)},\"console\":${quote(o.console_file)},\"network\":${quote(o.network_file)}}"
+}
+
+/// The last `orlok-test:` line of a worker log, fields read back; empty when there is none.
+fn read_result(log: str) -> TestOutcome {
+    let found = ""
+    for line in log.lines() {
+        if line.starts_with("orlok-test: {") { found = line.clone() }
+    }
+    if found.is_empty() { return TestOutcome {} }
+    let json = found[12..].clone()
+    let v = try { std.json.decode_value_bytes(std.bytes.of_str(json), 50)? } catch { std.json.Bad { .. } => return TestOutcome {} }
+    let o = TestOutcome {
+        ok: dig(v.clone(), "ok").as_bool() ?? false,
+        message: text_of(v.clone(), "message"),
+        attempts: num_of(v.clone(), "attempts").to_u64(),
+        shot: text_of(v.clone(), "shot"),
+        console_file: text_of(v.clone(), "console"),
+        network_file: text_of(v.clone(), "network"),
+    }
+    move o
+}
+
+/// The `_testone` worker: one file, in the session `name` of the shared Chrome `group`,
+/// steps running in the folder that holds the file. Prints its verdict last, exits 0 or 1.
+fn test_worker(file: str, setup_path: str, retries: u64, base: str, name: str, group: str) -> u8 needs { World } {
+    let dir = match try { home(name)? } {
+        .Ok(d) => d,
+        .Err(_) => {
+            say(result_line(TestOutcome { message: "HOME is not set" }))
+            return 1u8
+        }
+    }
+    let host = match try { home("+$group")? } {
+        .Ok(d) => d,
+        .Err(_) => {
+            say(result_line(TestOutcome { message: "HOME is not set" }))
+            return 1u8
+        }
+    }
+    let text = read_text_or(file.clone(), "")
+    let f = parse_test_text(text, stem_of(file.clone()))
+    if !f.problem.is_empty() {
+        say(result_line(TestOutcome { message: f.problem.clone() }))
+        return 1u8
+    }
+    let setup_steps = if setup_path.is_empty() { [] } else { match try load_setup(setup_path.clone()) {
+        .Ok(s) => s,
+        .Err(e) => {
+            say(result_line(TestOutcome { message: e.msg.clone() }))
+            return 1u8
+        }
+    } }
+    let want_retries = if f.has_retries { f.retries } else { retries }
+    let o = run_test_file(dir, host, setup_steps, f.steps.clone(), want_retries, base)
+    say(result_line(o.clone()))
+    if o.ok { 0u8 } else { 1u8 }
+}
+
+/// A run-unique group name for the shared Chrome: `t` plus random hex, so two `test` runs
+/// at once never share a Chrome (or its sessions) with each other.
+fn run_group() -> str needs { std.sys.Random } {
+    let digits = "0123456789abcdef"
+    let out = "t"
+    for b in random(6) {
+        out = "$out${digits[b / 16..b / 16 + 1]}${digits[b % 16..b % 16 + 1]}"
+    }
+    move out
+}
+
+/// Starts one worker process for a file: this program again, in the file's own folder,
+/// its output in the run's log folder. None when the process could not start.
+fn spawn_worker(exe: str, file: str, setup_path: str, retries: u64, base: str, name: str, group: str, file_dir: str, log: str) -> Option<std.sys.IoChild> needs { World } {
+    let base_cmd = std.sys.command(exe)
+    std.sys.in_dir(mut base_cmd, file_dir.clone())
+    let cmd = std.sys.Command { args: ["_testone", file.clone(), setup_path.clone(), "$retries", base.clone(), name.clone(), group.clone()], ..base_cmd }
+    match try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .File { path: log.clone() }, stderr: .File { path: "$log.err" }, own_group: false, reset_sigpipe: true, detached: true,
+    }) {
+        .Ok(ch) => .Some(move ch),
+        .Err(_) => .None,
+    }
+}
+
+/// What a finished worker is judged by: its result line when it left one, else its exit.
+fn outcome_of(log: str, code: u64, rel: str, name: str) -> TestOutcome needs { std.sys.Fs } {
+    let o = read_result(read_text_or(log.clone(), ""))
+    let out = TestOutcome { rel: rel.clone(), name: name.clone(), ok: o.ok, message: o.message.clone(), attempts: o.attempts, shot: o.shot.clone(), console_file: o.console_file.clone(), network_file: o.network_file.clone() }
+    if out.attempts == 0 && out.message.is_empty() {
+        out.message = "the test worker gave no result (exit $code); its log is $log"
+    }
+    move out
+}
+
+fn write_or(p: str, text: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.write_text(p, text)).is_ok()
+}
+
+/// A worker in flight: which file, when it started, and where its output goes.
+struct RunMeta {
+    idx: u64,
+    started: u64,
+    log: str,
+}
+
+/// `orlok test DIR`: discovers `*.test` files, runs them in parallel workers sharing one
+/// Chrome (each file in its own session), and writes a JUnit report. Exit 1 when any file
+/// failed; 0 when all passed. The report is written even when files fail.
+fn handle_test(ask: Ask) -> u8 needs { World } fails { Fail } {
+    let given = ask.words[1].clone()
+    let target = abs_path(given.clone())
+    if !there(target.clone()) {
+        fail Fail { msg: "no such file or folder: $given; orlok test takes a folder of *.test files, or one *.test file" }
+    }
+    let single = !is_dir(target.clone())
+    let root = if single { std.path.parent(target.clone()) ?? target.clone() } else { target.clone() }
+    let setup_path = "$root/setup.txt"
+    let _setup = load_setup(setup_path.clone())?
+    let paths: Vec<str> = if single { [target.clone()] } else { find_test_files(target.clone())? }
+    let files: Vec<OneFile> = []
+    for p in paths {
+        let text = read_text_or(p.clone(), "")
+        let f = parse_test_text(text, stem_of(p.clone()))
+        let f = OneFile { path: p.clone(), rel: if single { stem_of(p.clone()) } else { rel_of(target.clone(), p.clone()) }, ..f }
+        if f.problem.is_empty() && f.steps.is_empty() {
+            files.push(OneFile { problem: "no steps in this file", ..f })
+        } else {
+            files.push(move f)
+        }
+    }
+    let picked = pick_files(move files, ask.grep.clone(), ask.shard.clone())
+    let out = abs_path(if ask.out.is_empty() { "test-results".clone() } else { ask.out.clone() })
+    let report = if ask.report.is_empty() { "$out/results.xml".clone() } else { abs_path(ask.report.clone()) }
+    try { std.sys.Fs.make_dir_all("$out/failures")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not create $out" } }
+    try { std.sys.Fs.make_dir_all("$out/logs")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not create $out/logs" } }
+    let outcomes: Vec<TestOutcome> = []
+    for f in picked {
+        outcomes.push(TestOutcome { rel: f.rel.clone(), name: f.name.clone(), message: f.problem.clone() })
+    }
+    let pending: Vec<u64> = []
+    let j = 0u64
+    for f in picked {
+        if f.problem.is_empty() { pending.push(j) }
+        j = j + 1
+    }
+    let exe = self_exe()
+    if !pending.is_empty() && exe.is_empty() { fail Fail { msg: "could not find this program to run test workers" } }
+    let group = run_group()
+    let want_workers = if ask.workers > 0 { ask.workers } else { 4u64 }
+    let workers = if want_workers < pending.len() && !pending.is_empty() { want_workers } else if pending.is_empty() { 1u64 } else { pending.len() }
+    say("running ${pending.len()} test file(s) with $workers worker(s)")
+    let began = std.sys.Clock.now()
+    let children: Vec<std.sys.IoChild> = []
+    let metas: Vec<RunMeta> = []
+    let names: Vec<str> = []
+    let next = 0u64
+    let launched = 0u64
+    while next < pending.len() || !children.is_empty() {
+        while next < pending.len() && children.len() < workers {
+            let idx = pending[next]
+            next = next + 1
+            let f = picked[idx].clone()
+            let retries = if f.has_retries { f.retries } else { ask.retries }
+            let base = "$out/failures/${artifact_base(f.rel.clone())}"
+            let log = "$out/logs/${artifact_base(f.rel.clone())}.log"
+            let name = "${group}w$launched"
+            launched = launched + 1
+            names.push(name.clone())
+            let setup_arg = if there(setup_path.clone()) { setup_path.clone() } else { "" }
+            match spawn_worker(exe.clone(), f.path.clone(), setup_arg, retries, base, name, group.clone(), std.path.parent(f.path.clone()) ?? root.clone(), log.clone()) {
+                .Some(ch) => {
+                    children.push(move ch)
+                    metas.push(RunMeta { idx, started: std.sys.Clock.now(), log: move log })
+                }
+                .None => {
+                    let o = TestOutcome { rel: f.rel.clone(), name: f.name.clone(), message: "could not start the test worker (this program is $exe)" }
+                    say("FAIL ${o.rel}: ${o.message}")
+                    outcomes[idx] = move o
+                }
+            }
+        }
+        if children.is_empty() { break }
+        let progressed = false
+        let still_c: Vec<std.sys.IoChild> = []
+        let still_m: Vec<RunMeta> = []
+        while !children.is_empty() {
+            let meta = match try { metas.pop()? } {
+                .Ok(m) => m,
+                .Err(_) => break,
+            }
+            let ch = match try { children.pop()? } {
+                .Ok(c) => c,
+                .Err(_) => break,
+            }
+            match try std.sys.IoChild.try_wait(mut ch) {
+                .Ok(.Some(exit)) => {
+                    progressed = true
+                    std.sys.IoChild.abort(move ch)
+                    let code = match exit {
+                        std.sys.Exit.Code { code } => code.to_u64(),
+                        _ => 9u64,
+                    }
+                    let f = picked[meta.idx].clone()
+                    let o = outcome_of(meta.log.clone(), code, f.rel.clone(), f.name.clone())
+                    let o = TestOutcome { ms: (std.sys.Clock.now() - meta.started) / 1000000, ..o }
+                    if o.ok { say("ok ${o.rel} (${secs_str(o.ms)}s)") } else { say("FAIL ${o.rel}: ${o.message}") }
+                    outcomes[meta.idx] = move o
+                }
+                .Ok(.None) => {
+                    let over = ask.timeout_ms > 0 && std.sys.Clock.now() - meta.started > ask.timeout_ms * MS
+                    if over {
+                        progressed = true
+                        std.sys.IoChild.abort(move ch)
+                        let f = picked[meta.idx].clone()
+                        let o = TestOutcome { rel: f.rel.clone(), name: f.name.clone(), message: "timed out after ${ask.timeout_ms} ms; its log is ${meta.log}", ms: (std.sys.Clock.now() - meta.started) / 1000000 }
+                        say("FAIL ${o.rel}: ${o.message}")
+                        outcomes[meta.idx] = move o
+                    } else {
+                        still_c.push(move ch)
+                        still_m.push(move meta)
+                    }
+                }
+                .Err(_) => {
+                    progressed = true
+                    std.sys.IoChild.abort(move ch)
+                    let f = picked[meta.idx].clone()
+                    let o = TestOutcome { rel: f.rel.clone(), name: f.name.clone(), message: "the test worker was lost; its log is ${meta.log}", ms: (std.sys.Clock.now() - meta.started) / 1000000 }
+                    say("FAIL ${o.rel}: ${o.message}")
+                    outcomes[meta.idx] = move o
+                }
+            }
+        }
+        for ch in move still_c { children.push(move ch) }
+        for m in move still_m { metas.push(move m) }
+        if !progressed { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+    for ch in move children { std.sys.IoChild.abort(move ch) }
+    for name in names {
+        if (try home(name.clone())) is .Ok(d) { let _ = try shut(d, false) }
+    }
+    if (try home("+$group")) is .Ok(host) {
+        let _ = try shut(host.clone(), false)
+        let _ = try std.sys.Fs.remove("$host.lock")
+    }
+    let total_ms = (std.sys.Clock.now() - began) / 1000000
+    let report_dir = std.path.parent(report.clone()) ?? out.clone()
+    try { std.sys.Fs.make_dir_all(report_dir)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not create $report_dir" } }
+    if !write_or(report.clone(), junit_report(given.clone(), outcomes.clone())) {
+        fail Fail { msg: "could not write the report to $report" }
+    }
+    let failures = 0u64
+    for o in outcomes {
+        if !o.ok { failures = failures + 1 }
+    }
+    let n = outcomes.len()
+    if n == 0 { say("(no test files matched)") }
+    for o in outcomes {
+        if o.ok { continue }
+        say("FAIL ${o.rel}: ${o.message}")
+        if !o.shot.is_empty() { say("  screenshot: ${o.shot}") }
+        if !o.console_file.is_empty() { say("  console: ${o.console_file}") }
+        if !o.network_file.is_empty() { say("  network: ${o.network_file}") }
+    }
+    say("$n test(s): ${n - failures} passed, $failures failed in ${secs_str(total_ms)}s")
+    say("JUnit: $report")
+    if failures > 0 { 1u8 } else { 0u8 }
+}

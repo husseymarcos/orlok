@@ -2660,3 +2660,174 @@ test "browser: one storage item is deleted, from the store asked for" {
         assert said[8] == "(empty)"
     }
 }
+
+test "test options are parsed and bad ones refused" {
+    let ask = parse(["test", "suite", "--grep", "login", "--shard", "2/5", "--workers", "3", "--retries", "2", "--out", "results", "--report", "junit.xml"])?
+    assert ask.words[0] == "test" && ask.words[1] == "suite"
+    assert ask.grep == "login" && ask.shard == "2/5" && ask.workers == 3 && ask.retries == 2 && ask.out == "results" && ask.report == "junit.xml"
+    assert parse(["test", "suite", "--retries", "0"])?.retries == 0
+    assert parse_shard("2/5") == .Some((2u64, 5u64))
+    assert parse_shard("1/1") == .Some((1u64, 1u64))
+    assert parse_shard("0/5") is .None
+    assert parse_shard("6/5") is .None
+    assert parse_shard("2/0") is .None
+    assert parse_shard("2") is .None
+    assert parse_shard("a/b") is .None
+    assert parse_shard("2/5/1") is .None
+    assert in_shard(0, (1, 3)) && !in_shard(0, (2, 3)) && in_shard(4, (2, 3))
+    assert valid_arity("test", 2)
+    assert !valid_arity("test", 1)
+    assert !valid_arity("test", 3)
+    assert takes_value("--shard") && takes_value("--grep") && takes_value("--workers") && takes_value("--retries") && takes_value("--out") && takes_value("--report")
+    let bad: Vec<Vec<str>> = [["test", "suite", "--workers", "0"], ["test", "suite", "--retries", "soon"], ["test", "suite", "--shard", "3/2"], ["test", "suite", "--shard", "x"], ["test", "suite", "--out", ""], ["click", "Go", "--grep", "x"], ["see", "--workers", "2"], ["url", "--retries", "1"], ["open", "x", "--out", "r"]]
+    for b in bad {
+        assert (try parse(b)).is_err()
+    }
+}
+
+test "test files parse directives, comments and steps" {
+    let f = parse_test_text("# a comment\n\n# name: checkout works\n# retries: 2\nopen example.com\norlok click \"Pay now\"\nexpect title Done # inline comment\n", "cart")
+    assert f.problem.is_empty()
+    assert f.name == "checkout works"
+    assert f.has_retries && f.retries == 2
+    assert f.steps.len() == 3
+    assert f.steps[1][0] == "click" && f.steps[1][1] == "Pay now"
+    let plain = parse_test_text("open example.com\n", "cart")
+    assert plain.name == "cart" && !plain.has_retries && plain.steps.len() == 1
+    let bad_retries = parse_test_text("# retries: soon\nopen example.com\n", "cart")
+    assert bad_retries.problem.contains("bad retries") && bad_retries.problem.contains("line 1")
+    for line in ["close", "batch", "tab 2", "attach 9222", "test suite", "click Go --name bob", "open example.com --share shop", "open example.com --profile ./p", "boguscommand x"] {
+        let g = parse_test_text("$line\n", "cart")
+        assert !g.problem.is_empty()
+    }
+    let owned = parse_test_text("open example.com\nclose\n", "cart")
+    assert owned.problem.contains("line 2") && owned.problem.contains("runner owns")
+    assert stem_of("/a/b/login.test") == "login"
+    assert stem_of("/a/b/login") == "login"
+    assert rel_of("/suite", "/suite/auth/login.test") == "auth/login.test"
+    assert rel_of("/suite", "/other/login.test") == "login"
+    assert artifact_base("auth/login.test") == "auth__login"
+    assert artifact_base("a b.test") == "a_b"
+}
+
+test "grep and shard pick from the sorted files" {
+    let files: Vec<OneFile> = [
+        OneFile { rel: "a.test", name: "alpha" },
+        OneFile { rel: "auth/login.test", name: "login works" },
+        OneFile { rel: "cart.test", name: "Cart" },
+        OneFile { rel: "zeta.test", name: "last" },
+    ]
+    let all = pick_files(files.clone(), "", "")
+    assert all.len() == 4
+    let grepped = pick_files(files.clone(), "LOGIN", "")
+    assert grepped.len() == 1 && grepped[0].rel == "auth/login.test"
+    let by_name = pick_files(files.clone(), "cart", "")
+    assert by_name.len() == 1 && by_name[0].name == "Cart"
+    let shard1 = pick_files(files.clone(), "", "1/2")
+    assert shard1.len() == 2 && shard1[0].rel == "a.test" && shard1[1].rel == "cart.test"
+    let shard2 = pick_files(files.clone(), "", "2/2")
+    assert shard2.len() == 2 && shard2[0].rel == "auth/login.test" && shard2[1].rel == "zeta.test"
+    let both = pick_files(files.clone(), "login", "2/2")
+    assert both.is_empty()
+}
+
+test "test files are discovered under a folder, and setup steps load" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let _ = try std.sys.Fs.make_dir_all("$root/auth")
+        let _ = try std.sys.write_text("$root/a.test", "open example.com\n")
+        let _ = try std.sys.write_text("$root/auth/b.test", "open example.com\n")
+        let _ = try std.sys.write_text("$root/notes.txt", "not a test\n")
+        let _ = try std.sys.write_text("$root/setup.txt", "# setup\nopen example.com\nwait Ready\n")
+        let found = match try find_test_files(root.clone()) {
+            .Ok(f) => f,
+            .Err(_) => [],
+        }
+        let setup = match try load_setup("$root/setup.txt") {
+            .Ok(s) => s,
+            .Err(_) => [],
+        }
+        let none = match try load_setup("$root/missing.txt") {
+            .Ok(s) => s,
+            .Err(_) => [],
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert found.len() == 2
+        assert found[0].ends_with("/a.test") && found[1].ends_with("/auth/b.test")
+        assert setup.len() == 2 && setup[0][0] == "open" && setup[1][0] == "wait"
+        assert none.is_empty()
+    }
+}
+
+/// One page and the verdicts of running two files through the worker core in two sessions
+/// of one shared Chrome: setup opens the page, the good file uses it, the bad file fails.
+fn test_files_flow(root: str) -> (TestOutcome, TestOutcome, TestOutcome, bool, bool, str) needs { World } fails { Fail, std.sys.IoError } {
+    let page = "$root/page.html"
+    std.sys.write_text(page.clone(), "<title>Shop</title><button id=go onclick=\"localStorage.k='yes';document.title='Done'\">Go</button>")?
+    let setup: Vec<Vec<str>> = [["open", page.clone()]]
+    let host = "$root/+g"
+    let good = run_test_file("$root/s1", host.clone(), setup.clone(), [["click", "Go"], ["expect", "title", "Done"], ["expect", "Go", "visible"]], 0, "$root/art-good")
+    let bad = run_test_file("$root/s2", host.clone(), setup.clone(), [["expect", "MissingThing", "visible", "--timeout", "300"]], 1, "$root/art-bad")
+    let leaked = run_test_file("$root/s2", host.clone(), setup.clone(), [["storage", "delete", "k"]], 0, "$root/art-leak")
+    let shot_ok = match try std.sys.Fs.read("$root/art-bad.png") {
+        .Ok(bytes) => (png_decode(bytes.view_of())).is_some(),
+        .Err(_) => false,
+    }
+    let net = read_text_or("$root/art-bad.network.log", "")
+    let gone = !there("$root/art-good.png") && !there("$root/s1") && !there("$root/+g")
+    (good, bad, leaked, shot_ok, gone, net)
+}
+
+@tag("browser")
+test "browser: test files run in their own sessions, retry, and keep failure artifacts" {
+    provide { std.sys.Host } {
+        let _ = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let got: Option<(TestOutcome, TestOutcome, TestOutcome, bool, bool, str)> = try test_files_flow(root.clone())
+        std.r#test.TempDir.close(move tmp)?
+        let .Some((good, bad, leaked, shot_ok, gone, net)) = got else { fail Fail { msg: "could not run the test files" } }
+        std.r#test.assert_msg(good.ok, "good file failed: ${good.message}")
+        assert good.attempts == 1
+        assert !bad.ok
+        assert bad.attempts == 2
+        assert bad.message.contains("MissingThing")
+        assert bad.shot.ends_with("art-bad.png")
+        assert bad.console_file.ends_with("art-bad.console.log")
+        assert bad.network_file.ends_with("art-bad.network.log")
+        assert shot_ok
+        assert net.contains("page.html")
+        assert !leaked.ok
+        assert leaked.message.contains("has no k")
+        assert gone
+    }
+}
+
+test "junit reports totals and escapes failure text" {
+    assert xml_escape("a<b>&\"c\"") == "a&lt;b&gt;&amp;&quot;c&quot;"
+    assert xml_escape("it's") == "it&apos;s"
+    assert secs_str(0) == "0.000"
+    assert secs_str(7) == "0.007"
+    assert secs_str(1500) == "1.500"
+    assert secs_str(61234) == "61.234"
+    let outcomes: Vec<TestOutcome> = [
+        TestOutcome { rel: "bad<1>.test", name: "bad \"one\"", ok: false, message: "can't find \"Missing\" & <gone>", attempts: 3, ms: 1500, shot: "/r/failures/bad.png", console_file: "/r/failures/bad.console.log", network_file: "/r/failures/bad.network.log" },
+        TestOutcome { rel: "good.test", name: "good", ok: true, ms: 250 },
+    ]
+    let xml = junit_report("suite<1>", outcomes)
+    assert xml.contains("<testsuites tests=\"2\" failures=\"1\" errors=\"0\" skipped=\"0\" time=\"1.750\">")
+    assert xml.contains("<testsuite name=\"suite&lt;1&gt;\" tests=\"2\" failures=\"1\"")
+    assert xml.contains("<testcase classname=\"bad&lt;1&gt;.test\" name=\"bad &quot;one&quot;\" time=\"1.500\">")
+    assert xml.contains("<failure message=\"can&apos;t find &quot;Missing&quot; &amp; &lt;gone&gt;\" type=\"failure\">")
+    assert xml.contains("(tried 3 times)")
+    assert xml.contains("screenshot: /r/failures/bad.png")
+    assert xml.contains("console: /r/failures/bad.console.log")
+    assert xml.contains("<testcase classname=\"good.test\" name=\"good\" time=\"0.250\"/>")
+    let verdict = read_result("noise\n${result_line(TestOutcome { ok: true, attempts: 1 })}\nmore noise\n")
+    assert verdict.ok && verdict.attempts == 1
+    let failed = read_result(result_line(TestOutcome { message: "no \"Go\"", attempts: 2, shot: "/x.png" }))
+    assert !failed.ok && failed.attempts == 2 && failed.message == "no \"Go\"" && failed.shot == "/x.png"
+    assert read_result("nothing here").attempts == 0
+}
+

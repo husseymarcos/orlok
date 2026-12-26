@@ -203,14 +203,19 @@ fn hand_over(dir: str, port: u16, tid: str, dim: str) needs { World } {
     while !there("$dir/orlok.sock") && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(1)) }
 }
 
-/// Runs this same program again in the background.
-fn spawn_self(args: Vec<str>, log: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let exe = try { std.sys.Fs.read_link("/proc/self/exe")? } catch { std.sys.IoError { .. } => {
+/// This program's own path, for running itself again.
+fn self_exe() -> str needs { std.sys.Fs, std.sys.Env } {
+    try { std.sys.Fs.read_link("/proc/self/exe")? } catch { std.sys.IoError { .. } => {
         match std.sys.Env.arg0_bytes() {
             .Some(b) => try { std.text.from_utf8_slice(b.view_of())? } catch { std.Malformed { .. } => "" },
             .None => "",
         }
     } }
+}
+
+/// Runs this same program again in the background.
+fn spawn_self(args: Vec<str>, log: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let exe = self_exe()
     if exe.is_empty() { return }
     if (try std.sys.spawn_io(std.sys.Command { args: args.clone(), ..std.sys.command(exe) }, std.sys.SpawnOptions {
         stdin: .Null, stdout: .Null, stderr: .File { path: log.clone() }, own_group: false, reset_sigpipe: true, detached: true,

@@ -39,7 +39,7 @@ a page into a shadow root. `see` also lists the contents of iframes from this si
 - **Interaction:** `click` (`--follow` goes to the tab it opens), `dblclick`, `rightclick`, `hover`, `drag`, `drop` (`--path FILE`, `--data TYPE=VALUE`), `type` (`--append`; without a field it types into whatever has focus), `select`, `check`/`uncheck`, `upload`, `press` (supports chords like `Control+a`, `Shift+Tab`), `scroll`, `record` (prints what a person does in a `--headed` window as commands for `batch`)
 - **Keyboard & mouse:** `keydown`/`keyup KEY`, `mousemove X Y`, `mousedown`/`mouseup [left|right|middle]`, `mousewheel DX DY`, for canvas apps, games and maps
 - **Inspection & capture:** `see` (`--find TEXT` filters it), `url`, `title`, `text`, `html`, `wait` (`--gone`, `--url`, `--timeout`), `expect` (checks that retry, below), `shot` (`--full`, `--scale`, `--el`), `pdf`, `downloads`, `console` (`error|warning|clear`), `network`, `eval`, `trace start|stop FILE.html` (every command with its screenshot, console and network in one HTML file), `video start|stop FILE.webm|FILE.png` (record the page as a video), `locator` (the best way to refer to an element, outlined on the page; `locator clear` removes the outline)
-- **State, emulation & mocking:** `cookies` (`get|set|delete|clear`, `--domain`), `storage` (`get|set|delete|clear`, `--session`), `state save|load`, `header`, `emulate` (`dark|light|print|screen|offline|phone|geo|tz|ua|reduced-motion|forced-colors|contrast|locale|permissions|reset`), `route` (mock/abort requests), `script`, `clock`, `auth`, `dialog`, `batch` (multi-step stdin over one connection), `close`
+- **State, emulation & mocking:** `cookies` (`get|set|delete|clear`, `--domain`), `storage` (`get|set|delete|clear`, `--session`), `state save|load`, `header`, `emulate` (`dark|light|print|screen|offline|phone|geo|tz|ua|reduced-motion|forced-colors|contrast|locale|permissions|reset`), `route` (mock/abort requests), `script`, `clock`, `auth`, `dialog`, `batch` (multi-step stdin over one connection), `test DIR` (run `*.test` files in parallel, below), `close`
 
 ### Checks that wait
 
@@ -88,6 +88,45 @@ orlok batch < flow.txt
 - Typed values are printed as they are, passwords included: keep the file like a secret. Text typed across lines becomes one line with spaces.
 - Recording listens to the top page, not inside iframes. Hovering, scrolling and file uploads are not recorded.
 - `orlok locator "Pay"` prints the best way to refer to an element — a test id first, then role and name, a field's label, exact text, or a CSS selector — verifies it finds that element, and outlines it. Give the printed line to `click`/`type` as it is, `--nth` included when it prints one.
+
+### Running test files
+
+`orlok test DIR` runs every `*.test` file under DIR (subfolders included, in path order) and reports one result per file. A test file is the commands you would type, one per line; `#` starts a comment. An optional `setup.txt` beside the tests runs before every file, in the same session, so a login done there is there for the steps. Each file gets its own browser session in one shared Chrome (the `open --share` machinery): its cookies, storage, downloads and tabs start empty and stay its own, and a retry starts from an empty session again. Files run in parallel, `--workers N` at a time (default 4). Steps run in the folder that holds the file, so `expect shot baseline.png` finds the baseline beside the test; an `open` URL is written as usual (an absolute path, `localhost:3000`, a full address). The runner owns the session, so `batch`, `close`, `tab`, `tabs`, `attach` and `test` cannot be steps, and neither can `--name`, `--share`, `--profile`, `--headed` or `--proxy`. A step may start with `orlok`, which is ignored. Two comment directives tune a file: `# name: TEXT` sets its report name (default: the file name) and `# retries: N` overrides `--retries` for that file. A file that cannot be read as steps fails with the reason and its line number, without stopping the others.
+
+```sh
+# tests/setup.txt
+open localhost:3000/login
+type Email ana@example.com
+click "Sign in"
+wait Dashboard
+```
+```sh
+# tests/cart.test
+# name: add to cart
+click "Add product"
+expect "Checkout" visible
+click Checkout
+expect url "*/checkout/*"
+expect shot checkout.png
+```
+
+| Option | Meaning |
+|---|---|
+| `--grep TEXT` | Only files whose relative path or name contains TEXT (case-insensitive). |
+| `--shard I/N` | Only shard I of N: of the filtered files in path order, file j (from 0) goes to shard `j % N + 1` on every machine, so run `--shard 1/4` … `--shard 4/4` on four machines and merge the reports. |
+| `--workers N` | Files at once (default 4). |
+| `--retries N` | Retry a failed file N more times, each time in a fresh session (default 0; `# retries:` in a file wins). |
+| `--out DIR` | Folder for the report and failure artifacts (default `test-results`). |
+| `--report FILE` | Where the JUnit report goes (default `DIR/results.xml` inside `--out`). |
+| `--timeout MS` | Give up on a file (all its tries) after MS; its log is kept. |
+
+It writes a JUnit report (`testsuites`/`testsuite`/`testcase`, one testcase per file, `failure` with the message for a failed file) and, per failure, `DIR/failures/NAME.png`, `NAME.console.log` and `NAME.network.log` from the last try, named after the file's path (`auth/login.test` becomes `auth__login`). Every file's step output is in `DIR/logs/NAME.log`. Exit is 1 when any file failed, 0 when all passed (a filter or shard that matches nothing passes with an empty report); `--json` wraps the summary as usual.
+
+```sh
+orlok test tests --workers 4 --retries 1        # inspect test-results/results.xml
+orlok test tests --shard 2/4 --report shard2.xml
+orlok test tests/cart.test                       # one file
+```
 
 ### Before the page loads
 
