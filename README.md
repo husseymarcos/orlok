@@ -22,20 +22,49 @@ orlok close
 Chrome stays open between commands, so the page, the login and the form you were filling in are
 still there. Elements are found by the text a person would read, and clicks and typing go
 through Chrome's real input, not a script. Each command waits for the page to finish loading.
-Open shadow roots are searched too, by text and by `css=`; one selector can't cross from a page into
-a shadow root.
+Wherever text works, so do `role=button[name="Go"]`, `label=Email`, `placeholder=Search`,
+`testid=pay`, exact `text="Go"` or a pattern like `text=/^go$/i`, and `css=#save`. Add
+`--in "Order summary"` to look only inside one part of the page, such as a section or a table row.
+Open shadow roots and the selected iframe are searched too; one `css=` selector can't cross from
+a page into a shadow root.
 
 ## Commands
 
-- **Navigation & tabs:** `open`, `back`, `forward`, `reload`, `tabs`, `tab N|new|close`, `frame SEL|top`
+- **Navigation & tabs:** `open`, `back`, `forward`, `reload`, `resize WxH`, `tabs`, `tab N|new|close`, `frame SEL|top`
 - **Interaction:** `click` (`--follow` goes to the tab it opens), `dblclick`, `rightclick`, `hover`, `drag`, `drop` (`--path FILE`, `--data TYPE=VALUE`), `type` (`--append`; without a field it types into whatever has focus), `select`, `check`/`uncheck`, `upload`, `press` (supports chords like `Control+a`, `Shift+Tab`), `scroll`
 - **Keyboard & mouse:** `keydown`/`keyup KEY`, `mousemove X Y`, `mousedown`/`mouseup [left|right|middle]`, `mousewheel DX DY`, for canvas apps, games and maps
 - **Inspection & capture:** `see`, `url`, `title`, `text`, `html`, `wait` (`--gone`, `--url`, `--timeout`), `shot` (`--full`, `--scale`, `--el`), `pdf`, `downloads`, `console` (`error|warning|clear`), `network`, `eval`
-- **State, emulation & mocking:** `cookies` (`get|set|delete|clear`, `--domain`), `storage` (`get|set|delete|clear`, `--session`), `state save|load`, `header`, `emulate` (`dark|light|print|screen|offline|phone|geo|tz|ua`), `route` (mock/abort requests), `dialog`, `batch` (multi-step stdin over one connection), `close`
+- **State, emulation & mocking:** `cookies` (`get|set|delete|clear`, `--domain`), `storage` (`get|set|delete|clear`, `--session`), `state save|load`, `header`, `emulate` (`dark|light|print|screen|offline|phone|geo|tz|ua|reduced-motion|forced-colors|contrast|locale|permissions|reset`), `route` (mock/abort requests), `script`, `clock`, `auth`, `dialog`, `batch` (multi-step stdin over one connection), `close`
+
+### Before the page loads
+
+These need an open browser (`orlok open about:blank` will do), apply to every later page and new
+tab, and last until `close`.
+
+```sh
+orlok script add "window.flags={beta:true}"  # or a FILE.js; runs before the page's own scripts
+orlok clock freeze 2030-01-31T09:00          # the date stands still; timers keep running
+orlok clock advance 30m                      # moves the date, and timers that are now due fire once
+orlok clock set 2030-01-31T09:00             # the date runs on from here; `clock reset` undoes it
+orlok auth ana made-up-password localhost:3000
+orlok open https://localhost:8443 --insecure
+orlok open example.com --proxy user:made-up-password@proxy.test:8080
+```
+
+- Each script runs inside a function: write `window.x = 1`, not `var x = 1`, to share a value.
+- `clock` changes `Date`, `setTimeout` and `setInterval`, not `performance.now()`, `Intl` defaults,
+  `Temporal` or workers.
+- `auth` answers any site that asks, unless you name one. Chrome remembers a login that worked:
+  to use another one on the same site, `close` first.
+- `--insecure` accepts self-signed certificates until `close`. It is off unless you ask for it.
+- `--proxy` is chosen when Chrome starts, and also carries requests to `localhost`. Write special
+  characters in the password as `%40`.
+- They don't reach frames from another site, or a window a page opens by itself until you switch
+  to it with `--follow` or `tab N` and reload.
 
 ## Install
 
-You need [`chrome-headless-shell`](https://googlechromelabs.github.io/chrome-for-testing/).
+You need [`chrome-headless-shell`](https://googlechromelabs.github.io/chrome-for-testing/) or a current Google Chrome; set `ORLOK_CHROME` to choose which one Orlok drives.
 
 **Homebrew (macOS Apple silicon, Linux x86_64):**
 
@@ -81,7 +110,12 @@ median of 9 runs):
 
 ## Good to know
 
-- `--phone` sets the viewport to 360x740 with touch emulation and the user agent of Safari on iOS 26.
+- `--phone` is a 360x740 screen with 3 pixels per point, touch, mobile layout and the user agent of Safari on iOS 26.
+  `--device "iPhone 15"` emulates a real one: iPhone SE, 15, 15 Pro Max and 17, Pixel 8, Galaxy S24, iPad Mini and
+  iPad Air, at the size of their full screen. Either lasts until `orlok emulate reset`, which also brings back the
+  size from before.
+- Screenshots have the pixel density of the emulated device. `--scale 1` makes them smaller.
+- `orlok emulate permissions geolocation,camera=denied` answers permission prompts ahead of time.
 - Chrome closes by itself after 15 minutes without a command, and its cookies go with it. Files it
   downloaded stay until the next `open`. Set `ORLOK_IDLE` to other minutes, or to 0 to keep it open.
   A `--headed` window is never closed for you.
@@ -105,8 +139,7 @@ median of 9 runs):
   inspected with `orlok console` and `orlok network`. Both show failed requests with their address.
 - While Chrome is open, other programs on your computer can control it, as with any browser in
   remote debugging mode. `close` quits it and deletes its cookies.
-- Every pull request is tested with `chrome-headless-shell` on Linux (x86_64) and macOS (Apple silicon).
-  Current versions of Google Chrome start but can't open pages yet.
+- Every pull request is tested with `chrome-headless-shell` on Linux (x86_64) and macOS (Apple silicon), and with Google Chrome on Linux.
 
 ## License
 

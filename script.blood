@@ -63,22 +63,70 @@ return async(e,until)=>{
 }})();
 "##
 
-/// Finds the best visible match, scrolls to it and says where to press.
-const FIND: str = r##"
-const low=s=>flat(s).toLowerCase(),want=low(q);let hits=[];
-if(q.startsWith("css=")){hits=deep(q.slice(4)).filter(seen)}
-else{
- // Plain text that can't match is ruled out without asking for layout. Beyond ASCII, CSS capitals can change the letters.
- const dull=e=>{if(e.childElementCount||!e.firstChild||e.shadowRoot)return false;const t=e.textContent;return!/[^\x00-\x7f]/.test(t)&&!low(t).includes(want)};
- const rank=e=>{let best=0;for(const n of called(e,dull)){const l=low(n);if(l===want)return 3;best=Math.max(best,l.startsWith(want)?2:l.includes(want)?1:0)}return best};
- let best=1;
- for(const e of deep(typing?FIELDS:BUTTONS)){const r=rank(e);if(r<best||!seen(e))continue;if(r>best){best=r;hits=[]}hits.push(e)}
+/// Turns TEXT into elements, for every command that takes one: `seek(TEXT, use, part)` gives the best matches
+/// in page order. `use` is "press" (anything), "field", "file", "read" (one element) or "wait". `part` is the
+/// TEXT of `--in`, or "". Goes after `EYES`.
+const SEEK: str = r##"
+const low=s=>flat(s).toLowerCase(),any=()=>true,halt=m=>{const e=new Error(m);e.stack=m;throw e};
+// How well a name fits a value: 3 all of it, 2 its start, 1 a part. "Go" wants the whole name with the same capitals and
+// /go/i is a regular expression, unless `raw`. `may` says if the letters are there at all, whatever CSS does to their case.
+const fits=(v,raw)=>{
+ const r=!raw&&/^\/(.+)\/([a-z]*)$/s.exec(v),quoted=!raw&&/^"(.*)"$/s.exec(v);
+ if(r){let re;try{re=new RegExp(r[1],r[2].replace(/[gy]/g,""))}catch(e){halt(e.message)}return{one:n=>re.test(n)?3:0,may:any}}
+ const want=low(quoted?quoted[1]:v),same=quoted&&flat(quoted[1]);
+ return{want,one:quoted?n=>n===same?3:0:n=>{const l=low(n);return l===want?3:l.startsWith(want)?2:l.includes(want)?1:0},may:t=>low(t).includes(want)}};
+const most=(ns,fit)=>{let b=0;for(const n of ns){const r=fit.one(n);if(r===3)return 3;b=Math.max(b,r)}return b};
+const best=(l,rank,see)=>{let top=1,out=[];for(const e of l){const r=rank(e);if(r<top||!see(e))continue;if(r>top){top=r;out=[]}out.push(e)}return out};
+// What has a role without saying so.
+const HEADS="h1,h2,h3,h4,h5,h6",ROLES={button:"button,summary,input:is([type=button],[type=submit],[type=reset],[type=image],[type=file])",link:"a[href],area[href]",checkbox:"input[type=checkbox]",radio:"input[type=radio]",textbox:"textarea,input:not([type],[list]),input:is([type=text],[type=email],[type=tel],[type=url]):not([list])",searchbox:"input[type=search]:not([list])",spinbutton:"input[type=number]",slider:"input[type=range]",combobox:"select:not([multiple],[size]),input[list]",listbox:"select:is([multiple],[size])",option:"option",heading:HEADS,img:"img:not([alt=''])",list:"ul,ol,menu",listitem:"li",navigation:"nav",main:"main",complementary:"aside",region:"section:is([aria-label],[aria-labelledby])",form:"form",article:"article",dialog:"dialog",table:"table",row:"tr",cell:"td",columnheader:"thead th,th[scope=col]",rowheader:"th[scope=row]",paragraph:"p",separator:"hr",progressbar:"progress",meter:"meter",status:"output",group:"fieldset,details"};
+// Around a text, the part of the page it belongs to: a section, row or list item, or the closest box with something else to press.
+const PARTS="section,article,aside,nav,form,fieldset,dialog,details,table,tr,li,figure"+["region","article","complementary","navigation","form","group","dialog","alertdialog","tabpanel","row","listitem"].map(r=>`,[role=${r}]`).join("");
+const around=e=>{
+ const level=h=>+(h.getAttribute("aria-level")||h.tagName[1])||2,head=HEADS+",[role=heading]",rivals=e.matches(head)?deep(head).filter(h=>h!==e&&level(h)<=level(e)):[];
+ const others=deep(BUTTONS).filter(o=>!inside(e,o)&&!inside(o,e));let at=e;
+ for(let p=up(e);p&&!p.matches("html,body,main,[role=main]")&&!rivals.some(h=>inside(p,h));p=up(p)){at=p;if(p.matches(PARTS)||others.some(o=>inside(p,o)&&seen(o)))break}
+ return at};
+const parts=q=>{
+ const[,kind,v]=/^(css|role|testid|label|placeholder|text)=(.*)$/s.exec(q)||[,"",q];
+ if(kind&&kind!=="text")return seek(q,kind==="css"?"read":"wait","");
+ const fit=fits(v,!kind),head=HEADS+",[role=heading],legend,caption,summary";
+ const near=best(deep(head+",[aria-label],[aria-labelledby]").filter(e=>e.matches(head)||!e.matches(BUTTONS)),e=>most(called(e),fit),seen);
+ return near.length?near.map(e=>e.matches(head)?around(e):e):seek(q,"wait","").map(around)};
+const seek=(q,use,part)=>{
+ const whole=part?parts(part):null,here=e=>!whole||whole.some(o=>o!==e&&inside(o,e)),pool=s=>whole?deep(s).filter(here):deep(s);
+ if(q.startsWith("css=")){const l=pool(q.slice(4));return use==="read"||use==="file"?l:l.filter(seen)}
+ const[,kind,v]=/^(role|testid|label|placeholder|text)=(.*)$/s.exec(q)||[,"",q];
+ if(kind&&kind!=="text"){
+  const fit=fits(kind==="testid"&&!/^(".*"|\/.+\/[a-z]*)$/s.test(v)?`"${v}"`:v);let l,rank;
+  if(kind==="role"){
+   const m=/^([a-z-]+)(?:\[name=(.*)\])?$/s.exec(v);if(!m)halt(`can't read ${q}; try role=button[name="Go"]`);
+   const name=m[2]===undefined?null:fits(m[2]);
+   l=pool(`[role~=${m[1]}]`+(ROLES[m[1]]?","+ROLES[m[1]]:"")).filter(e=>{const r=flat(e.getAttribute("role")).split(" ")[0];return!r||r===m[1]});
+   rank=e=>name?name.one(first(e)||""):3;
+  }else if(kind==="testid"){l=pool("[data-testid]");rank=e=>fit.one(e.dataset.testid)}
+  else if(kind==="placeholder"){l=pool("[placeholder]");rank=e=>fit.one(flat(e.getAttribute("placeholder")))}
+  else{l=pool("[aria-label],[aria-labelledby],button,meter,output,progress,"+FIELDS);rank=e=>most([e.getAttribute("aria-label"),by(e),...(tags().get(e)||[]).map(words)].map(flat).filter(Boolean),fit)}
+  if(use==="field")l=l.filter(e=>e.matches(FIELDS));
+  if(use==="file")l=l.filter(e=>e.matches("input[type=file]"));
+  return best(l,rank,use==="file"?any:seen);
+ }
+ const fit=fits(v,!kind);
+ // File inputs are often hidden, and a page with a single one needs no name for it.
+ if(use==="file"){const all=pool("input[type=file]"),l=best(all,e=>{const r=most(names(e),fit);return r===2?1:r},any);return!l.length&&all.length===1&&(fit.want===""||fit.want==="file")?all:l}
+ if(use==="read"&&!kind){const l=pool(BUTTONS+",h1,h2,h3,p,div,section,article"),e=l.find(e=>names(e).some(n=>low(n)===fit.want)&&seen(e))||l.find(e=>low(words(e)).includes(fit.want)&&seen(e));return e?[e]:[]}
+ // Text that can't match is ruled out without asking for layout. Beyond ASCII, CSS capitals can change the letters.
+ const dull=e=>{if(e.childElementCount||!e.firstChild||e.shadowRoot)return false;const t=e.textContent;return!/[^\x00-\x7f]/.test(t)&&!fit.may(t)};
+ let hits=best(pool(use==="field"?FIELDS:BUTTONS),e=>most(called(e,dull),fit),seen);
  // Any other text: a box without it has nothing inside to look at, unless it has no layout of its own.
- if(!hits.length&&!typing){const walk=p=>{if(p.shadowRoot)walk(p.shadowRoot);for(const e of p.children){const t=words(e),has=low(t).includes(want);if(!has&&t!==undefined&&getComputedStyle(e).display!=="contents")continue;if(has&&seen(e))hits.push(e);walk(e)}};walk(document.body)}
+ if(!hits.length&&use!=="field"){const walk=p=>{if(p.shadowRoot)walk(p.shadowRoot);for(const e of p.children){const t=words(e);if(!fit.may(t)&&t!==undefined&&getComputedStyle(e).display!=="contents")continue;if(fit.one(flat(t))&&here(e)&&seen(e))hits.push(e);walk(e)}};walk(document.body)}
  // Keep the innermost.
  const outer=new Set();for(const e of hits)for(let p=up(e);p&&!outer.has(p);p=up(p))outer.add(p);
- hits=hits.filter(e=>!outer.has(e));
-}
+ return hits.filter(e=>!outer.has(e))};
+"##
+
+/// Finds the best visible match, scrolls to it and says where to press.
+const FIND: str = r##"
+const hits=seek(q,typing?"field":"press",part);
 if(!hits.length)return{found:0};
 const frame=()=>new Promise(r=>{requestAnimationFrame(r);setTimeout(r,60)});
 const aim=async e=>{let a=e.getBoundingClientRect();if(a.top<0||a.left<0||a.bottom>innerHeight||a.right>innerWidth){e.scrollIntoView({block:"center",inline:"nearest",behavior:"instant"});a=e.getBoundingClientRect();for(let i=0;i<30;i++){await frame();const b=e.getBoundingClientRect();if(Math.abs(a.x-b.x)+Math.abs(a.y-b.y)<.5)break;a=b}}
@@ -122,5 +170,5 @@ return out.slice(0,200).join("\n")+(out.length+more>200?"\n... "+(out.length+mor
 
 /// `FIND` and `LOOK` as functions, installed once per document by the daemon.
 fn kit() -> str {
-    "window.__orlok_kit={find:async(q,typing,val,nth,append)=>{$EYES$FIND},look:()=>{${EYES}return location.href+\"\\n\"+document.title+\"\\n\"+(()=>{$LOOK})()}};1"
+    "window.__orlok_kit={find:async(q,typing,val,nth,append,part)=>{$EYES$SEEK$FIND},look:()=>{${EYES}return location.href+\"\\n\"+document.title+\"\\n\"+(()=>{$LOOK})()}};1"
 }

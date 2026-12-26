@@ -97,17 +97,20 @@ fn handle_route(ask: Ask, dir: str) needs { World } fails { Fail } {
 
 fn apply_routes(mut c: Chrome, dir: str) needs { World } fails { Fail } {
     let rules = load_routes(dir)
-    if rules.is_empty() { return }
-    let pats = "["
-    let first = true
+    let logins = !c.auth.is_empty() || (c.proxy.get("user") ?? "") != ""
+    // Chrome only asks for a login on requests it pauses, so a login has to pause them all.
+    let pats = if logins { "[{\"urlPattern\":\"*\"}" } else { "[" }
+    let first = !logins
     for r in rules {
         if !first { pats = "$pats," }
         first = false
         pats = "$pats{\"urlPattern\":${quote(r.pattern)}}"
     }
     pats = "$pats]"
+    let none = rules.is_empty()
     c.routes = move rules
-    let _ = c.post("Fetch.enable", "{\"patterns\":$pats}")?
+    if none && !logins { return }
+    let _ = c.post("Fetch.enable", "{\"patterns\":$pats,\"handleAuthRequests\":$logins}")?
 }
 
 fn handle_fetch_paused(mut c: Chrome, m: std.json.Value) needs { std.sys.Net, std.sys.Random } fails { Fail } {
@@ -227,7 +230,7 @@ fn handle_batch(mut c: Chrome, dim: str, dir: str) needs { World } fails { Fail 
         if tokens.is_empty() { continue }
         let sub = parse(tokens)?
         let cmd = if sub.words.is_empty() { "" } else { sub.words[0].clone() }
-        if !valid_arity(cmd, sub.words.len()) { fail Fail { msg: "invalid batch command: $line" } }
+        if !valid_arity(cmd, sub.words.len()) { fail Fail { msg: "invalid batch command: $cmd" } }
         touch(dir, sub.timeout_ms)
         act_attached(mut c, sub, dim, dir)?
     }
