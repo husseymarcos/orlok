@@ -164,6 +164,105 @@ const probe=(q,part,nth,mode,want)=>{
   const pass=matchWant(v,want,true)||(o?matchWant(o,want,true)||low(o)===low(flat(want)):false);
   return{hits:list,pass,found:(o&&o!==v?o+" ("+v+")":v).slice(0,500)||"(empty value)"}}
  return{hits:list}};
+/// The best way to refer to one element, as a TEXT `seek` resolves back to it: from the most durable
+/// (a test id, then role and name, then a field's label) to the least (a plain name). `loc_try` checks
+/// each candidate with `seek` itself and says which match it is, so the answer is one `find` would pick.
+/// Goes after `EYES` and `SEEK`.
+const BEST: str = r##"
+const loc_bare=s=>/^[A-Za-z0-9_:\-.]+$/.test(s)?s:'"'+s.replace(/\\/g,"\\\\").replace(/"/g,'\\"')+'"';
+const loc_q=s=>'"'+s.replace(/\\/g,"\\\\").replace(/"/g,'\\"')+'"';
+const loc_role=e=>{
+ const r=flat(e.getAttribute("role")).split(" ")[0];if(r)return r;
+ const t=e.tagName.toLowerCase();
+ if((t==="a"||t==="area")&&e.hasAttribute("href"))return"link";
+ if(t==="button"||t==="summary")return"button";
+ if(t==="input"){const ty=(e.type||"text").toLowerCase(),m={button:"button",submit:"button",reset:"button",image:"button",checkbox:"checkbox",radio:"radio",search:"searchbox",number:"spinbutton",range:"slider"};return m[ty]||"textbox"}
+ if(t==="textarea")return"textbox";
+ if(t==="select")return e.multiple||e.size>1?"listbox":"combobox";
+ if(/^h[1-6]$/.test(t))return"heading";
+ if(t==="img")return e.alt?"img":null;
+ if(t==="option")return"option";
+ return null};
+const loc_css=e=>{
+ const seg=n=>{let s=n.tagName.toLowerCase(),p=n.parentElement;if(p){const sib=[...p.children].filter(c=>c.tagName===n.tagName);if(sib.length>1)s+=":nth-of-type("+(sib.indexOf(n)+1)+")"}return s};
+ const parts=[];let n=e;
+ while(n&&n.nodeType===1){parts.unshift(seg(n));n=n.parentElement||(n.parentNode&&n.parentNode.host)||null}
+ return parts.join(" > ")};
+const loc_cands=(e,use)=>{
+ const out=[],name=first(e)||"",tid=e.getAttribute("data-testid"),role=loc_role(e),field=use==="field"&&e.matches(FIELDS);
+ if(tid)out.push("testid="+loc_bare(tid));
+ if(field&&name)out.push("label="+loc_bare(name));
+ if(role&&name&&name.length<=80)out.push("role="+role+"[name="+loc_q(name)+"]");
+ const ph=e.getAttribute("placeholder");if(ph)out.push("placeholder="+loc_bare(ph));
+ if(name&&e.matches(BUTTONS+",h1,h2,h3,h4,h5,h6"))out.push("text="+loc_q(name));
+ if(e.id)out.push("css=#"+CSS.escape(e.id));
+ out.push("css="+loc_css(e));
+ if(name)out.push(name);
+ return out};
+const loc_try=(e,use)=>{
+ for(const c of loc_cands(e,use)){try{const hits=seek(c,use==="field"?"field":"press",""),i=hits.indexOf(e);if(i>=0)return{loc:c,nth:i}}catch(_){}}
+ return null};
+"##
+
+/// Outlines an element on the page, until `ms` passes or `__orlok_hl_clear` is called.
+const HIGHLIGHT: str = r##"window.__orlok_hl=(e,ms)=>{let d=document.getElementById("__orlok_hl_el");if(!d){d=document.createElement("div");d.id="__orlok_hl_el";d.style.cssText="position:fixed;pointer-events:none;z-index:2147483647;border:3px solid rgb(225,29,72);background:rgba(225,29,72,0.15);box-shadow:0 0 0 2px rgba(255,255,255,0.85);border-radius:4px";(document.documentElement||document.body).appendChild(d)}const r=e.getBoundingClientRect();d.style.left=Math.max(0,r.left-3)+"px";d.style.top=Math.max(0,r.top-3)+"px";d.style.width=r.width+"px";d.style.height=r.height+"px";d.style.display="block";if(ms)setTimeout(()=>{if(d.isConnected)d.remove()},ms);return d};window.__orlok_hl_clear=()=>{document.getElementById("__orlok_hl_el")?.remove()};"##
+
+/// Listens for what a person does and queues it in `window.__orlok_rec_q` as {k, loc, nth, ...} events
+/// whose `loc` is what `loc_try` found at the time. `__orlok_rec_off()` takes the listeners back out.
+/// Goes after `EYES`, `SEEK`, `BEST` and `HIGHLIGHT`, in the same eval scope.
+const RECORDER: str = r##"
+if(window.__orlok_rec_off)window.__orlok_rec_off();
+let rq=window.__orlok_rec_q;if(!rq){rq=[];window.__orlok_rec_q=rq}
+const rec_obs=new MutationObserver(()=>{kin=null;mix=null;tagged=null;spelt.clear()});rec_obs.observe(document.documentElement,{subtree:true,childList:true});
+const rec_tgt=ev=>{const p=ev.composedPath?ev.composedPath():[],t=p[0]||ev.target;return t&&t.nodeType===1?t:(t&&t.parentElement)||null};
+const rec_loc=(e,use)=>loc_try(e,use)||{loc:first(e)||e.tagName.toLowerCase(),nth:0};
+let rec_last_fill="",rec_suppress=0,rec_down=null,rec_drag=null;
+const rec_push=o=>{const el=o._el;delete o._el;o.at=performance.now();rq.push(o);if(el)window.__orlok_hl(el,1200)};
+const rec_flush=e=>{
+ if(!e||!e.tagName||!e.matches(FIELDS)||e.tagName==="SELECT"||e.matches("input[type=checkbox],input[type=radio],input[type=file]"))return;
+ const v=e.isContentEditable?flat(words(e)):e.value;if(typeof v!=="string")return;
+ const r=rec_loc(e,"field"),key=r.loc+" "+r.nth+" "+v;
+ if(key===rec_last_fill)return;rec_last_fill=key;
+ rec_push({k:"type",loc:r.loc,nth:r.nth,val:v,_el:e})};
+const rec_click=ev=>{
+ const e=rec_tgt(ev);if(!e||!e.tagName)return;
+ if(performance.now()<rec_suppress){rec_suppress=0;return}
+ if(e.matches("input[type=checkbox],input[type=radio],input[type=file],select"))return;
+ // A label sends its own click to its field right after; recording both would press twice.
+ const lab=e.closest?e.closest("label"):null;if(lab&&lab.control)return;
+ const r=rec_loc(e,"press");
+ if(ev.button===2){rec_push({k:"rightclick",loc:r.loc,nth:r.nth,_el:e});return}
+ if(ev.detail>=2){const last=rq[rq.length-1];if(last&&last.k==="click"&&last.loc===r.loc&&last.nth===r.nth&&performance.now()-last.at<800){rq[rq.length-1]={k:"dblclick",loc:r.loc,nth:r.nth,at:performance.now()};window.__orlok_hl(e,1200);return}}
+ rec_push({k:ev.detail>=2?"dblclick":"click",loc:r.loc,nth:r.nth,_el:e})};
+const rec_change=ev=>{
+ const e=rec_tgt(ev);if(!e||!e.tagName)return;
+ if(e.tagName==="SELECT"){const r=rec_loc(e,"field"),t=e.selectedOptions&&e.selectedOptions[0];rec_push({k:"select",loc:r.loc,nth:r.nth,val:t?flat(t.text):"",_el:e});return}
+ if(e.matches("input[type=checkbox]")){const r=rec_loc(e,"press");rec_push({k:e.checked?"check":"uncheck",loc:r.loc,nth:r.nth,_el:e});return}
+ if(e.matches("input[type=radio]")){if(e.checked){const r=rec_loc(e,"press");rec_push({k:"check",loc:r.loc,nth:r.nth,_el:e})}return}
+ rec_flush(e)};
+const rec_key=ev=>{
+ const e=rec_tgt(ev);if(!e||!e.tagName)return;const k=ev.key,field=e.matches(FIELDS);
+ if(k==="Enter"){
+  if(field&&e.tagName!=="SELECT"&&e.tagName!=="TEXTAREA"&&!e.isContentEditable){rec_flush(e);rec_push({k:"press",key:"Enter"})}
+  else if(!field){rec_push({k:"press",key:"Enter",_el:e});rec_suppress=performance.now()+500}
+  return}
+ if(k==="Escape"){rec_push({k:"press",key:"Escape",_el:e});return}
+ if(k==="Tab"){if(field)rec_flush(e);return}
+ if(/^Arrow/.test(k)&&e.matches("select,input[type=range],input[type=number]"))rec_push({k:"press",key:k,_el:e})};
+const rec_down_h=ev=>{rec_down={e:rec_tgt(ev),x:ev.clientX,y:ev.clientY}};
+const rec_drag_push=(from,to)=>{const a=rec_loc(from,"press"),b=rec_loc(to,"press");rec_push({k:"drag",loc:a.loc,nth:a.nth,toloc:b.loc,tonth:b.nth,_el:to});rec_suppress=performance.now()+500};
+const rec_up_h=ev=>{
+ const to=rec_tgt(ev),d=rec_down;rec_down=null;
+ if(!d||!to||rec_drag||!d.e||d.e===to)return;
+ if(Math.hypot(ev.clientX-d.x,ev.clientY-d.y)<=5)return;
+ rec_drag_push(d.e,to)};
+const rec_dragstart=ev=>{rec_drag=rec_tgt(ev)};
+const rec_drop=ev=>{const to=rec_tgt(ev);if(rec_drag&&to&&rec_drag!==to)rec_drag_push(rec_drag,to)};
+const rec_dragend=()=>{rec_drag=null};
+const rec_blur=ev=>{const e=rec_tgt(ev);if(e)rec_flush(e)};
+const recs=[["click",rec_click],["change",rec_change],["keydown",rec_key],["focusout",rec_blur],["mousedown",rec_down_h],["mouseup",rec_up_h],["dragstart",rec_dragstart],["drop",rec_drop],["dragend",rec_dragend]];
+for(const[n,f]of recs)addEventListener(n,f,true);
+window.__orlok_rec_off=()=>{for(const[n,f]of recs)removeEventListener(n,f,true);rec_obs.disconnect();window.__orlok_rec_off=null};
 "##
 
 /// Finds the best visible match, scrolls to it and says where to press.

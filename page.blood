@@ -201,7 +201,7 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
     }
     if !ask.share.is_empty() { let _ = pick_host(ask, dir)? }
     // Ultra-fast path: proxy to the persistent Unix-socket daemon BEFORE touching any files on disk.
-    let use_daemon = cmd != "close" && cmd != "downloads" && cmd != "tabs" && cmd != "tab" && cmd != "batch" && !ask.follow && !(cmd == "open" && ask.headed)
+    let use_daemon = cmd != "close" && cmd != "downloads" && cmd != "tabs" && cmd != "tab" && cmd != "batch" && cmd != "record" && !ask.follow && !(cmd == "open" && ask.headed)
     if use_daemon {
         if try_daemon(dir, raw_args) is .Some(code) { return code }
     }
@@ -215,6 +215,10 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
         let items = try { std.sys.Fs.list(dl)? } catch { std.sys.IoError { .. } => [] }
         for e in items { say("$dl/${e.name}") }
         if items.is_empty() { say("(no downloads)") }
+        return 0u8
+    }
+    if cmd == "record" && ask.words.len() == 2 && ask.words[1] == "stop" {
+        handle_record_stop(dir)?
         return 0u8
     }
     touch(dir, ask.timeout_ms)
@@ -268,16 +272,32 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
     let started = false
     let c = if move live is .Some(c) { move c } else {
         if borrowed(dir) is .Some(b) { fail Fail { msg: "the Chrome on port ${b.0} is gone; end this session with: orlok close" } }
-        if cmd != "open" { fail Fail { msg: NOTHING_OPEN } }
+        if cmd != "open" && cmd != "record" { fail Fail { msg: NOTHING_OPEN } }
         let proxy = if ask.proxy.is_empty() { "" } else { split_proxy(ask.proxy).unwrap_or(Map.new<str, str>()).get("server") ?? "" }
-        let fresh = start_browser(find_browser()?, dir, ask.headed, if ask.size.is_empty() || !ask.device.is_empty() { "1280x800" } else { ask.size.clone() }, ask.profile, proxy)?
+        let fresh = start_browser(find_browser()?, dir, ask.headed || cmd == "record", if ask.size.is_empty() || !ask.device.is_empty() { "1280x800" } else { ask.size.clone() }, ask.profile, proxy)?
         started = true
         // Someone may be using a visible window by hand, so only hidden ones close by themselves.
-        if !ask.headed { spawn_watcher(dir) }
+        if !ask.headed && cmd != "record" { spawn_watcher(dir) }
         move fresh
     }
     defer Chrome.hang_up(move c)
     if c.context != before && !c.context.is_empty() { spawn_watcher(dir) }
+    if cmd == "record" {
+        if ask.words.len() != 2 { fail Fail { msg: "record needs a page to open, or one already open: orlok record URL --headed" } }
+        keep_options(ask, dir, started)?
+        let _ = open_at(mut c, ask.words[1].clone(), ask.size, had, dir, ask.header, true)?
+        handle_record(mut c, dir)
+        flush_logs(dir, c.logs)
+        flush_net_log(dir, c.net_log)
+        flush_sites(mut c, dir)
+        save_str_map("$dir/requests.json", c.requests)?
+        for n in c.notes { std.sys.Stdio.eprintln(n) }
+        if door(dir) is .Some(info) {
+            let now = open_tab(dir)
+            if now.len() == 2 { hand_over(dir, info.0, now[0], now[1]) }
+        }
+        return 0u8
+    }
     if cmd != "open" {
         if had.len() != 2 { fail Fail { msg: NOTHING_OPEN } }
         fail Fail { msg: "that tab is gone; start again with: orlok open URL" }
@@ -383,6 +403,12 @@ fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails {
     if ask.follow && cmd != "click" && cmd != "dblclick" && cmd != "press" { fail Fail { msg: "--follow works with click, dblclick and press" } }
     if cmd == "batch" {
         handle_batch(mut c, dim, dir)?
+        return
+    }
+    if cmd == "record" {
+        prep_active(mut c, dir, ask.header)?
+        if ask.words.len() == 2 { let _ = navigate_to(mut c, arg, false)? }
+        handle_record(mut c, dir)
         return
     }
     if cmd == "console" { handle_console(ask, dir)?; return }
@@ -574,6 +600,8 @@ fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails {
         if !c.warm && there("$dir/emulate.json") { apply_emulation(mut c, dir)? }
         let v = c.eval(arg)?
         say(v.as_str() ?? v.encode())
+    } else if cmd == "locator" {
+        handle_locator(mut c, ask)?
     } else {
         if !c.warm && there("$dir/emulate.json") { apply_emulation(mut c, dir)? }
         shot = move arg
@@ -629,7 +657,7 @@ fn wait_started(mut c: Chrome) needs { Wire } fails { Fail } {
 }
 
 /// `fresh` says the tab was just created and may still be starting.
-fn navigate(mut c: Chrome, to: str, fresh: bool) needs { World } fails { Fail } {
+fn navigate_to(mut c: Chrome, to: str, fresh: bool) -> str needs { World } fails { Fail } {
     let url = full_url(to)
     // Leaving a tab that is still starting can lose the events that say the new page has loaded.
     if fresh { wait_started(mut c)? }
@@ -642,7 +670,11 @@ fn navigate(mut c: Chrome, to: str, fresh: bool) needs { World } fails { Fail } 
     c.settle()?
     let at = if !c.page_url.is_empty() { "${c.page_url}  ${c.page_title}" } else { c.eval("location.href+\"  \"+document.title")?.as_str() ?? "" }
     let code = c.status
-    say(if code == 0 { move at } else { "$code $at" })
+    if code == 0 { move at } else { "$code $at" }
+}
+
+fn navigate(mut c: Chrome, to: str, fresh: bool) needs { World } fails { Fail } {
+    say(navigate_to(mut c, to, fresh)?)
 }
 
 /// Replaces the open tab with a new one, attaches to it and gives its size.
@@ -666,11 +698,17 @@ fn new_tab(mut c: Chrome, size: str, had: Vec<str>, dir: str) -> str needs { Wor
 }
 
 fn open_new(mut c: Chrome, to: str, size: str, had: Vec<str>, dir: str, one_shot_header: str) -> str needs { World } fails { Fail } {
+    open_at(mut c, to, size, had, dir, one_shot_header, false)?
+}
+
+/// `quiet` keeps the opened address off stdout, for `record`, whose stdout is only commands.
+fn open_at(mut c: Chrome, to: str, size: str, had: Vec<str>, dir: str, one_shot_header: str, quiet: bool) -> str needs { World } fails { Fail } {
     let want = new_tab(mut c, size, had, dir)?
     apply_headers(mut c, dir, one_shot_header)?
     apply_emulation(mut c, dir)?
     prepare(mut c, dir)?
-    navigate(mut c, to, true)?
+    let said = navigate_to(mut c, to, true)?
+    if !quiet { say(said) }
     move want
 }
 
