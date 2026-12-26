@@ -30,7 +30,7 @@ a page into a shadow root.
 
 ## Commands
 
-- **Navigation & tabs:** `open`, `back`, `forward`, `reload`, `resize WxH`, `tabs`, `tab N|new|close`, `frame SEL|top`
+- **Navigation & tabs:** `open` (`--profile DIR`), `attach PORT`, `back`, `forward`, `reload`, `resize WxH`, `tabs`, `tab N|new|close`, `frame SEL|top`
 - **Interaction:** `click` (`--follow` goes to the tab it opens), `dblclick`, `rightclick`, `hover`, `drag`, `drop` (`--path FILE`, `--data TYPE=VALUE`), `type` (`--append`; without a field it types into whatever has focus), `select`, `check`/`uncheck`, `upload`, `press` (supports chords like `Control+a`, `Shift+Tab`), `scroll`
 - **Keyboard & mouse:** `keydown`/`keyup KEY`, `mousemove X Y`, `mousedown`/`mouseup [left|right|middle]`, `mousewheel DX DY`, for canvas apps, games and maps
 - **Inspection & capture:** `see`, `url`, `title`, `text`, `html`, `wait` (`--gone`, `--url`, `--timeout`), `expect` (checks that retry, below), `shot` (`--full`, `--scale`, `--el`), `pdf`, `downloads`, `console` (`error|warning|clear`), `network`, `eval`, `trace start|stop FILE.html` (every command with its screenshot, console and network in one HTML file), `video start|stop FILE.webm|FILE.png` (record the page as a video)
@@ -117,6 +117,36 @@ and a failing line stops the batch with that line's error in `error.message`.
 Typed per-command results (elements for `see`, entries for `network`, file paths for
 screenshots) are follow-ups; the envelope, field names and exit codes above stay as they are.
 
+## Your own Chrome, or a kept login
+
+`attach` drives a Chrome that is already open, on the tab last used there. Start that Chrome with a
+debugging port and a folder of its own:
+
+```sh
+google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/chrome-debug"
+orlok attach 9222
+orlok see
+orlok close                              # only disconnects; Chrome and its tabs stay open
+```
+
+`open URL` then loads in that tab; use `tab new URL` to leave it as it is. Downloads go where that Chrome
+puts them, not to `orlok downloads`.
+
+`--profile` keeps cookies and logins in a folder for next time. Orlok never deletes that folder:
+
+```sh
+orlok open example.com/login --profile ./shop-login
+orlok close
+orlok open example.com --profile ./shop-login
+```
+
+- Pass it each time `open` starts Chrome; without it you get an empty profile.
+- One browser at a time can use a folder. A second one is refused.
+- Cookies without an expiry date are lost when Chrome closes, as in any browser.
+- Use a folder made for Orlok, not your everyday Chrome's: Orlok turns off extensions and the system
+  keyring, so logins saved there may not work.
+- Anyone who can read the folder can use its logins. Keep it out of git.
+
 ## Install
 
 You need [`chrome-headless-shell`](https://googlechromelabs.github.io/chrome-for-testing/) or a current Google Chrome; set `ORLOK_CHROME` to choose which one Orlok drives.
@@ -175,7 +205,7 @@ median of 9 runs):
 - `orlok emulate permissions geolocation,camera=denied` answers permission prompts ahead of time.
 - Chrome closes by itself after 15 minutes without a command, and its cookies go with it. Files it
   downloaded stay until the next `open`. Set `ORLOK_IDLE` to other minutes, or to 0 to keep it open.
-  A `--headed` window is never closed for you.
+  A `--headed` window is never closed for you. After `attach`, only the session ends.
 - `keydown` and `mousedown` hold until `keyup` and `mouseup`, also for the commands in between:
   `keydown Shift`, then `click`, is a Shift-click. `mousewheel` and `mousedown` act where the last
   `mousemove`, `hover` or `click` left the pointer. A new tab starts with nothing held.
@@ -196,6 +226,7 @@ median of 9 runs):
   inspected with `orlok console` and `orlok network`. Both show failed requests with their address.
 - While Chrome is open, other programs on your computer can control it, as with any browser in
   remote debugging mode. `close` quits it and deletes its cookies.
+  After `attach` it only disconnects. With `--profile` it keeps the folder.
 - Every pull request is tested with `chrome-headless-shell` on Linux (x86_64) and macOS (Apple silicon), and with Google Chrome on Linux.
 
 ## License

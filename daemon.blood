@@ -347,7 +347,7 @@ fn handle_client(mut c: Chrome, client: std.os.Fd, dim: str, dir: str) -> bool n
             } else {
                 act_attached(mut c, ask, dim, dir)?
             }
-            for dl in c.downloads { say("downloaded $dir/downloads/$dl") }
+            for dl in c.downloads { say_download(dir, dl) }
             c.downloads = []
             for n in c.notes { std.sys.Stdio.eprintln(n) }
             c.notes = []

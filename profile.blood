@@ -1,0 +1,157 @@
+namespace orlok
+
+// `attached` in a session's folder says that its Chrome belongs to someone else: `attach` writes it and
+// `shut` never quits that Chrome. `kept` names the --profile folder in use, which is never deleted.
+
+/// Port and address written in `file`, if any.
+fn read_door(file: str) -> Option<(u16, str)> needs { std.sys.Fs } {
+    let note = try { std.sys.Fs.read_text(file)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    let lines = note.lines()
+    if lines.len() < 2 { return .None }
+    let port = std.num.parse_u64(lines[0]) ?? 0
+    if port == 0 || port > 65535 { return .None }
+    .Some((port.to_u16(), lines[1].clone()))
+}
+
+/// Where the Chrome of `dir` listens when Orlok did not start it.
+fn borrowed(dir: str) -> Option<(u16, str)> needs { std.sys.Fs } { read_door("$dir/attached") }
+
+/// Where the Chrome that Orlok started for `dir` listens.
+fn own_door(dir: str) -> Option<(u16, str)> needs { std.sys.Fs } {
+    // With a kept profile, the address in the profile folder can already be another session's.
+    if read_door("$dir/door") is .Some(d) { return .Some(d) }
+    read_door("$dir/profile/DevToolsActivePort")
+}
+
+fn door(dir: str) -> Option<(u16, str)> needs { std.sys.Fs } {
+    if borrowed(dir) is .Some(d) { return .Some(d) }
+    own_door(dir)
+}
+
+/// Whether the Chrome behind `d` answers.
+fn answers(d: Option<(u16, str)>) -> bool needs { Wire } {
+    let .Some(at) = d else { return false }
+    if (try Chrome.dial(at.0, at.1)) is .Ok(c) {
+        Chrome.hang_up(move c)
+        return true
+    }
+    false
+}
+
+/// An empty folder for a session. It holds cookies: nobody else on the machine gets to read it.
+fn fresh_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(dir) ?? dir)?
+    if there(dir) { std.sys.Fs.remove_tree(dir)? }
+    std.sys.Fs.create_dir_mode(dir, 448u32)?
+    std.sys.Fs.make_dir_all("$dir/downloads")?
+}
+
+/// The full path of the --profile folder `raw`, created when missing.
+fn profile_path(dir: str, raw: str) -> str needs { std.sys.Fs } fails { Fail } {
+    let path = try {
+        let full = std.path.normalize(if raw.starts_with("/") { raw.clone() } else { "${std.sys.Fs.resolve(".")?}/$raw" })
+        if !there(full) {
+            std.sys.Fs.make_dir_all(std.path.parent(full) ?? "/")?
+            std.sys.Fs.create_dir_mode(full, 448u32)?
+        }
+        std.sys.Fs.resolve(full)?
+    } catch { std.sys.IoError { .. } => fail Fail { msg: "could not use $raw as a profile folder" } }
+    // Orlok deletes what is in its own folder.
+    let sessions = std.path.parent(dir) ?? dir
+    let real = try { std.sys.Fs.resolve(sessions)? } catch { std.sys.IoError { .. } => sessions.clone() }
+    if "$path/".starts_with("$real/") { fail Fail { msg: "$path is where Orlok keeps its own files; use another folder for --profile" } }
+    move path
+}
+
+/// The --profile folder the session of `dir` was started with, or "".
+fn kept(dir: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text("$dir/kept")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+}
+
+/// Whether process `pid` is a browser on the profile `path`, and not a later process with the same number.
+fn holds(pid: u64, path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !running(pid) { return false }
+    let line = try { std.sys.Fs.read_text("/proc/$pid/cmdline")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    line.is_empty() || line.contains("--user-data-dir=$path")
+}
+
+/// Refuses a profile some browser has open, since two at once damage it.
+/// Until the lock returned is closed, no other Orlok can start one there.
+fn claim(path: str) -> std.os.Fd needs { World } fails { Fail } {
+    let taken = "the profile $path is already in use by another browser; close that one first, or use another --profile"
+    let lock = try { std.sys.Fs.open("$path/orlok.lock", .ReadWriteCreateNoFollow)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write in $path" } }
+    errdefer std.sys.Fs.close_quiet(move lock)
+    try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)? } catch { std.sys.IoError { .. } => fail Fail { msg: taken.clone() } }
+    let pid = std.num.parse_u64(try { std.sys.Fs.read_text("$path/orlok.lock")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }) ?? 0
+    if holds(pid, path) { fail Fail { msg: taken.clone() } }
+    // Desktop Chrome leaves a link named after its computer and process: "host-1234".
+    let link = try { std.sys.Fs.read_link("$path/SingletonLock")? } catch { std.sys.IoError { .. } => "" }
+    let parts = link.split("-")
+    if running(std.num.parse_u64(parts[parts.len() - 1]) ?? 0) { fail Fail { msg: taken.clone() } }
+    // chrome-headless-shell has no such link, but a port that still answers gives it away.
+    if answers(read_door("$path/DevToolsActivePort")) { fail Fail { msg: move taken } }
+    let _ = try std.sys.Fs.remove("$path/DevToolsActivePort")
+    move lock
+}
+
+/// What Chrome's own web page at `path` says.
+fn ask_http(port: u16, path: str) -> std.json.Value needs { Wire } fails { Fail } {
+    let c = Chrome.reach(port)?
+    defer Chrome.hang_up(move c)
+    c.send_raw(std.bytes.of_str("GET $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n"))?
+    let until = std.sys.Clock.now() + PATIENCE
+    while true {
+        if header_end(c.rx) is .Some(end) {
+            let size = 0u64
+            for line in (try { std.text.from_utf8_slice(c.rx.view_of()[0..end])? } catch { std.Malformed { .. } => "" }).lines() {
+                if line.starts_with("Content-Length:") { size = std.num.parse_u64(line.split(":")[1].trim()) ?? 0 }
+            }
+            if c.rx.len() >= end + size {
+                return try { std.json.decode_value_bytes(c.rx.view_of()[end..end + size], 50)? } catch { std.json.Bad { .. } => fail Fail { msg: "not Chrome" } }
+            }
+        }
+        if !c.fill(until)? { break }
+    }
+    fail Fail { msg: "Chrome is not answering" }
+}
+
+fn attach_to(dir: str, word: str) needs { World } fails { Fail } {
+    let (port, id, dim) = borrow(dir, word)?
+    spawn_watcher(dir)
+    if !id.is_empty() { spawn_daemon(dir, port, id, dim) }
+}
+
+/// Points the session of `dir` at a Chrome that is already open, on the tab last used there.
+/// Gives its port and that tab's id and size, both empty when it has no tab.
+fn borrow(dir: str, word: str) -> (u16, str, str) needs { World } fails { Fail } {
+    let n = std.num.parse_u64(word) ?? 0
+    if n == 0 || n > 65535 { fail Fail { msg: "$word is not a port; try: orlok attach 9222" } }
+    if answers(door(dir)) || running(pid_of(dir)) { fail Fail { msg: "a browser is already open here; run orlok close first, or add --name for a separate one" } }
+    let port = n.to_u16()
+    let nobody = "no Chrome to connect to on port $port; start one with --remote-debugging-port=$port and its own --user-data-dir"
+    let url = text_of(try { ask_http(port, "/json/version")? } catch { Fail { .. } => fail Fail { msg: nobody.clone() } }, "webSocketDebuggerUrl")
+    let cut = url.split("/devtools/")
+    if cut.len() != 2 { fail Fail { msg: move nobody } }
+    let path = "/devtools/${cut[1]}"
+    let c = Chrome.dial(port, path)?
+    defer Chrome.hang_up(move c)
+    let tabs = ask_http(port, "/json/list")?
+    stop_daemon(dir)
+    try {
+        fresh_dir(dir)?
+        std.sys.write_text("$dir/attached", "$port\n$path")?
+    } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write in $dir" } }
+    let i = 0u64
+    while at_index(tabs, i) is .Some(t) {
+        i = i + 1
+        if text_of(t, "type") != "page" || text_of(t, "url").starts_with("devtools://") { continue }
+        let id = text_of(t, "id")
+        attach(mut c, id)?
+        let dim = c.eval("innerWidth+'x'+innerHeight")?.as_str() ?? ""
+        save_tab(dir, id, dim)?
+        say("attached to port $port: ${text_of(t, "url")}  ${text_of(t, "title")}")
+        return (port, move id, move dim)
+    }
+    say("attached to port $port, which has no tab open; next: orlok open URL")
+    (port, "", "")
+}

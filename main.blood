@@ -4,6 +4,7 @@ const USAGE: str = "usage: orlok COMMAND
 
 navigation:
   open URL            open a page (starts Chrome the first time)
+  attach PORT         drive a Chrome that is already open with --remote-debugging-port=PORT
   back | forward      go back or forward in history
   reload              reload the current page
   resize WxH          resize the window without opening the page again
@@ -67,12 +68,13 @@ state, emulation & interception:
   auth [USER PASS]    answer HTTP logins, for one SITE if given after PASS (clear forgets it)
   dialog MODE [TEXT]  accept|dismiss|prompt TEXT|reset
   batch               run multiple commands from stdin over one connection
-  close               quit Chrome and forget its cookies
+  close               quit Chrome and forget its cookies; after attach, only disconnect
 
 options:
   --phone             emulate a mobile phone (360x740 at 3x, touch + mobile UA; with open)
   --device NAME       emulate \"iPhone 15\", \"Pixel 8\", \"iPad Air\", ... (with open)
   --size WxH          any other size; the default is 1280x800 (with open)
+  --profile DIR       keep cookies and logins in DIR for next time (with open)
   --headed            show the browser window (with open)
   --insecure          accept self-signed certificates until close (with open)
   --proxy URL         start Chrome behind [user:password@]host:port or socks5://... (with open)
@@ -115,7 +117,8 @@ TEXT is matched loosely: \"go\" finds Go, or else Google. It can also be one of:
   css=#save           a CSS selector
 label=, placeholder= and name= also take \"Go\" and /go/i. Put TEXT in single quotes to keep its double quotes.
 Set ORLOK_CHROME to choose the browser, and ORLOK_NO_SANDBOX=1 inside containers.
-Chrome closes after 15 minutes without a command. ORLOK_IDLE sets the minutes; 0 keeps it open."
+Chrome closes after 15 minutes without a command. ORLOK_IDLE sets the minutes; 0 keeps it open.
+After attach, the session ends and that Chrome stays open."
 
 struct Ask {
     words: Vec<str> = [],
@@ -131,6 +134,8 @@ struct Ask {
     body: str = "",
     content_type: str = "",
     name: str = "main",
+    profile: str = "",
+    phone: bool = false,
     domain: str = "",
     same_site: str = "",
     proxy: str = "",
@@ -160,7 +165,7 @@ struct Ask {
 /// rewriting and the `--json` scan read this one list, so a value is never mistaken
 /// for a flag. A new value option joins here and in `parse` below.
 fn takes_value(a: str) -> bool {
-    a == "--size" || a == "--shot" || a == "--el" || a == "--in" || a == "--frame" || a == "--header" || a == "--body" || a == "--type" || a == "--name" || a == "--device" || a == "--scale" || a == "--nth" || a == "--timeout" || a == "--status" || a == "--path" || a == "--data" || a == "--proxy" || a == "--domain" || a == "--same-site" || a == "--expires" || a == "--diff"
+    a == "--size" || a == "--shot" || a == "--el" || a == "--in" || a == "--frame" || a == "--header" || a == "--body" || a == "--type" || a == "--name" || a == "--device" || a == "--scale" || a == "--nth" || a == "--timeout" || a == "--status" || a == "--path" || a == "--data" || a == "--proxy" || a == "--domain" || a == "--same-site" || a == "--expires" || a == "--diff" || a == "--profile"
 }
 
 fn parse(args: Vec<str>) -> Ask fails { Fail } {
@@ -236,6 +241,9 @@ fn parse(args: Vec<str>) -> Ask fails { Fail } {
                 ask.paths.push(move v)
             } else if a == "--data" {
                 ask.data.push(move v)
+            } else if a == "--profile" {
+                if v.is_empty() { fail Fail { msg: "--profile needs a folder" } }
+                ask.profile = move v
             } else if a == "--domain" {
                 ask.domain = if v.starts_with(".") { v[1..].clone() } else { move v }
                 if ask.domain.is_empty() { fail Fail { msg: "--domain needs a value" } }
@@ -342,6 +350,6 @@ fn valid_arity(cmd: str, n: u64) -> bool {
     else if cmd == "mousedown" || cmd == "mouseup" { n == 1 || n == 2 }
     else if cmd == "keydown" || cmd == "keyup" { n == 2 }
     else if cmd == "expect" { n == 3 || n == 4 }
-    else if cmd == "open" || cmd == "click" || cmd == "dblclick" || cmd == "rightclick" || cmd == "hover" || cmd == "drop" || cmd == "check" || cmd == "uncheck" || cmd == "scroll" || cmd == "press" || cmd == "wait" || cmd == "resize" || cmd == "shot" || cmd == "pdf" || cmd == "eval" || cmd == "frame" { n == 2 }
+    else if cmd == "open" || cmd == "click" || cmd == "dblclick" || cmd == "rightclick" || cmd == "hover" || cmd == "drop" || cmd == "check" || cmd == "uncheck" || cmd == "scroll" || cmd == "press" || cmd == "wait" || cmd == "resize" || cmd == "shot" || cmd == "pdf" || cmd == "eval" || cmd == "frame" || cmd == "attach" { n == 2 }
     else { false }
 }
