@@ -48,11 +48,11 @@ fn find_browser() -> str needs { std.sys.Fs, std.sys.Env } fails { Fail } {
 }
 
 fn start(bin: str, dir: str) -> Chrome needs { World } fails { Fail } {
-    start_browser(bin, dir, false, "1280x800")?
+    start_browser(bin, dir, false, "1280x800", "")?
 }
 
-/// `size` is for the tab Chrome starts with, which the first `open` uses.
-fn start_browser(bin: str, dir: str, headed: bool, size: str) -> Chrome needs { World } fails { Fail } {
+/// `size` is for the tab Chrome starts with, which the first `open` uses; `proxy` is a server address or "".
+fn start_browser(bin: str, dir: str, headed: bool, size: str, proxy: str) -> Chrome needs { World } fails { Fail } {
     let log = "$dir/chrome.log"
     let args: Vec<str> = []
     if !headed {
@@ -63,6 +63,11 @@ fn start_browser(bin: str, dir: str, headed: bool, size: str) -> Chrome needs { 
         args.push(f.clone())
     }
     if std.sys.Env.var("ORLOK_NO_SANDBOX") is .Some(_) { args.push("--no-sandbox") }
+    if !proxy.is_empty() {
+        args.push("--proxy-server=$proxy")
+        // Chrome would reach this machine's own addresses directly.
+        args.push("--proxy-bypass-list=<-loopback>")
+    }
     args.push("about:blank")
     let dead = false
     try {
@@ -116,6 +121,9 @@ fn enable_async(mut c: Chrome) needs { std.sys.Net, std.sys.Random } fails { Fai
 fn attach(mut c: Chrome, target: str) needs { Wire } fails { Fail } {
     let r = c.call("Target.attachToTarget", "{\"flatten\":true,\"targetId\":${quote(target)}}")?
     c.tab = text_of(r, "sessionId")
+    // What `prepare` sent went to the previous tab.
+    c.prepared = ""
+    c.scripts = []
     enable_async(mut c)?
 }
 
@@ -208,9 +216,12 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
         .Some(info) => (try Chrome.dial(info.0, info.1)).ok(),
         .None => .None,
     }
+    let started = false
     let c = if move live is .Some(c) { move c } else {
         if cmd != "open" { fail Fail { msg: NOTHING_OPEN } }
-        let fresh = start_browser(find_browser()?, dir, ask.headed, if ask.size.is_empty() || !ask.device.is_empty() { "1280x800" } else { ask.size.clone() })?
+        let proxy = if ask.proxy.is_empty() { "" } else { split_proxy(ask.proxy).unwrap_or(Map.new<str, str>()).get("server") ?? "" }
+        let fresh = start_browser(find_browser()?, dir, ask.headed, if ask.size.is_empty() || !ask.device.is_empty() { "1280x800" } else { ask.size.clone() }, proxy)?
+        started = true
         // Someone may be using a visible window by hand, so only hidden ones close by themselves.
         if !ask.headed { spawn_watcher(dir) }
         move fresh
@@ -220,6 +231,7 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
         if had.len() != 2 { fail Fail { msg: NOTHING_OPEN } }
         fail Fail { msg: "that tab is gone; start again with: orlok open URL" }
     }
+    keep_options(ask, dir, started)?
     let arg = ask.words[1].clone()
     if !ask.device.is_empty() || there("$dir/emulate.json") {
         // The daemon opens the page, so that it never sees the emulation go away. See `hand_over`.
@@ -272,6 +284,7 @@ fn on_tab(move c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails { 
 
 fn prep_active(mut c: Chrome, dir: str, one_shot_header: str) needs { World } fails { Fail } {
     if c.warm {
+        prepare(mut c, dir)?
         if !one_shot_header.is_empty() { apply_headers(mut c, dir, one_shot_header)? }
         return
     }
@@ -282,7 +295,7 @@ fn prep_active(mut c: Chrome, dir: str, one_shot_header: str) needs { World } fa
     let _ = c.post("Browser.setDownloadBehavior", "{\"behavior\":\"allow\",\"downloadPath\":${quote("$dir/downloads")},\"eventsEnabled\":true}")?
     apply_headers(mut c, dir, one_shot_header)?
     apply_emulation(mut c, dir)?
-    apply_routes(mut c, dir)?
+    prepare(mut c, dir)?
 }
 
 fn act_attached(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails { Fail } {
@@ -303,6 +316,9 @@ fn act_attached(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fai
     if cmd == "state" { handle_state(mut c, ask, dir)?; return }
     if cmd == "header" { handle_header(mut c, ask, dir)?; return }
     if cmd == "emulate" { handle_emulate(mut c, ask, dir)?; return }
+    if cmd == "script" { handle_script(mut c, ask, dir)?; return }
+    if cmd == "clock" { handle_clock(mut c, ask, dir)?; return }
+    if cmd == "auth" { handle_auth(mut c, ask, dir)?; return }
     if cmd == "resize" {
         prep_active(mut c, dir, "")?
         resize(mut c, dir, arg)?
@@ -353,6 +369,7 @@ fn act_attached(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fai
     c.held = load_held(dir)
     let before = c.held.text()
     if cmd == "open" {
+        keep_options(ask, dir, false)?
         prep_active(mut c, dir, ask.header)?
         let _ = try std.sys.Fs.remove("$dir/frame")
         if !ask.device.is_empty() { use_device(mut c, dir, ask.device, ask.size)? } else if !ask.size.is_empty() { resize(mut c, dir, ask.size)? }
@@ -568,7 +585,7 @@ fn open_new(mut c: Chrome, to: str, size: str, had: Vec<str>, dir: str, one_shot
     let want = new_tab(mut c, size, had, dir)?
     apply_headers(mut c, dir, one_shot_header)?
     apply_emulation(mut c, dir)?
-    apply_routes(mut c, dir)?
+    prepare(mut c, dir)?
     navigate(mut c, to, true)?
     move want
 }
