@@ -22,8 +22,11 @@ orlok close
 Chrome stays open between commands, so the page, the login and the form you were filling in are
 still there. Elements are found by the text a person would read, and clicks and typing go
 through Chrome's real input, not a script. Each command waits for the page to finish loading.
-Open shadow roots are searched too, by text and by `css=`; one selector can't cross from a page into
-a shadow root.
+Wherever text works, so do `role=button[name="Go"]`, `label=Email`, `placeholder=Search`,
+`testid=pay`, exact `text="Go"` or a pattern like `text=/^go$/i`, and `css=#save`. Add
+`--in "Order summary"` to look only inside one part of the page, such as a section or a table row.
+Open shadow roots and the selected iframe are searched too; one `css=` selector can't cross from
+a page into a shadow root.
 
 ## Commands
 

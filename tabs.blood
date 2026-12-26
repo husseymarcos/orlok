@@ -109,6 +109,7 @@ fn follow_opened(mut c: Chrome, dim: str, dir: str, paint: bool) needs { World }
 /// Handles `tab new [URL]`, `tab close [N]`, and `tab N`.
 fn handle_tab(mut c: Chrome, ask: Ask, dir: str, had: Vec<str>) needs { World } fails { Fail } {
     let sub = if ask.words.len() > 1 { ask.words[1].clone() } else { "" }
+    c.part = ask.part.clone()
     let dim = if !ask.size.is_empty() { ask.size.clone() } else if had.len() == 2 { had[1].clone() } else { "1280x800" }
     if sub == "new" {
         let (w, h) = parse_size(dim) ?? (1280, 800)

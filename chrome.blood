@@ -70,6 +70,8 @@ linear struct Chrome {
     drag_data: str,
     /// Page errors and dismissed dialogs, to print after the command.
     notes: Vec<str>,
+    /// TEXT of the part of the page that searches stay in (`--in`), or empty for all of it.
+    part: str = "",
 }
 
 const MS: u64 = 1000000
