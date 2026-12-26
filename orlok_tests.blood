@@ -1129,3 +1129,173 @@ test "browser: a followed tab gets the script and the clock when it loads again"
         assert with_page(bin, "<a href=two.html target=_blank>Terms</a>", "kept")? == "Two mine 2030-01-01T00:00:00.000Z"
     }
 }
+
+test "crc32 matches the standard check value" {
+    assert crc32(std.bytes.of_str("123456789")) == 3421780262u64
+    assert crc32([]) == 0
+}
+
+fn tiny_png(w: u64, h: u64, payload: u8) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let sig: [u8] = [137u8, 80, 78, 71, 13, 10, 26, 10]
+    out.push_bytes(sig)
+    let ihdr = std.bytes.Bytes.new()
+    push_u32_be(mut ihdr, w)
+    push_u32_be(mut ihdr, h)
+    ihdr.push_byte(8u8)
+    ihdr.push_byte(6u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    ihdr.push_byte(0u8)
+    push_chunk(mut out, "IHDR", ihdr.view_of())
+    push_chunk(mut out, "IDAT", [payload])
+    push_chunk(mut out, "IEND", [])
+    out.into_vec()
+}
+
+/// The (type, data) of every chunk in a PNG, for checking what the encoder wrote.
+fn chunks_of(b: [u8]) -> Vec<(str, Vec<u8>)> {
+    let out: Vec<(str, Vec<u8>)> = []
+    let at = 8u64
+    while at + 12 <= b.len() {
+        let n = u32_be(b, at)
+        let kind = std.text.from_utf8_slice(b[at + 4..at + 8]) ?? ""
+        out.push((kind, vec_of(b[at + 8..at + 8 + n])))
+        at = at + 12 + n
+    }
+    move out
+}
+
+test "an animated PNG carries each frame with its delay, in sequence" {
+    let frames: Vec<(u64, Vec<u8>)> = [(0u64, tiny_png(2, 3, 65u8)), (250u64, tiny_png(2, 3, 66u8)), (700u64, tiny_png(2, 3, 67u8))]
+    let .Some(apng) = apng_bytes(frames) else { fail Fail { msg: "no APNG" } }
+    assert apng.view_of()[0] == 137u8
+    let cs = chunks_of(apng.view_of())
+    let kinds: Vec<str> = []
+    for (k, _) in cs { kinds.push(k.clone()) }
+    assert kinds == ["IHDR", "acTL", "fcTL", "IDAT", "fcTL", "fdAT", "fcTL", "fdAT", "IEND"]
+    assert u32_be(cs[1].1, 0) == 3
+    assert u32_be(cs[1].1, 4) == 0
+    assert u32_be(cs[2].1, 0) == 0
+    assert u32_be(cs[4].1, 0) == 1
+    assert u32_be(cs[6].1, 0) == 3
+    // Delays: 250ms, 450ms, then the last frame again as the one before.
+    assert u32_be(cs[2].1, 20) == 250 * 65536 + 1000
+    assert u32_be(cs[4].1, 20) == 450 * 65536 + 1000
+    assert u32_be(cs[6].1, 20) == 450 * 65536 + 1000
+    // The second frame's byte rides in its fdAT, after the sequence number.
+    assert cs[5].1[4] == 66u8
+    assert cs[7].1[4] == 67u8
+    let wrong: Vec<(u64, Vec<u8>)> = [(0u64, tiny_png(2, 3, 65u8)), (100u64, tiny_png(3, 3, 66u8))]
+    assert apng_bytes(wrong) is .None
+    assert apng_bytes([]) is .None
+}
+
+test "trace html holds its steps without letting them break out of the script" {
+    let html = render_trace_html("[{\"cmd\":\"click </script><b>x</b>\"}]")
+    assert html.contains("trace-data")
+    assert html.contains("<\\/script>")
+    assert !html.contains("click </script>")
+    assert esc_html("<a&\"b\">") == "&lt;a&amp;&quot;b&quot;&gt;"
+    assert valid_arity("trace", 1) == false
+    assert valid_arity("trace", 2)
+    assert valid_arity("trace", 3)
+    assert valid_arity("trace", 4) == false
+    assert valid_arity("video", 2)
+    assert parse(["trace", "stop", "x.html"])?.words.len() == 3
+}
+
+test "frame delays" {
+    let frames: Vec<(u64, str)> = [(1000u64, "a"), (1250u64, "b"), (1700u64, "c")]
+    assert frame_delay(frames, 0) == 250
+    assert frame_delay(frames, 1) == 450
+    assert frame_delay(frames, 2) == 450
+    assert frame_delay([(5u64, "a")], 0) == 100
+}
+
+fn yes(b: bool) -> str { if b { "y" } else { "n" } }
+
+/// Records a trace over a click, a failing click and a navigation. Gives what the trace file holds.
+fn trace_flow(bin: str, dir: str) -> str needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    try {
+        std.sys.write_text("$dir/page.html", "<title>One</title><button onclick=\"document.title='Two';console.log('clicked-two')\">Go</button><a href=two.html>Next</a>")?
+        std.sys.write_text("$dir/two.html", "<title>Two</title>")?
+    } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
+    let _ = open(mut c, "$dir/page.html", "", [], dir)?
+    act_attached(mut c, parse(["trace", "start"])?, "", dir)?
+    act_attached(mut c, parse(["click", "Go"])?, "", dir)?
+    let failed = (try act_attached(mut c, parse(["click", "Missing"])?, "", dir)).is_err()
+    act_attached(mut c, parse(["click", "Next"])?, "", dir)?
+    act_attached(mut c, parse(["trace", "stop", "$dir/trace.html"])?, "", dir)?
+    let html = try { std.sys.Fs.read_text("$dir/trace.html")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => fail Fail { msg: "no trace file" } }
+    let steps = html.split("\"cmd\":").len() - 1
+    "${steps} ${yes(failed)} ${yes(html.contains("click Go"))} ${yes(html.contains("clicked-two"))} ${yes(html.contains("two.html"))} ${yes(html.contains("\"ok\":false"))} ${yes(html.contains("\"shot\":\"/9j/"))} ${yes(html.contains("\"cmd\":\"trace stop\""))} ${yes(!trace_on(dir))}"
+}
+
+@tag("browser")
+test "browser: a trace holds each command with its screenshot, console and network" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let dir = "$root/b"
+        let got = try trace_flow(bin, dir)
+        let _ = try shut(dir, false)
+        std.r#test.TempDir.close(move tmp)?
+        // start, click, the failed click, the navigation, stop -- text parts above; the signature is five yeses after the counts.
+        assert got? == "5 y y y y y y y y"
+    }
+}
+
+/// Records a short video as animated PNG and WebM where ffmpeg is, or shows both stops refuse without it.
+fn video_flow(bin: str, dir: str) -> str needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    let page = "<title>Vid</title><button onclick=\"document.body.style.background='red';document.title='Red'\">Paint</button>"
+    try { std.sys.write_text("$dir/page.html", page)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
+    let _ = open(mut c, "$dir/page.html", "", [], dir)?
+    act_attached(mut c, parse(["video", "start"])?, "", dir)?
+    let again = (try act_attached(mut c, parse(["video", "start"])?, "", dir)).is_err()
+    act_attached(mut c, parse(["click", "Paint"])?, "", dir)?
+    act_attached(mut c, parse(["eval", "new Promise(r=>setTimeout(r,250))"])?, "", dir)?
+    let nframes = 0u64
+    let mode = ""
+    if find_ffmpeg() is .Some(_) {
+        act_attached(mut c, parse(["video", "stop", "$dir/v.png"])?, "", dir)?
+        let png = try { std.sys.Fs.read("$dir/v.png")? } catch { std.sys.IoError { .. } => fail Fail { msg: "no video png" } }
+        let cs = chunks_of(png)
+        nframes = if cs.len() > 1 { u32_be(cs[1].1, 0) } else { 0 }
+        act_attached(mut c, parse(["video", "start"])?, "", dir)?
+        act_attached(mut c, parse(["eval", "document.body.style.background='blue'"])?, "", dir)?
+        act_attached(mut c, parse(["video", "stop", "$dir/v.webm"])?, "", dir)?
+        let head = try { std.sys.Fs.read("$dir/v.webm")? } catch { std.sys.IoError { .. } => fail Fail { msg: "no webm" } }
+        mode = if head.len() > 1000 && head[0] == 26u8 && head[1] == 69u8 && head[2] == 223u8 && head[3] == 163u8 { "webm" } else { "bad-webm" }
+    } else {
+        let refused_png = (try act_attached(mut c, parse(["video", "stop", "$dir/v.png"])?, "", dir)).is_err()
+        let refused_webm = (try act_attached(mut c, parse(["video", "stop", "$dir/v.webm"])?, "", dir)).is_err()
+        mode = if refused_png && refused_webm && there("$dir/video.json") { "none" } else { "lost" }
+    }
+    "again=${if again { "y" } else { "n" }} frames=$nframes $mode"
+}
+
+@tag("browser")
+test "browser: a video holds the page changing over time" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let dir = "$root/b"
+        let got = try video_flow(bin, dir)
+        let _ = try shut(dir, false)
+        std.r#test.TempDir.close(move tmp)?
+        let said = got?
+        assert said.starts_with("again=y frames=")
+        assert said.ends_with("webm") || said.ends_with("none")
+        if said.ends_with("webm") {
+            let n = std.num.parse_u64(said.split(" ")[1].split("=")[1]) ?? 0
+            assert n >= 2
+        }
+    }
+}

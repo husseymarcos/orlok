@@ -30,7 +30,7 @@ a shadow root.
 - **Navigation & tabs:** `open`, `back`, `forward`, `reload`, `resize WxH`, `tabs`, `tab N|new|close`, `frame SEL|top`
 - **Interaction:** `click` (`--follow` goes to the tab it opens), `dblclick`, `rightclick`, `hover`, `drag`, `drop` (`--path FILE`, `--data TYPE=VALUE`), `type` (`--append`; without a field it types into whatever has focus), `select`, `check`/`uncheck`, `upload`, `press` (supports chords like `Control+a`, `Shift+Tab`), `scroll`
 - **Keyboard & mouse:** `keydown`/`keyup KEY`, `mousemove X Y`, `mousedown`/`mouseup [left|right|middle]`, `mousewheel DX DY`, for canvas apps, games and maps
-- **Inspection & capture:** `see`, `url`, `title`, `text`, `html`, `wait` (`--gone`, `--url`, `--timeout`), `shot` (`--full`, `--scale`, `--el`), `pdf`, `downloads`, `console` (`error|warning|clear`), `network`, `eval`
+- **Inspection & capture:** `see`, `url`, `title`, `text`, `html`, `wait` (`--gone`, `--url`, `--timeout`), `shot` (`--full`, `--scale`, `--el`), `pdf`, `downloads`, `console` (`error|warning|clear`), `network`, `eval`, `trace start|stop FILE.html` (every command with its screenshot, console and network in one HTML file), `video start|stop FILE.webm|FILE.png` (record the page as a video)
 - **State, emulation & mocking:** `cookies`, `storage` (`--session`), `state save|load`, `header`, `emulate` (`dark|light|print|screen|offline|phone|geo|tz|ua|reduced-motion|forced-colors|contrast|locale|permissions|reset`), `route` (mock/abort requests), `script`, `clock`, `auth`, `dialog`, `batch` (multi-step stdin over one connection), `close`
 
 ### Before the page loads
@@ -129,6 +129,15 @@ median of 9 runs):
 - `alert`, `confirm` and `prompt` boxes are dismissed by default, or configured with `orlok dialog`.
 - Page errors are printed if they happen while a command runs, and console/network activity can be
   inspected with `orlok console` and `orlok network`. Both show failed requests with their address.
+- `orlok trace start` (after an `open`) records every command until `orlok trace stop FILE.html`:
+  one self-contained HTML file with each command's screenshot and the console and network activity
+  since the step before, failed commands included. Open it in any browser; it needs no server.
+  `trace stop` with no file uses the file given to `trace start`, if any. A recording that is never
+  stopped is discarded by `close` or the idle timeout.
+- `orlok video start` records the page screencast until `orlok video stop FILE.webm` (10 fps, each
+  frame held for how long it was on screen) or `FILE.png` for an animated PNG. Both need `ffmpeg`
+  in your `PATH` or Playwright's download; without it, `video stop` says so and keeps the recording.
+  Video runs through the persistent daemon connection, so it keeps recording between commands.
 - While Chrome is open, other programs on your computer can control it, as with any browser in
   remote debugging mode. `close` quits it and deletes its cookies.
 - Every pull request is tested with `chrome-headless-shell` on Linux (x86_64) and macOS (Apple silicon).
