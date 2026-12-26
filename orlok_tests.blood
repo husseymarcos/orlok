@@ -819,11 +819,7 @@ test "browser: the page and its screenshot have the requested size" {
         let root = tmp.path()
         let dir = "$root/b"
         let got = try shot_sizes(bin, dir)
-        for _ in 0..100 {
-            if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
-            std.sys.Clock.sleep(std.time.millis(30))
-        }
-        std.r#test.TempDir.close(move tmp)?
+        sweep(move tmp, "$root/b")?
         let (w, h, w2, h2) = got?
         assert w == 1280
         assert h == 800
@@ -956,6 +952,12 @@ test "proxy addresses, lengths of time and options that prepare a page" {
 
 /// Forgets a test's browser folder; Chrome may still be writing its last files.
 fn sweep(move tmp: std.r#test.TempDir, dir: str) needs { World } fails { std.sys.IoError } {
+    // Chrome writes its last files while quitting, and would bring the folder back (see shut).
+    let pid = pid_of(dir)
+    let until = std.sys.Clock.now() + PATIENCE
+    while running(pid) && std.sys.Clock.now() < until {
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
     for _ in 0..100 {
         if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
         std.sys.Clock.sleep(std.time.millis(30))
