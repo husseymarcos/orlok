@@ -172,8 +172,8 @@ fn enter_frame(mut c: Chrome, sel: str) needs { Wire } fails { Fail } {
         c.frame_y = 0.0
         return
     }
-    let js = "(q=>{const fs=[...document.querySelectorAll('iframe,frame')];let el=null;if(q.startsWith('css='))el=document.querySelector(q.slice(4));else if(/^\\d+$/.test(q))el=fs[+q-1]||null;else{const l=q.toLowerCase();el=fs.find(f=>(f.name||'').toLowerCase()===l||(f.id||'').toLowerCase()===l||(f.title||'').toLowerCase()===l)||fs.find(f=>((f.name||'')+' '+(f.title||'')+' '+(f.src||'')).toLowerCase().includes(l))||null}if(!el)return null;const r=el.getBoundingClientRect();window.__orlok_f=el;return{x:r.x+el.clientLeft,y:r.y+el.clientTop}})(${quote(sel)})"
-    let rect = c.eval_top(js)?
+    let js = "(q=>{let el=null;if(/^e\\d+$/.test(q)){const s=window.__orlok_snap;el=s&&s.map?s.map.get(q):null;if(!el||el.isConnected===false)throw new Error('stale reference '+q);if(!el.matches('iframe,frame'))throw new Error('reference '+q+' is not an iframe')}else{const fs=[...document.querySelectorAll('iframe,frame')];if(q.startsWith('css='))el=document.querySelector(q.slice(4));else if(/^\\d+$/.test(q))el=fs[+q-1]||null;else{const l=q.toLowerCase();el=fs.find(f=>(f.name||'').toLowerCase()===l||(f.id||'').toLowerCase()===l||(f.title||'').toLowerCase()===l)||fs.find(f=>((f.name||'')+' '+(f.title||'')+' '+(f.src||'')).toLowerCase().includes(l))||null}}if(!el)return null;const r=el.getBoundingClientRect();window.__orlok_f=el;return{x:r.x+el.clientLeft,y:r.y+el.clientTop}})(${quote(sel)})"
+    let rect = try { c.eval_top(js)? } catch { Fail { msg } => fail Fail { msg: stale_msg(msg, sel) } }
     if rect is std.json.Value.Null {
         fail Fail { msg: "can't find iframe \"$sel\"" }
     }

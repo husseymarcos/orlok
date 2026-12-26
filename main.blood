@@ -32,7 +32,9 @@ interact:
   scroll TARGET       up, down, top, bottom, or an element to scroll into view
 
 inspect & capture:
-  see                 list the headings, buttons, links and fields on screen
+  see [--find TEXT]   list the headings, buttons, links, fields and text on screen, each with a
+                      reference like e5 that TEXT commands accept; --find shows only lines matching
+                      TEXT, with a line of context around each
   url | title         print the current page URL or title
   text [TARGET]       print the page or element text
   html [TARGET]       print the page or element HTML
@@ -83,6 +85,7 @@ options:
   --full              capture the whole page, not just the screen
   --scale N           pixels per point in screenshots, 1 to 3 (default: the screen's own)
   --in TEXT           look only in this part of the page, such as a section or a table row
+  --find TEXT         only see lines matching TEXT, with a line of context (with see)
   --nth N             use match N when several share the same text
   --append            append to existing field text instead of replacing (with type)
   --follow            go to the tab this opens (with click, dblclick or press)
@@ -111,7 +114,9 @@ options:
 
 exit codes: 0 ok, 1 failed, 2 usage error (see README)
 
-TEXT is matched loosely: \"go\" finds Go, or else Google. It can also be one of:
+TEXT is matched loosely: \"go\" finds Go, or else Google. It can also be a reference from the last see:
+  e5                  that exact element (stale once it leaves the page; run see again)
+or one of:
   'text=\"Go\"'         this whole text with the same capitals; text=/^go$/i is a regular expression
   'role=button[name=\"Go\"]'  a role, and the name that see shows
   label=Email         the field with that label; also placeholder=Search
@@ -132,6 +137,7 @@ struct Ask {
     el: str = "",
     part: str = "",
     frame: str = "",
+    find: str = "",
     header: str = "",
     body: str = "",
     content_type: str = "",
@@ -168,7 +174,7 @@ struct Ask {
 /// rewriting and the `--json` scan read this one list, so a value is never mistaken
 /// for a flag. A new value option joins here and in `parse` below.
 fn takes_value(a: str) -> bool {
-    a == "--size" || a == "--shot" || a == "--el" || a == "--in" || a == "--frame" || a == "--header" || a == "--body" || a == "--type" || a == "--name" || a == "--device" || a == "--scale" || a == "--nth" || a == "--timeout" || a == "--status" || a == "--path" || a == "--data" || a == "--proxy" || a == "--domain" || a == "--same-site" || a == "--expires" || a == "--diff" || a == "--profile" || a == "--share"
+    a == "--size" || a == "--shot" || a == "--el" || a == "--in" || a == "--frame" || a == "--header" || a == "--body" || a == "--type" || a == "--name" || a == "--device" || a == "--scale" || a == "--nth" || a == "--timeout" || a == "--status" || a == "--path" || a == "--data" || a == "--proxy" || a == "--domain" || a == "--same-site" || a == "--expires" || a == "--diff" || a == "--profile" || a == "--share" || a == "--find"
 }
 
 fn parse(args: Vec<str>) -> Ask fails { Fail } {
@@ -231,6 +237,8 @@ fn parse(args: Vec<str>) -> Ask fails { Fail } {
                 ask.part = move v
             } else if a == "--frame" {
                 ask.frame = move v
+            } else if a == "--find" {
+                ask.find = move v
             } else if a == "--header" {
                 ask.header = move v
             } else if a == "--body" {
@@ -275,6 +283,7 @@ fn parse(args: Vec<str>) -> Ask fails { Fail } {
     if (ask.insecure || !ask.proxy.is_empty()) && (ask.words.is_empty() || ask.words[0] != "open") { fail Fail { msg: "--insecure and --proxy go with open" } }
     if ask.negate && (ask.words.is_empty() || ask.words[0] != "expect") { fail Fail { msg: "--not works with expect" } }
     if !ask.diff.is_empty() && (ask.words.len() < 3 || ask.words[0] != "expect" || ask.words[1] != "shot") { fail Fail { msg: "--diff works with expect shot" } }
+    if !ask.find.is_empty() && (ask.words.is_empty() || ask.words[0] != "see") { fail Fail { msg: "--find goes with see" } }
     move ask
 }
 
