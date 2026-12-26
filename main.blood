@@ -30,6 +30,7 @@ interact:
   mousedown|mouseup [BUTTON]  press or release left (default), right or middle at the pointer
   mousewheel DX DY    turn the wheel over whatever is under the pointer
   scroll TARGET       up, down, top, bottom, or an element to scroll into view
+  record [URL]        record what a person does in the window, as commands for batch
 
 inspect & capture:
   see [--find TEXT]   list the headings, buttons, links, fields and text on screen, each with a
@@ -52,6 +53,7 @@ inspect & capture:
   trace start|stop    record every command with its screenshot, console and network activity
                       in one HTML file (stop takes FILE.html)
   video start|stop    record the page as a video (stop takes FILE.webm, or FILE.png)
+  locator TEXT        print the best way to refer to TEXT, and highlight it (clear removes)
 
 state, emulation & interception:
   cookies [clear]     list or clear browser cookies (--domain to pick a site)
@@ -77,7 +79,7 @@ options:
   --device NAME       emulate \"iPhone 15\", \"Pixel 8\", \"iPad Air\", ... (with open)
   --size WxH          any other size; the default is 1280x800 (with open)
   --profile DIR       keep cookies and logins in DIR for next time (with open)
-  --headed            show the browser window (with open)
+  --headed            show the browser window (with open or record)
   --insecure          accept self-signed certificates until close (with open)
   --proxy URL         start Chrome behind [user:password@]host:port or socks5://... (with open)
   --shot FILE.png     also save a screenshot after the command
@@ -280,7 +282,7 @@ fn parse(args: Vec<str>) -> Ask fails { Fail } {
         }
         i = i + 1
     }
-    if (ask.insecure || !ask.proxy.is_empty()) && (ask.words.is_empty() || ask.words[0] != "open") { fail Fail { msg: "--insecure and --proxy go with open" } }
+    if (ask.insecure || !ask.proxy.is_empty()) && (ask.words.is_empty() || (ask.words[0] != "open" && ask.words[0] != "record")) { fail Fail { msg: "--insecure and --proxy go with open" } }
     if ask.negate && (ask.words.is_empty() || ask.words[0] != "expect") { fail Fail { msg: "--not works with expect" } }
     if !ask.diff.is_empty() && (ask.words.len() < 3 || ask.words[0] != "expect" || ask.words[1] != "shot") { fail Fail { msg: "--diff works with expect shot" } }
     if !ask.find.is_empty() && (ask.words.is_empty() || ask.words[0] != "see") { fail Fail { msg: "--find goes with see" } }
@@ -346,7 +348,7 @@ pub fn main() -> u8 {
 }
 
 /// Commands that `--in` can limit.
-const TAKES_TEXT: Vec<str> = ["click", "dblclick", "rightclick", "hover", "drag", "drop", "type", "select", "check", "uncheck", "upload", "scroll", "text", "html", "wait", "expect"]
+const TAKES_TEXT: Vec<str> = ["click", "dblclick", "rightclick", "hover", "drag", "drop", "type", "select", "check", "uncheck", "upload", "scroll", "text", "html", "wait", "expect", "locator"]
 
 /// Checks whether `n` words (command included) is valid for `cmd`.
 fn valid_arity(cmd: str, n: u64) -> bool {
@@ -362,6 +364,7 @@ fn valid_arity(cmd: str, n: u64) -> bool {
     else if cmd == "mousedown" || cmd == "mouseup" { n == 1 || n == 2 }
     else if cmd == "keydown" || cmd == "keyup" { n == 2 }
     else if cmd == "expect" { n == 3 || n == 4 }
-    else if cmd == "open" || cmd == "click" || cmd == "dblclick" || cmd == "rightclick" || cmd == "hover" || cmd == "drop" || cmd == "check" || cmd == "uncheck" || cmd == "scroll" || cmd == "press" || cmd == "wait" || cmd == "resize" || cmd == "shot" || cmd == "pdf" || cmd == "eval" || cmd == "frame" || cmd == "attach" { n == 2 }
+    else if cmd == "record" { n == 1 || n == 2 }
+    else if cmd == "open" || cmd == "click" || cmd == "dblclick" || cmd == "rightclick" || cmd == "hover" || cmd == "drop" || cmd == "check" || cmd == "uncheck" || cmd == "scroll" || cmd == "press" || cmd == "wait" || cmd == "resize" || cmd == "shot" || cmd == "pdf" || cmd == "eval" || cmd == "frame" || cmd == "attach" || cmd == "locator" { n == 2 }
     else { false }
 }

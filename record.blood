@@ -528,3 +528,153 @@ fn handle_video(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fai
     }
     fail Fail { msg: "usage: orlok video start [FILE.webm|FILE.png]|stop FILE.webm|FILE.png" }
 }
+
+/// One batch word: quoted when it holds a space, a quote or a backslash, so `split_line` reads it back
+/// as one token. Newlines become spaces, because a batch command is one line.
+fn word(s: str) -> str {
+    if s.is_empty() { return "\"\"" }
+    let flat = s.replace("\n", " ")
+    if !flat.contains(" ") && !flat.contains("\t") && !flat.contains("\"") && !flat.contains("\\") && !flat.starts_with("#") { return move flat }
+    "\"${flat.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+}
+
+fn rec_tail(nth: u64) -> str {
+    if nth > 0 { " --nth ${nth + 1}" } else { "" }
+}
+
+/// A recorded event as one batch line, or "" when it has no command.
+fn rec_line(ev: std.json.Value) -> str {
+    let k = text_of(ev, "k")
+    let loc = word(text_of(ev, "loc"))
+    let tail = rec_tail(num_of(ev, "nth").to_u64())
+    let val = word(text_of(ev, "val"))
+    if k == "click" { "click $loc$tail" }
+    else if k == "dblclick" { "dblclick $loc$tail" }
+    else if k == "rightclick" { "rightclick $loc$tail" }
+    else if k == "type" { "type $loc $val$tail" }
+    else if k == "select" { "select $loc $val$tail" }
+    else if k == "check" { "check $loc$tail" }
+    else if k == "uncheck" { "uncheck $loc$tail" }
+    else if k == "drag" { "drag $loc ${word(text_of(ev, "toloc"))}$tail" }
+    else if k == "press" { "press ${word(text_of(ev, "key"))}" }
+    else { "" }
+}
+
+/// Listens in the top page for what a person does there, and outlines each element as it is taken down.
+fn record_install(mut c: Chrome) needs { Wire } fails { Fail } {
+    let _ = c.eval_top("(()=>{${EYES}${SEEK}${BEST}${HIGHLIGHT}${RECORDER}})()")?
+}
+
+fn record_uninstall(mut c: Chrome) needs { Wire } fails { Fail } {
+    let _ = c.eval_top("if(window.__orlok_rec_off)window.__orlok_rec_off();1")?
+}
+
+/// Takes the events queued since the last drain out of the page.
+fn record_drain(mut c: Chrome) -> Vec<std.json.Value> needs { Wire } fails { Fail } {
+    let v = c.eval_top("window.__orlok_rec_q?window.__orlok_rec_q.splice(0):[]")?
+    let out: Vec<std.json.Value> = []
+    let i = 0u64
+    while true {
+        let .Some(ev) = at_index(v, i) else { break }
+        out.push(move ev)
+        i = i + 1
+    }
+    move out
+}
+
+/// The best TEXT for the element `q` finds, which match it is, and an outline left on the page.
+fn best_locator(mut c: Chrome, q: str, nth: u64) -> (str, u64) needs { World } fails { Fail } {
+    let code = "(()=>{${EYES}${SEEK}${BEST}${HIGHLIGHT}const hits=seek(${quote(q)},'press',${quote(c.part)});const el=${nth}?hits[${nth}-1]:hits[0];if(!el)return{found:0};window.__orlok_hl(el,0);const r=loc_try(el,'press');return r?{found:1,loc:r.loc,nth:r.nth}:{found:1,loc:first(el)||el.tagName.toLowerCase(),nth:0}})()"
+    let r = c.eval(code)?
+    if num_of(r, "found") == 0.0 { fail Fail { msg: "can't find ${c.named(q)} on the page; run: orlok see" } }
+    (text_of(r, "loc"), num_of(r, "nth").to_u64())
+}
+
+fn handle_locator(mut c: Chrome, ask: Ask) needs { World } fails { Fail } {
+    let arg = ask.words[1].clone()
+    if arg == "clear" {
+        let _ = try c.eval("if(window.__orlok_hl_clear)window.__orlok_hl_clear();1")
+        say("highlight cleared")
+        return
+    }
+    let (loc, nth) = best_locator(mut c, arg, ask.nth)?
+    say(if nth > 0 { "$loc --nth ${nth + 1}" } else { move loc })
+}
+
+/// Prints commands as a person uses the page, until the window closes, `$dir/record.stop` appears
+/// (`orlok record stop`), or Chrome goes away. A navigation no recorded action caused is an `open`;
+/// one a click caused is left to that click, so replaying does not open the page twice. Lines also
+/// land in `out`, which is how the tests read them.
+fn record_loop(mut c: Chrome, dir: str, mut out: Vec<str>, live: bool) needs { World } {
+    let stop = "$dir/record.stop"
+    let first = try { c.eval_top("location.href")? } catch { Fail { .. } => std.json.Value.Null }
+    let home_url = first.as_str() ?? ""
+    if !home_url.is_empty() && home_url != "about:blank" {
+        let line = "open ${word(home_url)}"
+        out.push(line.clone())
+        if live { say(line) }
+    }
+    if (try record_install(mut c)).is_err() { return }
+    let installed = home_url.clone()
+    let last_url = home_url.clone()
+    let pending_nav = ""
+    let ticks = 0u64
+    let dead = false
+    while !dead {
+        let until = std.sys.Clock.now() + 60 * MS
+        match (try c.next(until)) {
+            .Ok(.Some(m)) => {
+                if m.get_view("id") is .None {
+                    if text_of(m, "method") == "Page.frameNavigated" && text_of(m, "params.frame.parentId").is_empty() {
+                        pending_nav = text_of(m, "params.frame.url")
+                    }
+                    let _ = try c.note(m)
+                }
+            }
+            .Ok(.None) => {}
+            .Err(_) => dead = true,
+        }
+        if dead { break }
+        let evs: Vec<std.json.Value> = try { record_drain(mut c)? } catch { Fail { .. } => [] }
+        if !pending_nav.is_empty() {
+            if evs.is_empty() && pending_nav != "about:blank" && pending_nav != last_url {
+                let line = "open ${word(pending_nav)}"
+                out.push(line.clone())
+                if live { say(line) }
+            }
+            last_url = pending_nav.clone()
+            pending_nav = ""
+        }
+        let i = 0u64
+        while i < evs.len() {
+            let line = rec_line(evs[i].clone())
+            if !line.is_empty() {
+                out.push(line.clone())
+                if live { say(line) }
+            }
+            i = i + 1
+        }
+        let cur = try { c.eval_top("location.href")? } catch { Fail { .. } => std.json.Value.Null }
+        let cur_url = cur.as_str() ?? ""
+        if !cur_url.is_empty() && cur_url != "about:blank" && cur_url != installed {
+            if (try record_install(mut c)).is_ok() { installed = cur_url.clone() }
+        }
+        ticks = ticks + 1
+        if ticks % 80 == 0 { touch(dir, 0) }
+        if there(stop) { break }
+    }
+    let _ = try record_uninstall(mut c)
+    let _ = try std.sys.Fs.remove(stop)
+}
+
+fn handle_record(mut c: Chrome, dir: str) needs { World } {
+    let _ = try std.sys.Fs.remove("$dir/record.stop")
+    let out: Vec<str> = []
+    record_loop(mut c, dir, mut out, true)
+}
+
+fn handle_record_stop(dir: str) needs { World } fails { Fail } {
+    if !there(dir) { fail Fail { msg: "nothing is recording (no browser is open)" } }
+    try { std.sys.write_text("$dir/record.stop", "1")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not stop the recording" } }
+    say("recording stopped")
+}

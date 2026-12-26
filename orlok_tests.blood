@@ -1718,6 +1718,188 @@ test "browser: elements are found by role, label, placeholder, test id, exact te
     }
 }
 
+test "recorded events become batch commands that tokenize back" {
+    assert word("plain") == "plain"
+    assert word("") == "\"\""
+    assert word("a b") == "\"a b\""
+    assert rec_line(event("{\"k\":\"click\",\"loc\":\"Pay\",\"nth\":0}")?) == "click Pay"
+    assert rec_line(event("{\"k\":\"dblclick\",\"loc\":\"Pay\",\"nth\":2}")?) == "dblclick Pay --nth 3"
+    assert rec_line(event("{\"k\":\"rightclick\",\"loc\":\"Pay\",\"nth\":0}")?) == "rightclick Pay"
+    assert rec_line(event("{\"k\":\"check\",\"loc\":\"Agree\",\"nth\":0}")?) == "check Agree"
+    assert rec_line(event("{\"k\":\"uncheck\",\"loc\":\"Agree\",\"nth\":0}")?) == "uncheck Agree"
+    assert rec_line(event("{\"k\":\"press\",\"key\":\"Enter\"}")?) == "press Enter"
+    assert rec_line(event("{\"k\":\"drag\",\"loc\":\"Card\",\"toloc\":\"Slot\",\"nth\":0,\"tonth\":0}")?) == "drag Card Slot"
+    assert rec_line(event("{\"k\":\"hover\",\"loc\":\"Pay\",\"nth\":0}")?) == ""
+    let typed = rec_line(event(r##"{"k":"type","loc":"label=Mail","nth":0,"val":"a \"b\"\nc"}"##)?)
+    let toks = split_line(typed)
+    assert toks.len() == 3 && toks[0] == "type" && toks[1] == "label=Mail" && toks[2] == "a \"b\" c"
+    let clicked = split_line(rec_line(event("{\"k\":\"click\",\"loc\":\"Go away\",\"nth\":1}")?))
+    assert clicked.len() == 4 && clicked[1] == "Go away" && clicked[2] == "--nth" && clicked[3] == "2"
+    let picked = rec_line(event("{\"k\":\"select\",\"loc\":\"label=Size\",\"nth\":0,\"val\":\"Large\"}")?)
+    assert picked == "select label=Size Large"
+    let ask = parse(["record", "example.com", "--headed"])?
+    assert ask.words.len() == 2 && ask.headed
+    assert valid_arity("record", 1) && valid_arity("record", 2) && !valid_arity("record", 3)
+    assert valid_arity("locator", 2) && !valid_arity("locator", 1)
+    assert parse(["record", "example.com", "--insecure"])?.insecure
+}
+
+const LOCPAGE: str = r##"<button data-testid=pay id=a>Pay now</button><button id=b>Pay now</button><button id=c>Pay now</button><label for=m>Mail</label><input id=m><span id=x role=button aria-label="Close dialog">x</span><div id=only>Unique words here</div><script>window.log=[];addEventListener("click",e=>{const t=e.composedPath()[0];log.push(t.id||t.tagName)},true)</script>"##
+
+/// What `best_locator` picks for each element on `LOCPAGE`, whether the outline is there, what the
+/// picked locator clicks, and whether `locator clear` and a miss behave.
+fn locator_all(mut c: Chrome, dir: str) -> Vec<str> needs { World } fails { Fail } {
+    try { std.sys.write_text("$dir/page.html", LOCPAGE)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
+    let _ = open(mut c, "$dir/page.html", "", [], dir)?
+    let out: Vec<str> = []
+    let asks: Vec<str> = ["css=#a", "css=#b", "css=#m", "css=#x", "css=#only"]
+    for q in asks {
+        let (loc, nth) = best_locator(mut c, q, 0)?
+        out.push("$loc|$nth")
+    }
+    let hl = c.eval_top("document.getElementById('__orlok_hl_el')!=null")?
+    out.push(if hl.as_bool() ?? false { "hl" } else { "nohl" })
+    act_attached(mut c, parse(["click", "role=button[name=\"Pay now\"]", "--nth", "2"])?, "1280x800", dir)?
+    out.push(c.eval_top("log.join()")?.as_str() ?? "")
+    act_attached(mut c, parse(["locator", "clear"])?, "1280x800", dir)?
+    let hl2 = c.eval_top("document.getElementById('__orlok_hl_el')!=null")?
+    out.push(if hl2.as_bool() ?? false { "hl" } else { "nohl" })
+    out.push(if (try best_locator(mut c, "NothingHere", 0)).is_err() { "err" } else { "ok" })
+    move out
+}
+
+@tag("browser")
+test "browser: locator prints the best way to refer to an element and highlights it" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let dir = "$root/b"
+        let got = try {
+            let c = start(bin, dir)?
+            defer Chrome.hang_up(move c)
+            let got = try locator_all(mut c, dir)
+            let _ = try c.call("Browser.close", "{}")
+            got?
+        }
+        for _ in 0..100 {
+            if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
+            std.sys.Clock.sleep(std.time.millis(30))
+        }
+        std.r#test.TempDir.close(move tmp)?
+        let all = match got {
+            .Ok(v) => v,
+            .Err(e) => {
+                std.r#test.assert_msg(false, e.msg.clone())
+                []
+            }
+        }
+        let want: Vec<str> = ["testid=pay|0", "role=button[name=\"Pay now\"]|1", "role=textbox[name=\"Mail\"]|0", "role=button[name=\"Close dialog\"]|0", "css=#only|0", "hl", "b", "nohl", "err"]
+        assert all.len() == want.len()
+        for i in 0..want.len() {
+            std.r#test.assert_msg(all[i] == want[i], "${all[i]} != ${want[i]}")
+        }
+    }
+}
+
+const REC1: str = r##"<label for=m>Mail</label><input id=m><label>Agree <input type=checkbox id=ag></label><label for=s>Size</label><select id=s><option>Small</option><option>Large</option></select><button id=go>Go</button><a id=next href="#">Next</a><script>go.onclick=()=>{window.done="go:"+m.value+":"+(ag.checked?"y":"n")+":"+s.value};next.onclick=e=>{e.preventDefault();setTimeout(()=>location.href="page2.html",1500)}</script>"##
+
+const REC2: str = r##"<button id=fin>Finish</button><script>fin.onclick=()=>window.done="finished"</script>"##
+
+/// Uses REC1 and REC2 as a person would (real input, a delayed navigation so the first page can be
+/// drained first), and gives the recorded commands. Also checks that the recording loop stops on
+/// its stop file and takes its listeners out.
+fn recorded_lines(bin: str, dir: str) -> Vec<str> needs { World, std.r#test.Asserts } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    try { std.sys.write_text("$dir/page1.html", REC1)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write page1" } }
+    try { std.sys.write_text("$dir/page2.html", REC2)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write page2" } }
+    let _ = open(mut c, "$dir/page1.html", "", [], dir)?
+    record_install(mut c)?
+    let steps: Vec<Vec<str>> = [["click", "Mail"], ["type", "Mail", "a@b.c"], ["click", "Agree"], ["select", "Size", "Large"], ["click", "Go"], ["click", "Next"]]
+    for s in steps { act_attached(mut c, parse(s)?, "1280x800", dir)? }
+    let out: Vec<str> = []
+    let evs = record_drain(mut c)?
+    let i = 0u64
+    while i < evs.len() {
+        let line = rec_line(evs[i].clone())
+        if !line.is_empty() { out.push(move line) }
+        i = i + 1
+    }
+    let by = std.sys.Clock.now() + PATIENCE / 2
+    while std.sys.Clock.now() < by {
+        let at = try { c.eval_top("location.href")? } catch { Fail { .. } => std.json.Value.Null }
+        if (at.as_str() ?? "").contains("page2") { break }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    record_install(mut c)?
+    act_attached(mut c, parse(["click", "Finish"])?, "1280x800", dir)?
+    let evs2 = record_drain(mut c)?
+    let j = 0u64
+    while j < evs2.len() {
+        let line = rec_line(evs2[j].clone())
+        if !line.is_empty() { out.push(move line) }
+        j = j + 1
+    }
+    try { std.sys.write_text("$dir/record.stop", "1")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the stop file" } }
+    let extra: Vec<str> = []
+    record_loop(mut c, dir, mut extra, false)
+    assert extra.len() == 1 && extra[0].contains("page2")
+    let off = try { c.eval_top("window.__orlok_rec_off?1:0")? } catch { Fail { .. } => std.json.Value.Null }
+    assert (off.as_f64() ?? 1.0) == 0.0
+    let _ = try c.call("Browser.close", "{}")
+    move out
+}
+
+/// Replays recorded commands on a fresh browser and gives `window.done` at the end.
+fn replay_lines(bin: str, dir: str, lines: Vec<str>) -> str needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    try { std.sys.write_text("$dir/page1.html", REC1)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write page1" } }
+    try { std.sys.write_text("$dir/page2.html", REC2)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write page2" } }
+    let _ = open(mut c, "$dir/page1.html", "", [], dir)?
+    for line in lines {
+        act_attached(mut c, parse(split_line(line))?, "1280x800", dir)?
+    }
+    let said = try { c.eval_top("window.done")? } catch { Fail { .. } => std.json.Value.Null }
+    let _ = try c.call("Browser.close", "{}")
+    said.as_str() ?? ""
+}
+
+@tag("browser")
+test "browser: record prints batch-ready commands for what a person does, and replaying them does the same" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let got = try recorded_lines(bin, "$root/b")
+        for _ in 0..100 {
+            if !there("$root/b") || (try std.sys.Fs.remove_tree("$root/b")).is_ok() { break }
+            std.sys.Clock.sleep(std.time.millis(30))
+        }
+        let got2 = try {
+            let lines = got?
+            let joined = std.text.join(lines.clone(), "\n")
+            let done = try replay_lines(bin, "$root/c", lines)
+            for _ in 0..100 {
+                if !there("$root/c") || (try std.sys.Fs.remove_tree("$root/c")).is_ok() { break }
+                std.sys.Clock.sleep(std.time.millis(30))
+            }
+            let done = done?
+            (joined, done)
+        }
+        std.r#test.TempDir.close(move tmp)?
+        let (joined, done) = got2?
+        std.r#test.assert_msg(joined.contains("type label=Mail a@b.c"), joined.clone())
+        std.r#test.assert_msg(joined.contains("check ") && joined.contains("role=checkbox"), joined.clone())
+        std.r#test.assert_msg(joined.contains("select label=Size Large"), joined.clone())
+        std.r#test.assert_msg(joined.contains("role=button") && joined.contains("Go"), joined.clone())
+        std.r#test.assert_msg(joined.contains("role=link") && joined.contains("Next"), joined.clone())
+        std.r#test.assert_msg(joined.contains("Finish"), joined.clone())
+        assert done == "finished"
+    }
+}
+
 /// The reference `eN` of the `n`th `see` line containing `needle`, or "" when there is none.
 fn ref_for_nth(look: str, needle: str, n: u64) -> str {
     let seen = 0u64
