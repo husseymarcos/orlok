@@ -1,0 +1,82 @@
+namespace orlok
+
+/// What `--phone` says it is: Safari on iOS 26. Sites turn old versions away.
+const IPHONE_UA: str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1"
+/// Safari on an iPad says it is a Mac, and Chrome on Android hides the model.
+const IPAD_UA: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
+const ANDROID_UA: str = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Mobile Safari/537.36"
+
+/// Name, full screen size in points, pixels per point and user agent. The first one is `--phone`.
+fn devices() -> Vec<(str, str, str, str)> {
+    [
+        ("phone", "360x740", "3", IPHONE_UA.clone()),
+        ("iPhone SE", "375x667", "2", IPHONE_UA.clone()),
+        ("iPhone 15", "393x852", "3", IPHONE_UA.clone()),
+        ("iPhone 15 Pro Max", "430x932", "3", IPHONE_UA.clone()),
+        ("iPhone 17", "402x874", "3", IPHONE_UA.clone()),
+        ("Pixel 8", "412x915", "2.625", ANDROID_UA.clone()),
+        ("Galaxy S24", "360x780", "3", ANDROID_UA.clone()),
+        ("iPad Mini", "744x1133", "2", IPAD_UA.clone()),
+        ("iPad Air", "820x1180", "2", IPAD_UA.clone()),
+    ]
+}
+
+/// Compares device names without telling "iphone" from "iPhone".
+fn same(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a.byte(i) | 32u8 != b.byte(i) | 32u8 { return false } }
+    true
+}
+
+fn device(name: str) -> (str, str, str, str) fails { Fail } {
+    let known = ""
+    for d in devices() {
+        if same(d.0, name) { return d.clone() }
+        known = if known.is_empty() { d.0.clone() } else { "$known, ${d.0}" }
+    }
+    fail Fail { msg: "don't know the device \"$name\"; try one of: $known" }
+}
+
+/// The open tab and its size, or nothing: `$dir/tab` holds "TARGET 360x740".
+fn open_tab(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let had = try { std.sys.Fs.read_text("$dir/tab")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }.split(" ")
+    if had.len() == 2 { move had } else { [] }
+}
+
+/// Turns the open tab into `name`, and remembers the size `emulate reset` goes back to.
+fn use_device(mut c: Chrome, dir: str, name: str, size: str) needs { World } fails { Fail } {
+    let d = device(name)?
+    let map = load_str_map("$dir/emulate.json")
+    let had = open_tab(dir)
+    if (map.get("mobile") ?? "").is_empty() && had.len() == 2 { let _ = map.insert("desk", had[1].clone()) }
+    let _ = map.insert("mobile", "1")
+    let _ = map.insert("dpr", d.2.clone())
+    let _ = map.insert("ua", d.3.clone())
+    save_str_map("$dir/emulate.json", map)?
+    resize(mut c, dir, size)?
+    apply_emulation(mut c, dir)?
+}
+
+/// Resizes the window itself, so the size outlives this connection.
+fn resize(mut c: Chrome, dir: str, size: str) needs { World } fails { Fail } {
+    let .Some((w, h)) = parse_size(size) else { fail Fail { msg: "$size is not a size; try 390x844" } }
+    let had = open_tab(dir)
+    if had.len() != 2 { fail Fail { msg: NOTHING_OPEN } }
+    let win = num_of(c.call("Browser.getWindowForTarget", "{\"targetId\":${quote(had[0])}}")?, "windowId").to_u64()
+    let _ = c.call("Browser.setWindowBounds", "{\"windowId\":$win,\"bounds\":{\"width\":$w,\"height\":$h}}")?
+    save_size(dir, had[0], size)?
+    apply_screen(mut c, dir, load_str_map("$dir/emulate.json"))?
+}
+
+fn save_size(dir: str, id: str, size: str) needs { std.sys.Fs } fails { Fail } {
+    try { std.sys.write_text("$dir/tab", "$id $size")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write in $dir" } }
+}
+
+/// Pixel density and mobile layout, at the size of the open tab.
+fn apply_screen(mut c: Chrome, dir: str, map: Map<str, str>) needs { World } fails { Fail } {
+    if (map.get("mobile") ?? "") != "1" { return }
+    let had = open_tab(dir)
+    let (w, h) = parse_size(if had.len() == 2 { had[1].clone() } else { "" }) ?? (360, 740)
+    let dpr = map.get("dpr") ?? "3"
+    let _ = c.call("Emulation.setDeviceMetricsOverride", "{\"width\":$w,\"height\":$h,\"screenWidth\":$w,\"screenHeight\":$h,\"deviceScaleFactor\":$dpr,\"mobile\":true}")?
+}

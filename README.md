@@ -27,11 +27,11 @@ a shadow root.
 
 ## Commands
 
-- **Navigation & tabs:** `open`, `back`, `forward`, `reload`, `tabs`, `tab N|new|close`, `frame SEL|top`
+- **Navigation & tabs:** `open`, `back`, `forward`, `reload`, `resize WxH`, `tabs`, `tab N|new|close`, `frame SEL|top`
 - **Interaction:** `click` (`--follow` goes to the tab it opens), `dblclick`, `rightclick`, `hover`, `drag`, `drop` (`--path FILE`, `--data TYPE=VALUE`), `type` (`--append`; without a field it types into whatever has focus), `select`, `check`/`uncheck`, `upload`, `press` (supports chords like `Control+a`, `Shift+Tab`), `scroll`
 - **Keyboard & mouse:** `keydown`/`keyup KEY`, `mousemove X Y`, `mousedown`/`mouseup [left|right|middle]`, `mousewheel DX DY`, for canvas apps, games and maps
 - **Inspection & capture:** `see`, `url`, `title`, `text`, `html`, `wait` (`--gone`, `--url`, `--timeout`), `shot` (`--full`, `--scale`, `--el`), `pdf`, `downloads`, `console` (`error|warning|clear`), `network`, `eval`
-- **State, emulation & mocking:** `cookies`, `storage` (`--session`), `state save|load`, `header`, `emulate` (`dark|light|print|screen|offline|phone|geo|tz|ua`), `route` (mock/abort requests), `dialog`, `batch` (multi-step stdin over one connection), `close`
+- **State, emulation & mocking:** `cookies`, `storage` (`--session`), `state save|load`, `header`, `emulate` (`dark|light|print|screen|offline|phone|geo|tz|ua|reduced-motion|forced-colors|contrast|locale|permissions|reset`), `route` (mock/abort requests), `dialog`, `batch` (multi-step stdin over one connection), `close`
 
 ## Install
 
@@ -81,7 +81,12 @@ median of 9 runs):
 
 ## Good to know
 
-- `--phone` sets the viewport to 360x740 with touch emulation and the user agent of Safari on iOS 26.
+- `--phone` is a 360x740 screen with 3 pixels per point, touch, mobile layout and the user agent of Safari on iOS 26.
+  `--device "iPhone 15"` emulates a real one: iPhone SE, 15, 15 Pro Max and 17, Pixel 8, Galaxy S24, iPad Mini and
+  iPad Air, at the size of their full screen. Either lasts until `orlok emulate reset`, which also brings back the
+  size from before.
+- Screenshots have the pixel density of the emulated device. `--scale 1` makes them smaller.
+- `orlok emulate permissions geolocation,camera=denied` answers permission prompts ahead of time.
 - Chrome closes by itself after 15 minutes without a command, and its cookies go with it. Files it
   downloaded stay until the next `open`. Set `ORLOK_IDLE` to other minutes, or to 0 to keep it open.
   A `--headed` window is never closed for you.
