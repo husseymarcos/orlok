@@ -35,10 +35,41 @@ test "options" {
 }
 
 test "bad options are refused" {
-    let all: Vec<Vec<str>> = [["--size", "9"], ["--scale", "4"], ["--nth", "0"], ["--name", "../x"], ["--nope", ""], ["--device", "nokia"], ["see", "--shot"]]
+    let all: Vec<Vec<str>> = [["--size", "9"], ["--scale", "4"], ["--nth", "0"], ["--name", "../x"], ["--nope", ""], ["--device", "nokia"], ["see", "--shot"], ["url", "--json=1"]]
     for bad in all {
         assert (try parse(bad)).is_err()
     }
+}
+
+test "json is a flag, and a word after --" {
+    assert parse(["url", "--json"])?.json
+    assert !parse(["url"])?.json
+    let raw = parse(["type", "Note", "--", "--json"])?
+    assert !raw.json
+    assert raw.words[2] == "--json"
+    assert wants_json(["--json"])
+    assert wants_json(["click", "Save", "--json"])
+    assert !wants_json(["click", "--", "--json"])
+    assert !wants_json(["url"])
+    assert first_word(["--name", "probe", "url"]) == "url"
+    assert first_word(["--json"]) == ""
+    assert drop_trailing_newline("a\nb\n") == "a\nb"
+    assert drop_trailing_newline("a") == "a"
+    assert drop_trailing_newline("") == ""
+}
+
+test "json envelopes" {
+    assert envelope(true, "url", 0, "https://x.test/", "", []) == "{\"ok\":true,\"command\":\"url\",\"exit\":0,\"result\":{\"text\":\"https://x.test/\"},\"notes\":[]}"
+    assert envelope(false, "click", 1, "", "can't find \"Save\" on the page", ["a note"]) == "{\"ok\":false,\"command\":\"click\",\"exit\":1,\"error\":{\"message\":\"can't find \\\"Save\\\" on the page\"},\"notes\":[\"a note\"]}"
+    let partial = envelope(false, "click", 1, "clicked Go  (https://x.test/)", "bad.png should end in .png or .jpg", [])
+    let v = std.json.decode_value_bytes(std.bytes.of_str(partial), 50)?
+    assert text_of(v, "error.text") == "clicked Go  (https://x.test/)"
+    assert text_of(v, "error.message") == "bad.png should end in .png or .jpg"
+    let (msg, notes) = split_error("page error: x\norlok: boom\n")
+    assert msg == "boom"
+    assert notes.len() == 1 && notes[0] == "page error: x"
+    let (plain, none) = split_error("plain failure")
+    assert plain == "plain failure" && none.is_empty()
 }
 
 test "addresses" {
@@ -309,6 +340,63 @@ test "browser: elements in open shadow roots are found and used" {
         }
         std.r#test.TempDir.close(move tmp)?
         assert got? == "# Light\n[button] Outer\n[field] Mail\n[button] Nested\n[field] Avatar\n[button] Save draft\n--\nouter,nested,nested,saved a@b.c page.html\n--\nLight Outer Mail Deep para NestedAvatar Save draftChart\n--\n(only the dialog on top)\n# Sure?\n[button] Slotted"
+    }
+}
+
+fn use_json(bin: str, dir: str) -> str needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    let got = try json_steps(mut c, dir)
+    let _ = try c.call("Browser.close", "{}")
+    got?
+}
+
+/// The same handlers, under captured stdio: what `--json` wraps is the usual text,
+/// on stderr the notes a separate command would print.
+fn json_steps(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
+    try { std.sys.write_text("$dir/page.html", "<title>Json</title><button>Go</button><button>Go</button>")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
+    let _ = open(mut c, "$dir/page.html", "", [], dir)?
+    let url_text = ""
+    let url_err = ""
+    provide { std.sys.Stdio.Capture } {
+        act_attached(mut c, parse(["url", "--json"])?, "1280x800", dir)?
+        let (o, e) = captured()
+        url_text = move o
+        url_err = move e
+    }
+    let v = try { std.json.decode_value_bytes(std.bytes.of_str(envelope(true, "url", 0, drop_trailing_newline(url_text), "", url_err.lines())), 50)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    let url_ok = text_of(v, "result.text").ends_with("/page.html")
+    let missed = ""
+    provide { std.sys.Stdio.Capture } {
+        missed = try {
+            act_attached(mut c, parse(["click", "Missing", "--json"])?, "1280x800", dir)?
+            ""
+        } catch { Fail { msg } => move msg }
+    }
+    let go_err = ""
+    provide { std.sys.Stdio.Capture } {
+        act_attached(mut c, parse(["click", "Go", "--json"])?, "1280x800", dir)?
+        for n in std.mem.replace(mut c.notes, []) { std.sys.Stdio.eprintln(n) }
+        let (_, e) = captured()
+        go_err = move e
+    }
+    "$url_ok|$missed|${go_err.contains("2 things match")}"
+}
+
+@tag("browser")
+test "browser: json wraps the usual text, failure and notes" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let dir = "$root/b"
+        let got = try use_json(bin, dir)
+        for _ in 0..100 {
+            if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
+            std.sys.Clock.sleep(std.time.millis(30))
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert got? == "true|can't find \"Missing\" on the page; run: orlok see|true"
     }
 }
 

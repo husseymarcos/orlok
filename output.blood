@@ -1,0 +1,128 @@
+namespace orlok
+
+/// `--json` anywhere before `--` asks for one JSON object instead of the usual text.
+/// Scanning the raw arguments (not the parsed `Ask`) also catches parse failures.
+fn wants_json(args: Vec<str>) -> bool {
+    for a in args {
+        if a == "--" { return false }
+        if a == "--json" { return true }
+    }
+    false
+}
+
+fn takes_value(a: str) -> bool {
+    let opts: Vec<str> = ["--size", "--shot", "--el", "--frame", "--header", "--body", "--type", "--name", "--device", "--scale", "--nth", "--timeout", "--status", "--path", "--data", "--proxy"]
+    opts.contains(a.clone())
+}
+
+/// The command word in raw arguments, for error envelopes before parsing succeeds.
+fn first_word(args: Vec<str>) -> str {
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--" {
+            return if i + 1 < args.len() { args[i + 1].clone() } else { "" }
+        }
+        if takes_value(a) {
+            i = i + 2
+            continue
+        }
+        if !a.starts_with("--") { return a }
+        i = i + 1
+    }
+    ""
+}
+
+/// Captured stdout minus the one trailing newline every `say` adds.
+fn drop_trailing_newline(s: str) -> str {
+    if s.ends_with("\n") { s[0..s.len() - 1].clone() } else { s.clone() }
+}
+
+/// Splits daemon stderr (`orlok: MESSAGE` after any notes) into the message and the notes.
+fn split_error(err: str) -> (str, Vec<str>) {
+    let lines = err.lines()
+    let at = lines.len()
+    for i in 0..lines.len() {
+        if lines[i].starts_with("orlok: ") { at = i }
+    }
+    if at >= lines.len() { return (err.trim().clone(), []) }
+    let notes: Vec<str> = []
+    for i in 0..lines.len() {
+        if i != at { notes.push(lines[i].clone()) }
+    }
+    (lines[at][7..lines[at].len()].clone(), move notes)
+}
+
+/// The one JSON object every `--json` run prints. `text` is what the command printed
+/// (on failure, only what it printed before failing); `message` is its usual error
+/// wording without the `orlok: ` prefix; `notes` are the other stderr lines.
+fn envelope(ok: bool, command: str, code: u64, text: str, message: str, notes: Vec<str>) -> str {
+    let quoted: Vec<str> = []
+    for n in notes { quoted.push(quote(n)) }
+    let list = "[${std.text.join(quoted, ",")}]"
+    if ok { return "{\"ok\":true,\"command\":${quote(command)},\"exit\":$code,\"result\":{\"text\":${quote(text)}},\"notes\":$list}" }
+    let partial = if text.is_empty() { "" } else { ",\"text\":${quote(text)}" }
+    "{\"ok\":false,\"command\":${quote(command)},\"exit\":$code,\"error\":{\"message\":${quote(message)}$partial},\"notes\":$list}"
+}
+
+fn captured() -> (str, str) needs { std.sys.Stdio.CaptureControl } {
+    let out = try { std.sys.Stdio.Capture.stdout_text()? } catch { std.Malformed { .. } => "" }
+    let err = try { std.sys.Stdio.Capture.stderr_text()? } catch { std.Malformed { .. } => "" }
+    (move out, move err)
+}
+
+fn feed_captured(bytes: [u8]) needs { std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.Capture.feed(bytes)
+}
+
+/// Runs one command under captured stdio — handlers are unchanged, so the daemon path
+/// (forwarded packets) and the direct path land in the same buffers — then prints the
+/// envelope on the real stdout. `batch` reads stdin first and feeds it to the capture.
+fn main_json(raw: Vec<str>) -> u8 needs { World } {
+    let feed = std.bytes.Bytes.new()
+    if first_word(raw) == "batch" {
+        let done = false
+        while !done {
+            match try std.sys.Stdio.read_in(mut feed) {
+                .Ok(0) => done = true,
+                .Ok(_) => {}
+                .Err(_) => done = true,
+            }
+        }
+    }
+    let code = 0u64
+    let command = first_word(raw)
+    let failure = ""
+    let out_text = ""
+    let err_text = ""
+    provide { std.sys.Stdio.Capture } {
+        if !feed.is_empty() { feed_captured(feed.view_of()) }
+        try {
+            let ask = parse(raw)?
+            command = if ask.words.is_empty() { "" } else { ask.words[0].clone() }
+            if !valid_arity(command, ask.words.len()) {
+                code = 2
+                failure = USAGE
+            } else {
+                code = run(ask, raw)?.to_u64()
+            }
+        } catch {
+            Fail { msg } => {
+                code = 1
+                failure = move msg
+            }
+        }
+        let (o, e) = captured()
+        out_text = move o
+        err_text = move e
+    }
+    let (message, notes) = if code == 0 {
+        ("", err_text.lines())
+    } else if failure.is_empty() {
+        split_error(err_text)
+    } else {
+        (failure, err_text.lines())
+    }
+    say(envelope(code == 0, command, code, drop_trailing_newline(out_text), message, notes))
+    code.to_u8()
+}

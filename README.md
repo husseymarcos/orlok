@@ -59,6 +59,41 @@ orlok open example.com --proxy user:made-up-password@proxy.test:8080
 - They don't reach frames from another site, or a window a page opens by itself until you switch
   to it with `--follow` or `tab N` and reload.
 
+## JSON output and exit codes
+
+Every command accepts `--json`. It prints exactly one JSON object on stdout and nothing on
+stderr, so scripts never parse the text output:
+
+```sh
+$ orlok click Save --json
+{"ok":true,"command":"click","exit":0,"result":{"text":"clicked Save  (https://shop.test/cart)"},"notes":[]}
+$ orlok click Missing --json; echo $?
+{"ok":false,"command":"click","exit":1,"error":{"message":"can't find \"Missing\" on the page; run: orlok see"},"notes":[]}
+1
+```
+
+- `ok` and `exit` say whether the command worked; `command` is the command word.
+- `result.text` is what the command prints without `--json`, minus its trailing newline
+  (`""` when it prints nothing, like `close`). Multi-line output keeps its newlines.
+- `error.message` is the usual `orlok: ...` error without the prefix. When a command printed
+  something before failing (a click whose `--shot` then fails), that text is in `error.text`.
+- `notes` holds the other stderr lines of the run: page errors and hints such as several
+  elements matching one text.
+
+Exit codes are the same with and without `--json`:
+
+| Code | Meaning |
+|---|---|
+| 0 | The command worked. |
+| 1 | The command failed: not found, timed out, a Chrome or page error, or an invalid option value. |
+| 2 | Usage error: no command, an unknown command, or the wrong number of arguments. Without `--json` this prints the usage text; with `--json` it is the `error.message`. |
+
+`batch --json` prints one object for the whole batch: `result.text` is the combined output,
+and a failing line stops the batch with that line's error in `error.message`.
+
+Typed per-command results (elements for `see`, entries for `network`, file paths for
+screenshots) are follow-ups; the envelope, field names and exit codes above stay as they are.
+
 ## Install
 
 You need [`chrome-headless-shell`](https://googlechromelabs.github.io/chrome-for-testing/).
