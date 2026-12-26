@@ -164,6 +164,8 @@ const probe=(q,part,nth,mode,want)=>{
   const pass=matchWant(v,want,true)||(o?matchWant(o,want,true)||low(o)===low(flat(want)):false);
   return{hits:list,pass,found:(o&&o!==v?o+" ("+v+")":v).slice(0,500)||"(empty value)"}}
  return{hits:list}};
+"##
+
 /// The best way to refer to one element, as a TEXT `seek` resolves back to it: from the most durable
 /// (a test id, then role and name, then a field's label) to the least (a plain name). `loc_try` checks
 /// each candidate with `seek` itself and says which match it is, so the answer is one `find` would pick.
