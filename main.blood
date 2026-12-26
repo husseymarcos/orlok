@@ -6,6 +6,7 @@ navigation:
   open URL            open a page (starts Chrome the first time)
   back | forward      go back or forward in history
   reload              reload the current page
+  resize WxH          resize the window without opening the page again
   tabs                list open tabs
   tab N|new|close     switch to tab N, open a new tab, or close a tab
   frame SEL|top       switch into an iframe (css=..., index, or name) or back to top
@@ -48,19 +49,27 @@ state, emulation & interception:
   state save|load F   save or load cookies and localStorage of every site (Playwright storageState JSON)
   header [K V|clear]  persist extra HTTP headers
   emulate MODE [VAL]  dark|light|print|screen|offline|online|phone|geo|tz|ua|reset
+                      reduced-motion, forced-colors, contrast more|less, locale es-AR,
+                      permissions geolocation,camera=denied
   route [add|clear]   mock or abort matching requests (--abort, --status, --body, --type)
+  script [add|clear]  run CODE or FILE.js in every page before its own scripts (from the next load)
+  clock [MODE]        freeze [TIME], set TIME, advance 30m, or reset the page's date and timers
+  auth [USER PASS]    answer HTTP logins, for one SITE if given after PASS (clear forgets it)
   dialog MODE [TEXT]  accept|dismiss|prompt TEXT|reset
   batch               run multiple commands from stdin over one connection
   close               quit Chrome and forget its cookies
 
 options:
-  --phone             emulate a mobile phone (360x740, touch + mobile UA)
+  --phone             emulate a mobile phone (360x740 at 3x, touch + mobile UA; with open)
+  --device NAME       emulate \"iPhone 15\", \"Pixel 8\", \"iPad Air\", ... (with open)
   --size WxH          any other size; the default is 1280x800 (with open)
   --headed            show the browser window (with open)
+  --insecure          accept self-signed certificates until close (with open)
+  --proxy URL         start Chrome behind [user:password@]host:port or socks5://... (with open)
   --shot FILE.png     also save a screenshot after the command
   --el TEXT           capture only this element (with shot / --shot)
   --full              capture the whole page, not just the screen
-  --scale N           pixels per point in screenshots, 1 to 3 (default 1)
+  --scale N           pixels per point in screenshots, 1 to 3 (default: the screen's own)
   --in TEXT           look only in this part of the page, such as a section or a table row
   --nth N             use match N when several share the same text
   --append            append to existing field text instead of replacing (with type)
@@ -101,7 +110,9 @@ struct Ask {
     body: str = "",
     content_type: str = "",
     name: str = "main",
-    phone: bool = false,
+    proxy: str = "",
+    insecure: bool = false,
+    device: str = "",
     full: bool = false,
     headed: bool = false,
     append: bool = false,
@@ -110,7 +121,8 @@ struct Ask {
     gone: bool = false,
     url_wait: bool = false,
     abort: bool = false,
-    scale: u64 = 1,
+    /// 0 keeps the density of the emulated screen.
+    scale: u64 = 0,
     nth: u64 = 0,
     timeout_ms: u64 = 0,
     status: u64 = 0,
@@ -123,11 +135,13 @@ fn parse(args: Vec<str>) -> Ask fails { Fail } {
         let a = args[i].clone()
         if a == "--phone" {
             ask.size = "360x740"
-            ask.phone = true
+            ask.device = "phone"
         } else if a == "--full" {
             ask.full = true
         } else if a == "--headed" {
             ask.headed = true
+        } else if a == "--insecure" {
+            ask.insecure = true
         } else if a == "--append" {
             ask.append = true
         } else if a == "--follow" {
@@ -146,13 +160,16 @@ fn parse(args: Vec<str>) -> Ask fails { Fail } {
                 ask.words.push(args[i].clone())
                 i = i + 1
             }
-        } else if a == "--size" || a == "--shot" || a == "--el" || a == "--in" || a == "--frame" || a == "--header" || a == "--body" || a == "--type" || a == "--name" || a == "--scale" || a == "--nth" || a == "--timeout" || a == "--status" || a == "--path" || a == "--data" {
+        } else if a == "--size" || a == "--shot" || a == "--el" || a == "--in" || a == "--frame" || a == "--header" || a == "--body" || a == "--type" || a == "--name" || a == "--device" || a == "--scale" || a == "--nth" || a == "--timeout" || a == "--status" || a == "--path" || a == "--data" || a == "--proxy" {
             i = i + 1
             if i >= args.len() { fail Fail { msg: "$a needs a value" } }
             let v = args[i].clone()
             if a == "--size" {
                 if parse_size(v) is .None { fail Fail { msg: "$v is not a size; try 390x844" } }
                 ask.size = move v
+            } else if a == "--device" {
+                ask.size = device(v)?.1.clone()
+                ask.device = move v
             } else if a == "--shot" {
                 ask.shot = move v
             } else if a == "--el" {
@@ -167,6 +184,9 @@ fn parse(args: Vec<str>) -> Ask fails { Fail } {
                 ask.body = move v
             } else if a == "--type" {
                 ask.content_type = move v
+            } else if a == "--proxy" {
+                if split_proxy(v) is .None { fail Fail { msg: "--proxy should look like host:8080 or http://user:password@host:8080" } }
+                ask.proxy = move v
             } else if a == "--path" {
                 ask.paths.push(move v)
             } else if a == "--data" {
@@ -189,6 +209,7 @@ fn parse(args: Vec<str>) -> Ask fails { Fail } {
         }
         i = i + 1
     }
+    if (ask.insecure || !ask.proxy.is_empty()) && (ask.words.is_empty() || ask.words[0] != "open") { fail Fail { msg: "--insecure and --proxy go with open" } }
     move ask
 }
 
@@ -257,13 +278,13 @@ fn valid_arity(cmd: str, n: u64) -> bool {
     if cmd == "see" || cmd == "close" || cmd == "back" || cmd == "forward" || cmd == "reload" || cmd == "url" || cmd == "title" || cmd == "tabs" || cmd == "downloads" || cmd == "batch" { n == 1 }
     else if cmd == "text" || cmd == "html" || cmd == "console" || cmd == "network" { n == 1 || n == 2 }
     else if cmd == "tab" || cmd == "emulate" || cmd == "dialog" { n == 2 || n == 3 }
-    else if cmd == "header" || cmd == "route" { n >= 1 && n <= 3 }
-    else if cmd == "storage" { n >= 1 && n <= 4 }
+    else if cmd == "header" || cmd == "route" || cmd == "script" || cmd == "clock" { n >= 1 && n <= 3 }
+    else if cmd == "storage" || cmd == "auth" { n >= 1 && n <= 4 }
     else if cmd == "cookies" { n >= 1 && n <= 5 }
     else if cmd == "select" || cmd == "drag" || cmd == "upload" || cmd == "state" || cmd == "mousemove" || cmd == "mousewheel" { n == 3 }
     else if cmd == "type" { n == 2 || n == 3 }
     else if cmd == "mousedown" || cmd == "mouseup" { n == 1 || n == 2 }
     else if cmd == "keydown" || cmd == "keyup" { n == 2 }
-    else if cmd == "open" || cmd == "click" || cmd == "dblclick" || cmd == "rightclick" || cmd == "hover" || cmd == "drop" || cmd == "check" || cmd == "uncheck" || cmd == "scroll" || cmd == "press" || cmd == "wait" || cmd == "shot" || cmd == "pdf" || cmd == "eval" || cmd == "frame" { n == 2 }
+    else if cmd == "open" || cmd == "click" || cmd == "dblclick" || cmd == "rightclick" || cmd == "hover" || cmd == "drop" || cmd == "check" || cmd == "uncheck" || cmd == "scroll" || cmd == "press" || cmd == "wait" || cmd == "resize" || cmd == "shot" || cmd == "pdf" || cmd == "eval" || cmd == "frame" { n == 2 }
     else { false }
 }

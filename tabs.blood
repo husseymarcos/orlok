@@ -39,7 +39,7 @@ fn page_targets(mut c: Chrome) -> Vec<(str, str, str)> needs { Wire } fails { Fa
 
 fn save_tab(dir: str, id: str, dim: str) needs { std.sys.Fs } fails { Fail } {
     let d = if dim.is_empty() { "1280x800" } else { dim.clone() }
-    try { std.sys.write_text("$dir/tab", "$id $d")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write in $dir" } }
+    save_size(dir, id, d)?
     // Switching tabs clears any saved iframe selection, and what was held.
     let _ = try std.sys.Fs.remove("$dir/frame")
     let _ = try std.sys.Fs.remove("$dir/held")
@@ -59,6 +59,7 @@ fn tell_opened(mut c: Chrome, aloud: bool) needs { World } fails { Fail } {
             if aloud { say(line) } else { c.notes.push(move line) }
         }
     }
+    to_front(mut c)?
 }
 
 /// Moves `c`, and the commands after this one, to the last tab the page opened.
@@ -79,13 +80,17 @@ fn follow_opened(mut c: Chrome, dim: str, dir: str, paint: bool) needs { World }
     c.page = id.clone()
     c.downloads = std.mem.replace(mut next.downloads, [])
     stop_daemon(dir)
-    save_tab(dir, id, dim)?
+    // An earlier line of the same batch may have resized the window.
+    let had = open_tab(dir)
+    let size = if had.len() == 2 { had[1].clone() } else { dim.clone() }
+    save_tab(dir, id, size)?
+    // Tabs opened by a page get Chrome's default size, not the one in use. The window comes before
+    // the emulated screen, which would otherwise keep Chrome from resizing it.
+    let emulated = there("$dir/emulate.json")
+    if emulated { resize(mut c, dir, size)? }
     prep_active(mut c, dir, "")?
+    if !emulated { resize(mut c, dir, size)? }
     c.notes = std.mem.replace(mut next.notes, [])
-    // Tabs opened by a page get Chrome's default size, not the one in use.
-    let (w, h) = parse_size(dim) ?? (1280, 800)
-    let win = c.call("Browser.getWindowForTarget", "{}")?
-    let _ = c.call("Browser.setWindowBounds", "{\"windowId\":${num_of(win, "windowId").to_u64()},\"bounds\":{\"width\":$w,\"height\":$h}}")?
     // A new tab is an empty, finished page until its address answers.
     let by = std.sys.Clock.now() + PATIENCE
     while !asked.is_empty() && asked != "about:blank" && std.sys.Clock.now() < by {
@@ -108,10 +113,11 @@ fn handle_tab(mut c: Chrome, ask: Ask, dir: str, had: Vec<str>) needs { World } 
     let dim = if !ask.size.is_empty() { ask.size.clone() } else if had.len() == 2 { had[1].clone() } else { "1280x800" }
     if sub == "new" {
         let (w, h) = parse_size(dim) ?? (1280, 800)
-        let r = c.call("Target.createTarget", "{\"url\":\"about:blank\",\"width\":$w,\"height\":$h}")?
-        let id = text_of(r, "targetId")
+        let id = create_tab(mut c, w, h)?
         save_tab(dir, id, dim)?
         attach(mut c, id)?
+        apply_emulation(mut c, dir)?
+        prepare(mut c, dir)?
         if ask.words.len() > 2 {
             navigate(mut c, ask.words[2], true)?
         } else {
@@ -141,6 +147,7 @@ fn handle_tab(mut c: Chrome, ask: Ask, dir: str, had: Vec<str>) needs { World } 
                 }
             }
             if !next.is_empty() {
+                let _ = try c.call("Target.activateTarget", "{\"targetId\":${quote(next)}}")
                 save_tab(dir, next, dim)?
             } else {
                 let _ = try std.sys.Fs.remove("$dir/tab")
@@ -157,6 +164,7 @@ fn handle_tab(mut c: Chrome, ask: Ask, dir: str, had: Vec<str>) needs { World } 
     say("tab $n  ${picked.1}  ${picked.2}")
     if !ask.shot.is_empty() {
         attach(mut c, picked.0)?
+        apply_emulation(mut c, dir)?
         capture(mut c, ask.shot, ask.full, ask.scale, dim, ask.el)?
     }
 }

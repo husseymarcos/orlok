@@ -18,6 +18,9 @@ jobs:
           - name: linux-x86_64
             os: ubuntu-24.04
             chrome: linux64
+          - name: linux-x86_64-google-chrome
+            os: ubuntu-24.04
+            chrome: google
           - name: macos-arm64
             os: macos-15
             chrome: mac-arm64
@@ -39,12 +42,21 @@ jobs:
           sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Install chrome-headless-shell
+        if: matrix.chrome != 'google'
         run: |
           name=chrome-headless-shell-${{ matrix.chrome }}
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/chrome.zip" "https://storage.googleapis.com/chrome-for-testing-public/$CHROME_VERSION/${{ matrix.chrome }}/$name.zip"
           unzip -q "$RUNNER_TEMP/chrome.zip" -d "$RUNNER_TEMP"
           "$RUNNER_TEMP/$name/chrome-headless-shell" --version
           echo "ORLOK_CHROME=$RUNNER_TEMP/$name/chrome-headless-shell" >> "$GITHUB_ENV"
+      - name: Install Google Chrome
+        if: matrix.chrome == 'google'
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/chrome.deb" "https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq "$RUNNER_TEMP/chrome.deb"
+          google-chrome --version
+          echo "ORLOK_CHROME=$(command -v google-chrome)" >> "$GITHUB_ENV"
       - run: blood check
       - name: Test without a browser
         run: ORLOK_CHROME= ./test.sh

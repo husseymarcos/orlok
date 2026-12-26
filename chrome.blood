@@ -45,6 +45,13 @@ linear struct Chrome {
     requests: Map<str, str>,
     /// Active Fetch interception routes.
     routes: Vec<RouteRule>,
+    /// Settings `prepare` last sent, the scripts it added, and the logins for sites and the proxy.
+    prepared: str,
+    scripts: Vec<str>,
+    auth: Map<str, str>,
+    proxy: Map<str, str>,
+    /// Login requests already answered once.
+    asked: Set<str>,
     /// Dialog policy: "dismiss" (default) or "accept", plus optional prompt text.
     dialog_mode: str,
     dialog_text: str,
@@ -79,7 +86,7 @@ fn Chrome.over(move fd: std.os.Fd) -> Chrome needs { std.sys.Net, std.sys.Poll }
         std.sys.Net.close_quiet(move fd)
         fail Fail { msg: "Chrome is not answering" }
     } }
-    let c = Chrome { fd: move fd, poller: move poller, rx: std.bytes.Bytes.new(), at: 0, id: 0, tab: "", loading: Set.new<str>(), loaded: true, input: Set.new<u64>(), blank: "", status: 0, warm: false, sync_id: 0, frame_sel: "", frame_known: false, context_id: 0, frame_x: 0.0, frame_y: 0.0, page_url: "", page_title: "", logs: [], net_log: [], requests: Map.new<str, str>(), routes: [], dialog_mode: "", dialog_text: "", downloading: Set.new<str>(), downloads: [], sites: Set.new<str>(), page: "", opened: [], asked_url: "", drag_data: "", held: Held {}, notes: [] }
+    let c = Chrome { fd: move fd, poller: move poller, rx: std.bytes.Bytes.new(), at: 0, id: 0, tab: "", loading: Set.new<str>(), loaded: true, input: Set.new<u64>(), blank: "", status: 0, warm: false, sync_id: 0, frame_sel: "", frame_known: false, context_id: 0, frame_x: 0.0, frame_y: 0.0, page_url: "", page_title: "", logs: [], net_log: [], requests: Map.new<str, str>(), routes: [], prepared: "", scripts: [], auth: Map.new<str, str>(), proxy: Map.new<str, str>(), asked: Set.new<str>(), dialog_mode: "", dialog_text: "", downloading: Set.new<str>(), downloads: [], sites: Set.new<str>(), page: "", opened: [], asked_url: "", drag_data: "", held: Held {}, notes: [] }
     errdefer Chrome.hang_up(move c)
     try { std.sys.Poll.register_fd(mut c.poller, c.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))? } catch { std.sys.IoError { .. } => fail Fail { msg: "Chrome is not answering" } }
     move c
@@ -188,7 +195,7 @@ fn write_frame(op: u8, body: [u8], mask: [u8]) -> std.bytes.Bytes {
 }
 
 /// Events `Chrome.note` acts on. The rest are dropped before parsing: a busy page sends thousands.
-const HEARD: Vec<str> = ["Page.loadEventFired", "Page.frameNavigated", "Page.frameRequestedNavigation", "Page.frameStoppedLoading", "Page.javascriptDialogOpening", "Page.windowOpen", "Target.targetCreated", "Page.downloadWillBegin", "Page.downloadProgress", "Browser.downloadWillBegin", "Browser.downloadProgress", "Network.requestWillBeSent", "Network.responseReceived", "Network.loadingFinished", "Network.loadingFailed", "Fetch.requestPaused", "Runtime.exceptionThrown", "Runtime.consoleAPICalled", "Log.entryAdded", "Target.targetInfoChanged", "Input.dragIntercepted"]
+const HEARD: Vec<str> = ["Page.loadEventFired", "Page.frameNavigated", "Page.frameRequestedNavigation", "Page.frameStoppedLoading", "Page.javascriptDialogOpening", "Page.windowOpen", "Target.targetCreated", "Page.downloadWillBegin", "Page.downloadProgress", "Browser.downloadWillBegin", "Browser.downloadProgress", "Network.requestWillBeSent", "Network.responseReceived", "Network.loadingFinished", "Network.loadingFailed", "Fetch.requestPaused", "Fetch.authRequired", "Runtime.exceptionThrown", "Runtime.consoleAPICalled", "Log.entryAdded", "Target.targetInfoChanged", "Input.dragIntercepted"]
 
 /// Whether `b` has `s` at `at`.
 fn has_at(b: [u8], at: u64, s: [u8]) -> bool {
@@ -353,6 +360,8 @@ fn Chrome.note(mut c: Chrome, m: std.json.Value) needs { std.sys.Net, std.sys.Ra
         c.net_log.push("${asked[0]} FAILED ($err)$url")
     } else if method == "Fetch.requestPaused" {
         handle_fetch_paused(mut c, m)?
+    } else if method == "Fetch.authRequired" {
+        handle_auth_required(mut c, m)?
     } else if method == "Runtime.exceptionThrown" {
         if c.sync_id != 0 { return }
         let long = text_of(m, "params.exceptionDetails.exception.description")
