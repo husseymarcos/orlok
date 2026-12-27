@@ -1,17 +1,12 @@
 namespace orlok
 
 fn send_pkt(fd: std.os.Fd, tag: u8, data: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
-    let hdr = std.bytes.Bytes.with_capacity(5)
-    hdr.push_byte(tag)
     let n = data.len()
-    hdr.push_byte(((n >> 24) & 255u64).to_u8())
-    hdr.push_byte(((n >> 16) & 255u64).to_u8())
-    hdr.push_byte(((n >> 8) & 255u64).to_u8())
-    hdr.push_byte((n & 255u64).to_u8())
+    let hdr: [u8; 5] = [tag, ((n >> 24) & 255u64).to_u8(), ((n >> 16) & 255u64).to_u8(), ((n >> 8) & 255u64).to_u8(), (n & 255u64).to_u8()]
     if n == 0 {
-        std.sys.Net.send(fd, hdr.view_of())?
+        std.sys.Net.send(fd, hdr)?
     } else {
-        let _ = std.sys.Net.send_vectored2(fd, hdr.view_of(), data)?
+        let _ = std.sys.Net.send_vectored2(fd, hdr, data)?
     }
 }
 
@@ -30,29 +25,28 @@ fn u32_be(b: [u8], at: u64) -> u64 {
 }
 
 fn push_u32_be(mut b: std.bytes.Bytes, v: u64) {
-    b.push_byte(((v >> 24) & 255u64).to_u8())
-    b.push_byte(((v >> 16) & 255u64).to_u8())
-    b.push_byte(((v >> 8) & 255u64).to_u8())
-    b.push_byte((v & 255u64).to_u8())
+    std.bytes.Bytes.push_u32_be(mut b, v.to_u32())
 }
 
 fn encode_args(args: Vec<str>) -> std.bytes.Bytes {
-    let out = std.bytes.Bytes.with_capacity(128)
+    let total = 4u64
+    for a in args { total = total + 4 + a.len() }
+    let out = std.bytes.Bytes.with_capacity(total)
     push_u32_be(mut out, args.len())
     for a in args {
-        let b: [u8] = a
-        push_u32_be(mut out, b.len())
-        out.push_bytes(b)
+        push_u32_be(mut out, a.len())
+        out.push_str(a)
     }
     move out
 }
 
 fn read_args(fd: std.os.Fd) -> Option<Vec<str>> needs { std.sys.Net } {
-    let buf = std.bytes.Bytes.new()
+    let buf = std.bytes.Bytes.with_capacity(256)
     let at = 0u64
     let .Some(p0) = read_exact(fd, mut buf, mut at, 4) else { return .None }
     let count = u32_be(buf.view_of(), p0)
-    let out: Vec<str> = []
+    let cap = if count < 16u64 { count } else { 16u64 }
+    let out: Vec<str> = Vec.with_capacity<str>(cap)
     for _ in 0..count {
         let .Some(pl) = read_exact(fd, mut buf, mut at, 4) else { return .None }
         let ln = u32_be(buf.view_of(), pl)
@@ -69,23 +63,65 @@ layer SockStdio(client: std.os.Fd): std.sys.Stdio needs { std.sys.Net } {
     fn write_out(bytes: [u8]) fails { std.sys.IoError } { send_pkt(client, 79u8, bytes)? }
     fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } { send_pkt(client, 69u8, bytes)? }
     fn write_err_bytes_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } { send_pkt(client, 69u8, bytes)? }
-    fn eprintln(s: str) { let _ = try send_pkt(client, 69u8, std.bytes.of_str("$s\n")) }
+    fn eprintln(s: str) { let _ = try send_pkt(client, 69u8, "$s\n") }
     fn is_tty(_fd: i32) -> bool { false }
+}
+
+/// Whether `a` names a command or option whose arguments may hold a relative path.
+fn cwd_word(a: str) -> bool {
+    a == "shot" || a == "--shot" || a == "--diff" || a == "pdf" || a == "state" || a == "upload" || a == "--path" || a == "script" || a == "trace" || a == "video" || a == "expect" || a == "network"
+}
+
+/// Whether `absolutize_args` would change anything: it gives the caller a clone-free path
+/// when every path is already absolute or no path argument is present.
+fn needs_cwd(args: Vec<str>) -> bool {
+    let maybe = false
+    for a in args { if cwd_word(a) { maybe = true; break } }
+    if !maybe { return false }
+    let pos: Vec<u64> = []
+    let i = 0u64
+    let after_dd = false
+    while i < args.len() {
+        let a = args[i]
+        if !after_dd && a == "--" {
+            after_dd = true
+            i = i + 1
+            continue
+        }
+        if !after_dd && a.starts_with("--") && takes_value(a) {
+            if i + 1 < args.len() {
+                let v = args[i + 1]
+                if (a == "--shot" || a == "--diff" || a == "--path") && !v.starts_with("/") { return true }
+            }
+            i = i + 2
+            continue
+        }
+        if !after_dd && a.starts_with("--") {
+            i = i + 1
+            continue
+        }
+        pos.push(i)
+        i = i + 1
+    }
+    if pos.is_empty() { return false }
+    let cmd = args[pos[0]]
+    if cmd == "expect" && pos.len() >= 3 && args[pos[1]] == "shot" {
+        return !args[pos[2]].starts_with("/")
+    }
+    if (cmd == "shot" || cmd == "pdf") && pos.len() >= 2 { return !args[pos[1]].starts_with("/") }
+    if cmd == "state" && pos.len() >= 3 { return !args[pos[2]].starts_with("/") }
+    if cmd == "script" && pos.len() >= 3 { return args[pos[2]].ends_with(".js") && !args[pos[2]].starts_with("/") }
+    if (cmd == "trace" || cmd == "video" || cmd == "network") && pos.len() >= 3 { return !args[pos[2]].starts_with("/") }
+    if cmd == "upload" && pos.len() >= 3 { return true }
+    false
 }
 
 /// Resolves relative file arguments against the client's working directory before sending to the daemon.
 fn absolutize_args(args: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
-    let needs_cwd = false
-    for a in args {
-        if a == "shot" || a == "--shot" || a == "--diff" || a == "pdf" || a == "state" || a == "upload" || a == "--path" || a == "script" || a == "trace" || a == "video" || a == "expect" || a == "network" {
-            needs_cwd = true
-            break
-        }
-    }
-    if !needs_cwd { return args.clone() }
+    if !needs_cwd(args) { return args.clone() }
     let cwd = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => return args.clone() }
-    let out: Vec<str> = []
-    let pos: Vec<u64> = []
+    let out: Vec<str> = Vec.with_capacity<str>(args.len())
+    let pos: Vec<u64> = Vec.with_capacity<u64>(8)
     let cmd = ""
     let i = 0u64
     let after_dd = false
@@ -97,7 +133,7 @@ fn absolutize_args(args: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
             i = i + 1
             continue
         }
-        if !after_dd && takes_value(a) {
+        if !after_dd && a.starts_with("--") && takes_value(a) {
             out.push(a.clone())
             i = i + 1
             if i < args.len() {
@@ -154,10 +190,9 @@ fn try_daemon(dir: str, args: Vec<str>) -> Option<u8> needs { World } {
     let sock = "$dir/orlok.sock"
     let fd = try { std.sys.Unix.connect(sock)? } catch { std.sys.IoError { .. } => return .None }
     defer std.sys.Net.close_quiet(move fd)
-    let abs = absolutize_args(args)
-    let req = encode_args(abs)
+    let req = if needs_cwd(args) { encode_args(absolutize_args(args)) } else { encode_args(args) }
     try { std.sys.Net.send(fd, req.view_of())? } catch { std.sys.IoError { .. } => return .None }
-    let buf = std.bytes.Bytes.new()
+    let buf = std.bytes.Bytes.with_capacity(256)
     let at = 0u64
     while true {
         let .Some(ph) = read_exact(fd, mut buf, mut at, 5) else { return .None }
@@ -176,13 +211,15 @@ fn try_daemon(dir: str, args: Vec<str>) -> Option<u8> needs { World } {
     .None
 }
 
+/// The request bytes for `_quit`: count 1, length 5, "_quit".
+const QUIT_REQ: [u8; 13] = [0u8, 0, 0, 1, 0, 0, 0, 5, 95, 113, 117, 105, 116]
+
 /// Asks any running daemon for `dir` to shut down cleanly.
 fn stop_daemon(dir: str) needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
     let sock = "$dir/orlok.sock"
     if (try std.sys.Unix.connect(sock)) is .Ok(fd) {
-        let req = encode_args(["_quit"])
-        let _ = try std.sys.Net.send(fd, req.view_of())
-        let buf = std.bytes.Bytes.new()
+        let _ = try std.sys.Net.send(fd, QUIT_REQ)
+        let buf = std.bytes.Bytes.with_capacity(16)
         let _ = try std.sys.Net.recv_upto(fd, mut buf, 16u64)
         std.sys.Net.close_quiet(move fd)
     }
@@ -191,16 +228,17 @@ fn stop_daemon(dir: str) needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
 
 /// Spawns the background daemon for `(dir, port, targetId, dim)` asynchronously.
 fn spawn_daemon(dir: str, port: u16, tid: str, dim: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    // A crashed daemon can leave its socket; the new one must be the one `hand_over` sees.
+    let _ = try std.sys.Fs.remove("$dir/orlok.sock")
     spawn_self(["_serve", dir.clone(), "$port", tid.clone(), dim.clone()], "$dir/daemon.log")
 }
 
-/// Starts the daemon and waits until it has set up the page and answers.
-/// Emulation belongs to a connection: closing one undoes what another set on the same page. So the
-/// daemon starts after ours is closed, and no other command may connect to the page before it is up.
+/// Starts the daemon and waits until its socket exists; requests connect to it and wait for
+/// its page setup. The socket is bound before the slow setup so the command returns sooner.
 fn hand_over(dir: str, port: u16, tid: str, dim: str) needs { World } {
     spawn_daemon(dir, port, tid, dim)
     let until = std.sys.Clock.now() + PATIENCE / 2
-    while !there("$dir/orlok.sock") && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(1)) }
+    while !there("$dir/orlok.sock") && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.nanos(200000)) }
 }
 
 /// This program's own path, for running itself again.
@@ -214,11 +252,11 @@ fn self_exe() -> str needs { std.sys.Fs, std.sys.Env } {
 }
 
 /// Runs this same program again in the background.
-fn spawn_self(args: Vec<str>, log: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+fn spawn_self(move args: Vec<str>, move log: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let exe = self_exe()
     if exe.is_empty() { return }
-    if (try std.sys.spawn_io(std.sys.Command { args: args.clone(), ..std.sys.command(exe) }, std.sys.SpawnOptions {
-        stdin: .Null, stdout: .Null, stderr: .File { path: log.clone() }, own_group: false, reset_sigpipe: true, detached: true,
+    if (try std.sys.spawn_io(std.sys.Command { args: args, ..std.sys.command(exe) }, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .File { path: log }, own_group: false, reset_sigpipe: true, detached: true,
     })) is .Ok(child) {
         match move std.sys.IoChild.detach(move child) {
             .Ok(_) => {}
@@ -230,9 +268,43 @@ fn spawn_self(args: Vec<str>, log: str) needs { std.sys.Fs, std.sys.Env, std.sys
     }
 }
 
+fn open_used(dir: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open("$dir/used", .ReadWriteCreate)? } catch { std.sys.IoError { .. } => return .None }
+    .Some(move fd)
+}
+
+fn close_used(move used: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move used {
+        .Some(fd) => std.sys.Fs.close_quiet(move fd),
+        .None => {}
+    }
+}
+
+/// Removes `sock` only when it still has the captured inode of our listener, not a replaced one.
+fn drop_sock_if(sock: str, ino: u64, dev: u64) needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(sock)) {
+        .Ok(st) => if st.inode == ino && st.dev == dev { let _ = try std.sys.Fs.remove(sock) },
+        .Err(_) => {}
+    }
+}
+
 /// Runs the persistent Unix-socket daemon for one open Chrome tab.
 fn serve(dir: str, port: u16, tid: str, dim: str) needs { World } fails { Fail } {
     let sock = "$dir/orlok.sock"
+    // Listen before the slow page setup, so `hand_over` returns as soon as the daemon exists.
+    // Connections made meanwhile queue in the kernel until the poller accepts them below.
+    let _ = try std.sys.Fs.remove(sock)
+    let listener = try { std.sys.Unix.listen(sock, 16i32)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not bind $sock" } }
+    let mine_ino = 0u64
+    let mine_dev = 0u64
+    match (try std.sys.Fs.stat(sock)) {
+        .Ok(st) => { mine_ino = st.inode; mine_dev = st.dev }
+        .Err(_) => {}
+    }
+    errdefer drop_sock_if(sock, mine_ino, mine_dev)
+    defer std.sys.Net.close_quiet(move listener)
+    let used = open_used(dir)
+    defer close_used(move used)
     let c = Chrome.dial(port, "/devtools/page/$tid")?
     defer Chrome.hang_up(move c)
     c.page = tid.clone()
@@ -245,9 +317,6 @@ fn serve(dir: str, port: u16, tid: str, dim: str) needs { World } fails { Fail }
     let _ = c.post("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quote(STILL)}}")?
     let _ = c.eval(STILL)?
 
-    let _ = try std.sys.Fs.remove(sock)
-    let listener = try { std.sys.Unix.listen(sock, 16i32)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not bind $sock" } }
-    defer std.sys.Net.close_quiet(move listener)
     let poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not open poller" } }
     defer { let _ = try std.sys.Poll.close(mut poller) }
     try {
@@ -271,7 +340,7 @@ fn serve(dir: str, port: u16, tid: str, dim: str) needs { World } fails { Fail }
                 flush_frames(mut c, dir)
             } else if ev.token.raw == 1 {
                 let client = try { std.sys.Unix.accept(listener)? } catch { std.sys.IoError { .. } => continue }
-                let keep = handle_client(mut c, client, dim, dir)
+                let keep = handle_client(mut c, client, dim, dir, used)
                 std.sys.Net.close_quiet(move client)
                 if !keep {
                     alive = false
@@ -287,7 +356,16 @@ fn serve(dir: str, port: u16, tid: str, dim: str) needs { World } fails { Fail }
 
 /// Drains all currently readable CDP events from Chrome without blocking.
 fn drain_chrome(mut c: Chrome) needs { Wire } fails { Fail } {
+    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(1)
     while true {
+        // A complete frame already in `rx` needs no socket wait. Otherwise a zero-time poll is
+        // enough to tell waiting bytes and a closed Chrome from an idle socket, and is one
+        // syscall cheaper than calling `next`, which would probe readiness and poll as well.
+        if read_frame(c.rx.view_of(), c.at) is .None {
+            evs.clear()
+            let ready = try { std.sys.Poll.wait(mut c.poller, mut evs, .Some(0))? } catch { std.sys.IoError { .. } => fail Fail { msg: "Chrome closed the connection" } }
+            if ready == 0 { break }
+        }
         let now = std.sys.Clock.now()
         let .Some(m) = c.next(now)? else { break }
         if m.get_view("id") is .None { c.note(m)? }
@@ -295,7 +373,7 @@ fn drain_chrome(mut c: Chrome) needs { Wire } fails { Fail } {
 }
 
 /// Serves one CLI request over `client`. Returns `false` if the daemon should exit.
-fn handle_client(mut c: Chrome, client: std.os.Fd, dim: str, dir: str) -> bool needs { World } {
+fn handle_client(mut c: Chrome, client: std.os.Fd, dim: str, dir: str, used: Option<std.os.Fd>) -> bool needs { World } {
     let .Some(args) = read_args(client) else { return true }
     if args.len() == 1 && args[0] == "_quit" {
         let _ = try drain_chrome(mut c)
@@ -313,7 +391,7 @@ fn handle_client(mut c: Chrome, client: std.os.Fd, dim: str, dir: str) -> bool n
     provide { SockStdio(client) } {
         try {
             let ask = parse(args)?
-            touch(dir, ask.timeout_ms)
+            if used is .Some(fd) { touch_fd(fd, ask.timeout_ms) } else { touch(dir, ask.timeout_ms) }
             let cmd = if ask.words.is_empty() { "" } else { ask.words[0].clone() }
             if cmd == "console" {
                 let _ = try drain_chrome(mut c)

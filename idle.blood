@@ -24,12 +24,33 @@ fn uncollected(pid: u64) -> bool needs { std.sys.Process } {
     got.stdout.trim().starts_with("Z")
 }
 
+/// The deadline `ms` from now as 20 digits: a fixed width keeps a cached fd's writes exact
+/// without truncating, and `parse_u64` reads leading zeros as that number.
+fn stamp(ms: u64) -> [u8; 20] needs { std.sys.Clock } {
+    let text = "${std.sys.Clock.now() + ms * MS}"
+    let out: [u8; 20] = [48u8, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48]
+    let from = 20 - text.len()
+    let b: [u8] = text
+    let i = 0u64
+    while i < b.len() {
+        out[from + i] = b[i]
+        i = i + 1
+    }
+    out
+}
+
 /// Notes that the browser of `dir` is in use now, and for `ms` more when a command may wait that long.
 fn touch(dir: str, ms: u64) needs { std.sys.Fs, std.sys.Clock } {
     // Not `write_text`: it waits for the disk, which takes longer than most commands.
     let fd = try { std.sys.Fs.open("$dir/used", .Truncate)? } catch { std.sys.IoError { .. } => return }
-    let _ = try std.sys.Fs.write_all(fd, std.bytes.of_str("${std.sys.Clock.now() + ms * MS}"))
+    let _ = try std.sys.Fs.write_all(fd, stamp(ms))
     std.sys.Fs.close_quiet(move fd)
+}
+
+/// Same as `touch`, writing through a fd the daemon already holds open for `used`.
+fn touch_fd(fd: std.os.Fd, ms: u64) needs { std.sys.Fs, std.sys.Clock } {
+    // The fd was opened without O_APPEND, so skip the append check `Fs.write_at` does.
+    let _ = try std.sys.write_at_non_append_fd(fd, 0, stamp(ms))
 }
 
 /// Starts the process that closes the browser of `dir` once nobody uses it.

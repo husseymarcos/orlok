@@ -135,6 +135,7 @@ fn enable_async(mut c: Chrome) needs { std.sys.Net, std.sys.Random } fails { Fai
 fn attach(mut c: Chrome, target: str) needs { Wire } fails { Fail } {
     let r = c.call("Target.attachToTarget", "{\"flatten\":true,\"targetId\":${quote(target)}}")?
     c.tab = text_of(r, "sessionId")
+    c.tab_json = if c.tab.is_empty() { "" } else { ",\"sessionId\":${quote(c.tab)}" }
     // What `prepare` sent went to the previous tab.
     c.prepared = ""
     c.scripts = []
@@ -366,7 +367,9 @@ fn on_tab(move c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails { 
 fn prep_active(mut c: Chrome, dir: str, one_shot_header: str) needs { World } fails { Fail } {
     if c.warm {
         prepare(mut c, dir)?
-        let _ = try resume_video(mut c, dir)
+        if !c.video_looked {
+            if (try resume_video(mut c, dir)).is_ok() { c.video_looked = true }
+        }
         if !one_shot_header.is_empty() { apply_headers(mut c, dir, one_shot_header)? }
         return
     }
@@ -381,7 +384,7 @@ fn prep_active(mut c: Chrome, dir: str, one_shot_header: str) needs { World } fa
     apply_headers(mut c, dir, one_shot_header)?
     apply_emulation(mut c, dir)?
     prepare(mut c, dir)?
-    let _ = try resume_video(mut c, dir)
+    if (try resume_video(mut c, dir)).is_ok() { c.video_looked = true }
 }
 
 /// Runs one command, and when a trace is recording, saves it as a step afterwards -- failed commands too.
@@ -400,6 +403,9 @@ fn act_attached(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fai
     }
     got?
 }
+
+/// Commands whose pointer, buttons or keys can change, or that read them.
+const USES_HELD: Vec<str> = ["click", "dblclick", "rightclick", "hover", "drag", "drop", "check", "uncheck", "type", "press", "keydown", "keyup", "mousemove", "mousedown", "mouseup", "mousewheel"]
 
 fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails { Fail } {
     let cmd = ask.words[0].clone()
@@ -485,8 +491,12 @@ fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails {
         if needs_nav { c.frame_sel = ""; c.frame_known = true }
     }
     let need_paint = !shot.is_empty()
-    c.held = load_held(dir)
-    let before = c.held.text()
+    let uses_held = USES_HELD.contains(cmd)
+    let before = ""
+    if uses_held {
+        c.held = load_held(dir)
+        before = c.held.text()
+    }
     if cmd == "open" {
         keep_options(ask, dir, false)?
         prep_active(mut c, dir, ask.header)?
@@ -633,7 +643,7 @@ fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails {
         tell_opened(mut c, cmd.ends_with("click") || cmd == "press")?
     }
     // After following a tab, `c` is the new one, which starts with nothing held.
-    if c.held.text() != before { save_held(dir, c.held)? }
+    if uses_held && c.held.text() != before { save_held(dir, c.held)? }
     if !shot.is_empty() { capture(mut c, shot, ask.full, ask.scale, dim, ask.el)? }
 }
 
@@ -654,6 +664,17 @@ fn history_step(mut c: Chrome, delta: i64) needs { World } fails { Fail } {
 }
 
 fn read_dom(mut c: Chrome, target: str, want_html: bool) needs { World } fails { Fail } {
+    if c.warm && c.context_id == 0 {
+        if target.is_empty() {
+            say(c.eval("__orlok_kit.read(\"\",\"\",$want_html)")?.as_str() ?? "")
+            return
+        }
+        let js = "__orlok_kit.read(${quote(target)},${quote(c.part)},$want_html)"
+        let v = try { c.eval(js)? } catch { Fail { msg } => fail Fail { msg: stale_msg(msg, target) } }
+        if v is std.json.Value.Null { fail Fail { msg: "can't find ${c.named(target)} on the page" } }
+        say(v.as_str() ?? "")
+        return
+    }
     let get = if want_html { "el.outerHTML" } else { "words(el)" }
     if target.is_empty() {
         let code = if want_html { "document.documentElement.outerHTML" } else { "(()=>{${EYES}return words(document.body)||''})()" }
@@ -667,8 +688,7 @@ fn read_dom(mut c: Chrome, target: str, want_html: bool) needs { World } fails {
 }
 
 fn save_pdf(mut c: Chrome, file: str) needs { World } fails { Fail } {
-    let r = c.call("Page.printToPDF", "{\"printBackground\":true}")?
-    let data = try { std.enc.base64_decode_vec(std.bytes.of_str(text_of(r, "data")), .Standard)? } catch { std.Malformed { .. } => fail Fail { msg: "Chrome sent a broken PDF" } }
+    let .Some(data) = c.call_base64("Page.printToPDF", "{\"printBackground\":true}")? else { fail Fail { msg: "Chrome sent a broken PDF" } }
     try { save(file, data)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write $file" } }
     say("saved $file (${data.len()} bytes)")
 }
@@ -714,7 +734,12 @@ fn new_tab(mut c: Chrome, size: str, had: Vec<str>, dir: str) -> str needs { Wor
     // A new tab starts with nothing held.
     let _ = try std.sys.Fs.remove("$dir/held")
     load_dialog_policy(mut c, dir)
-    attach(mut c, id)?
+    // Reusing the tab this connection is already attached to keeps its session: a second
+    // attach (and a second round of domain enables) on the same target makes Chrome drop
+    // this navigation's loadingFinished/loadEventFired, stalling the settle for STUCK.
+    let same = !c.tab.is_empty() && id == c.page
+    c.page = id.clone()
+    if !same { attach(mut c, id)? }
     move want
 }
 
@@ -748,8 +773,14 @@ fn stale_msg(msg: str, q: str) -> str {
     if msg.contains("stale reference") { "stale reference $q; run: orlok see" } else { msg.clone() }
 }
 
+/// A lookup that ran into a navigation: the document it started on is gone mid-eval, so the
+/// answer is "not yet" (the caller's retry loop asks again on the new page), not an error.
+fn torn_down(msg: str) -> bool {
+    msg.contains("shadowRoot") || msg.contains("Execution context was destroyed") || msg.contains("context was destroyed") || msg.contains("Inspected target navigated") || msg.contains("target closed")
+}
+
 fn eval_find(mut c: Chrome, code: str, q: str) -> std.json.Value needs { Wire } fails { Fail } {
-    let r = try { c.eval(code)? } catch { Fail { msg } => fail Fail { msg: stale_msg(msg, q) } }
+    let r = try { c.eval(code)? } catch { Fail { msg } => if torn_down(msg) { std.json.Value.Null } else { fail Fail { msg: stale_msg(msg, q) } } }
     move r
 }
 
@@ -759,7 +790,11 @@ fn find(mut c: Chrome, q: str, typing: bool, val: str, nth: u64, append: bool) -
     } else {
         "(async(q,typing,val,nth,append,part)=>{$EYES$SEEK$STILL$FIND})(${quote(q)},$typing,${quote(val)},$nth,$append,${quote(c.part)})"
     }
-    let until = std.sys.Clock.now() + PATIENCE / 2
+    // On a page that settled a while ago and has nothing loading, a missing element is missing:
+    // retrying for PATIENCE/2 would only delay the failure. A fresh page keeps the full wait, so
+    // elements a script renders right after loading, or after a delayed navigation, are still found.
+    let budget = if c.settled_at > 0 && c.loaded && c.loading.len() == 0 && c.downloading.len() == 0 && std.sys.Clock.now() - c.settled_at > 2000000000u64 { 250 * MS } else { PATIENCE / 2 }
+    let until = std.sys.Clock.now() + budget
     let r = eval_find(mut c, code, q)?
     let nap = 5u64
     while (num_of(r, "x") == 0.0 || (dig(r, "off").as_bool() ?? false)) && std.sys.Clock.now() < until {
@@ -845,7 +880,11 @@ fn wait_for(mut c: Chrome, text: str, gone: bool, url_wait: bool, timeout_ms: u6
     }
     // Plain text can run across elements, so it is looked up in the text of the page or of the part.
     // A reference from `see` is looked up as itself.
-    let code = "((q,part)=>{${EYES}${SEEK}if(/^e\\d+$/.test(q)||/^(css|role|testid|label|placeholder|text)=/.test(q))return!!seek(q,'wait',part).length;return(part?parts(part):[document.body]).some(e=>low(words(e)).includes(low(q)))})(${quote(text)},${quote(c.part)})"
+    let code = if c.warm && c.context_id == 0 {
+        "__orlok_kit.wait(${quote(text)},${quote(c.part)})"
+    } else {
+        "((q,part)=>{${EYES}${SEEK}if(/^e\\d+$/.test(q)||/^(css|role|testid|label|placeholder|text)=/.test(q))return!!seek(q,'wait',part).length;return(part?parts(part):[document.body]).some(e=>low(words(e)).includes(low(q)))})(${quote(text)},${quote(c.part)})"
+    }
     let nap = 5u64
     while true {
         let present = false
@@ -862,11 +901,13 @@ fn wait_for(mut c: Chrome, text: str, gone: bool, url_wait: bool, timeout_ms: u6
 
 /// `s` with ASCII capitals lowered; other characters stay as they are.
 fn ascii_lower(s: str) -> str {
-    let out = ""
-    for ch in s.chars() {
-        if ch >= 65 && ch <= 90 { out = "$out${std.text.from_scalar(ch + 32)}" } else { out = "$out${std.text.from_scalar(ch)}" }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b })
     }
-    move out
+    let low = std.text.from_utf8_slice(out.view_of()) ?? s.clone()
+    low
 }
 
 /// The entry lines of `see` output matching `find` (case-insensitive), each with the line before and
@@ -933,8 +974,7 @@ fn grab(mut c: Chrome, jpg: bool, full: bool, scale: u64, el: str) -> Vec<u8> ne
         clip = ",\"clip\":{\"x\":$x,\"y\":$y,\"width\":$w,\"height\":$h,\"scale\":$zoom}"
     }
     let beyond = full || !el.is_empty()
-    let r = c.call("Page.captureScreenshot", "{\"format\":$kind,\"captureBeyondViewport\":$beyond$clip}")?
-    let data = try { std.enc.base64_decode_vec(std.bytes.of_str(text_of(r, "data")), .Standard)? } catch { std.Malformed { .. } => fail Fail { msg: "Chrome sent a broken image" } }
+    let .Some(data) = c.call_base64("Page.captureScreenshot", "{\"format\":$kind,\"captureBeyondViewport\":$beyond$clip}")? else { fail Fail { msg: "Chrome sent a broken image" } }
     move data
 }
 

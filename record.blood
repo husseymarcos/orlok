@@ -6,15 +6,25 @@ fn now_ms() -> u64 needs { std.sys.Clock } {
 }
 
 fn file_len(path: str) -> u64 needs { std.sys.Fs } {
-    let b = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return 0 }
-    b.len()
+    try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 }
 }
 
 /// The part of `path` after byte `from`; "" when the file is shorter (it was cleared).
 fn read_after(path: str, from: u64) -> str needs { std.sys.Fs } {
-    let text = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return "" }
-    if from >= text.len() { return "" }
-    text[from..text.len()].clone()
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let len = std.sys.Fs.stat_fd(fd)?.len
+        if from >= len {
+            ""
+        } else {
+            let bytes = std.sys.Fs.read_exact_at(fd, from, len - from)?
+            let s = std.text.from_utf8_slice(bytes.view_of())?
+            s
+        }
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => "",
+    }
 }
 
 /// Drains pending Chrome events and writes buffered console and network lines to their log files.
@@ -213,18 +223,22 @@ fn flush_frames(mut c: Chrome, dir: str) needs { std.sys.Fs } {
         return
     }
     let next = std.num.parse_u64(meta.get("next") ?? "1") ?? 1
-    let times = try { std.sys.Fs.read_text("$dir/video-times.jsonl")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
-    let added = times.clone()
+    let added = std.bytes.Bytes.with_capacity(c.frames.len() * 24)
     let saved = true
     let frames = std.mem.replace(mut c.frames, [])
     for (ms, bytes) in frames {
         let path = "$dir/video-frames/f${pad6(next)}.jpg"
         try { save(path, bytes)? } catch { std.sys.IoError { .. } => saved = false }
-        if saved { added = "$added$next,$ms\n" }
+        if saved {
+            added.push_u64(next)
+            added.push_byte(44u8)
+            added.push_u64(ms)
+            added.push_byte(10u8)
+        }
         next = next + 1
     }
     if saved {
-        let _ = try std.sys.write_text("$dir/video-times.jsonl", added)
+        append_text("$dir/video-times.jsonl", bytes_str(mut added))
         let _ = meta.insert("next", "$next")
         let _ = try save_str_map("$dir/video.json", meta)
     } else {
@@ -473,7 +487,7 @@ fn handle_video(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fai
         let file = if file.is_empty() || c.warm { file } else { abspath(file) }
         clear_video(dir)
         try { std.sys.Fs.make_dir_all("$dir/video-frames")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not make $dir/video-frames" } }
-        let _ = try std.sys.write_text("$dir/video-times.jsonl", "")
+        let _ = write_fast("$dir/video-times.jsonl", "")
         let (w, h) = parse_size(dim) ?? (1280, 800)
         let _ = c.post("Page.startScreencast", "{\"format\":\"jpeg\",\"quality\":80,\"everyNthFrame\":1,\"maxWidth\":$w,\"maxHeight\":$h}")?
         c.video_on = true
@@ -622,8 +636,10 @@ fn record_loop(mut c: Chrome, dir: str, mut out: Vec<str>, live: bool) needs { W
     let dead = false
     while !dead {
         let until = std.sys.Clock.now() + 60 * MS
+        let noticed = false
         match (try c.next(until)) {
             .Ok(.Some(m)) => {
+                noticed = true
                 if m.get_view("id") is .None {
                     if text_of(m, "method") == "Page.frameNavigated" && text_of(m, "params.frame.parentId").is_empty() {
                         pending_nav = text_of(m, "params.frame.url")
@@ -636,7 +652,8 @@ fn record_loop(mut c: Chrome, dir: str, mut out: Vec<str>, live: bool) needs { W
         }
         if dead { break }
         let evs: Vec<std.json.Value> = try { record_drain(mut c)? } catch { Fail { .. } => [] }
-        if !pending_nav.is_empty() {
+        let moved = !pending_nav.is_empty()
+        if moved {
             if evs.is_empty() && pending_nav != "about:blank" && pending_nav != last_url {
                 let line = "open ${word(pending_nav)}"
                 out.push(line.clone())
@@ -654,10 +671,13 @@ fn record_loop(mut c: Chrome, dir: str, mut out: Vec<str>, live: bool) needs { W
             }
             i = i + 1
         }
-        let cur = try { c.eval_top("location.href")? } catch { Fail { .. } => std.json.Value.Null }
-        let cur_url = cur.as_str() ?? ""
-        if !cur_url.is_empty() && cur_url != "about:blank" && cur_url != installed {
-            if (try record_install(mut c)).is_ok() { installed = cur_url.clone() }
+        // Only look at the URL when something happened; an idle poll has nothing new to install to.
+        if noticed || moved || !evs.is_empty() {
+            let cur = try { c.eval_top("location.href")? } catch { Fail { .. } => std.json.Value.Null }
+            let cur_url = cur.as_str() ?? ""
+            if !cur_url.is_empty() && cur_url != "about:blank" && cur_url != installed {
+                if (try record_install(mut c)).is_ok() { installed = cur_url.clone() }
+            }
         }
         ticks = ticks + 1
         if ticks % 80 == 0 { touch(dir, 0) }
@@ -675,6 +695,6 @@ fn handle_record(mut c: Chrome, dir: str) needs { World } {
 
 fn handle_record_stop(dir: str) needs { World } fails { Fail } {
     if !there(dir) { fail Fail { msg: "nothing is recording (no browser is open)" } }
-    try { std.sys.write_text("$dir/record.stop", "1")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not stop the recording" } }
+    if !write_fast("$dir/record.stop", "1") { fail Fail { msg: "could not stop the recording" } }
     say("recording stopped")
 }

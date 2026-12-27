@@ -19,19 +19,28 @@ fn cookie_line(ck: std.json.Value) -> str {
 }
 
 fn delete_cookies(mut c: Chrome, all: Vec<std.json.Value>) needs { World } fails { Fail } {
+    let ids: Vec<u64> = []
     for ck in all {
         let part = dig(ck, "partitionKey")
         let key = if part is std.json.Value.Null { "" } else { ",\"partitionKey\":${part.encode()}" }
-        let _ = c.call("Network.deleteCookies", "{\"name\":${quote(text_of(ck, "name"))},\"domain\":${quote(text_of(ck, "domain"))},\"path\":${quote(text_of(ck, "path"))}$key}")?
+        ids.push(c.post("Network.deleteCookies", "{\"name\":${quote(text_of(ck, "name"))},\"domain\":${quote(text_of(ck, "domain"))},\"path\":${quote(text_of(ck, "path"))}$key}")?)
     }
+    c.finish(ids)?
 }
 
 /// Lists, reads, sets, deletes, or clears browser cookies.
 fn handle_cookies(mut c: Chrome, ask: Ask) needs { World } fails { Fail } {
     if ask.words.len() == 1 {
         let all = cookies_like(mut c, "", ask.domain)?
-        for ck in all { say(cookie_line(ck)) }
-        if all.is_empty() { say("(no cookies)") }
+        if all.is_empty() { say("(no cookies)"); return }
+        let out = std.bytes.Bytes.with_capacity(all.len() * 48)
+        let first = true
+        for ck in all {
+            if !first { out.push_byte(10u8) }
+            first = false
+            out.push_str(cookie_line(ck))
+        }
+        say(bytes_str(mut out))
         return
     }
     let sub = ask.words[1].clone()
@@ -145,11 +154,13 @@ fn handle_state(mut c: Chrome, ask: Ask, dir: str) needs { World } fails { Fail 
         let doc = try { std.json.decode_value_bytes(std.bytes.of_str(raw), 200)? } catch { std.json.Bad { .. } => fail Fail { msg: "$file is not valid JSON" } }
         let cookies = dig(doc, "cookies")
         let n_ck = 0u64
+        let ids: Vec<u64> = []
         while true {
             let .Some(ck) = at_index(cookies, n_ck) else { break }
-            let _ = try c.call("Network.setCookie", ck.encode())
+            ids.push(c.post("Network.setCookie", ck.encode())?)
             n_ck = n_ck + 1
         }
+        c.finish(ids)?
         let (n_ls, sites) = write_origins(mut c, dig(doc, "origins"), dir)?
         say("loaded $n_ck cookie(s) and $n_ls storage item(s) for $sites site(s) from $file")
         return
@@ -250,7 +261,7 @@ fn save_str_map(path: str, map: Map<str, str>) needs { std.sys.Fs } fails { Fail
         body = "$body${quote(e.0)}:${quote(e.1)}"
     }
     body = "$body}"
-    try { std.sys.write_text(path, body)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write $path" } }
+    if !write_fast(path, body) { fail Fail { msg: "could not write $path" } }
 }
 
 fn apply_headers(mut c: Chrome, dir: str, one_shot: str) needs { World } fails { Fail } {
@@ -399,10 +410,12 @@ fn apply_emulation(mut c: Chrome, dir: str) needs { World } fails { Fail } {
 /// Appends newly captured console messages to `$dir/console.log`.
 fn flush_logs(dir: str, logs: Vec<str>) needs { std.sys.Fs } {
     if logs.is_empty() { return }
-    let existing = try { std.sys.Fs.read_text("$dir/console.log")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
-    let out = move existing
-    for l in logs { out = "$out$l\n" }
-    let _ = try std.sys.write_text("$dir/console.log", out)
+    let out = std.bytes.Bytes.with_capacity(logs.len() * 32)
+    for l in logs {
+        out.push_str(l)
+        out.push_byte(10u8)
+    }
+    append_text("$dir/console.log", bytes_str(mut out))
 }
 
 fn handle_console(ask: Ask, dir: str) needs { World } fails { Fail } {
@@ -420,11 +433,14 @@ fn handle_console(ask: Ask, dir: str) needs { World } fails { Fail } {
 
 /// The messages of one level, with their indented later lines. A failed `console.assert` is an error, as in Chrome.
 fn only_level(text: str, level: str) -> str {
-    let out = ""
+    let out = std.bytes.Bytes.with_capacity(text.len())
     let keep = false
     for l in text.split("\n") {
         if !l.starts_with("  ") { keep = l.starts_with("[$level] ") || (level == "error" && l.starts_with("[assert] ")) }
-        if keep { out = "$out$l\n" }
+        if keep {
+            out.push_str(l)
+            out.push_byte(10u8)
+        }
     }
-    move out
+    bytes_str(mut out)
 }

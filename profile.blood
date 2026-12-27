@@ -139,8 +139,8 @@ fn borrow(dir: str, word: str) -> (u16, str, str) needs { World } fails { Fail }
     stop_daemon(dir)
     try {
         fresh_dir(dir)?
-        std.sys.write_text("$dir/attached", "$port\n$path")?
     } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write in $dir" } }
+    if !write_fast("$dir/attached", "$port\n$path") { fail Fail { msg: "could not write in $dir" } }
     let i = 0u64
     while at_index(tabs, i) is .Some(t) {
         i = i + 1

@@ -48,9 +48,7 @@ fn button_bit(name: str) -> u64 fails { Fail } {
     if name == "left" { 1 } else if name == "right" { 2 } else if name == "middle" { 4 } else { fail Fail { msg: "unknown mouse button $name; use left, right or middle" } }
 }
 
-/// Sends one mouse event at a point of the top page, with the held keys and buttons.
-/// `button` is the one that changes; empty for a move.
-fn Chrome.mouse(mut c: Chrome, kind: str, x: f64, y: f64, button: str, clicks: u64) needs { std.sys.Net, std.sys.Random } fails { Fail } {
+fn Chrome.mouse_into(mut c: Chrome, mut out: std.bytes.Bytes, kind: str, x: f64, y: f64, button: str, clicks: u64) needs { std.sys.Random } fails { Fail } {
     let was = c.held.buttons
     let named = button.clone()
     if kind == "mousePressed" {
@@ -63,7 +61,15 @@ fn Chrome.mouse(mut c: Chrome, kind: str, x: f64, y: f64, button: str, clicks: u
     }
     c.held.x = x
     c.held.y = y
-    c.act("Input.dispatchMouseEvent", "{\"x\":$x,\"y\":$y,\"type\":\"$kind\",\"button\":\"$named\",\"buttons\":${c.held.buttons},\"clickCount\":$clicks,\"modifiers\":${c.held.mods()}}")?
+    c.act_into(mut out, "Input.dispatchMouseEvent", "{\"x\":$x,\"y\":$y,\"type\":\"$kind\",\"button\":\"$named\",\"buttons\":${c.held.buttons},\"clickCount\":$clicks,\"modifiers\":${c.held.mods()}}")
+}
+
+/// Sends one mouse event at a point of the top page, with the held keys and buttons.
+/// `button` is the one that changes; empty for a move.
+fn Chrome.mouse(mut c: Chrome, kind: str, x: f64, y: f64, button: str, clicks: u64) needs { std.sys.Net, std.sys.Random } fails { Fail } {
+    let out = std.bytes.Bytes.with_capacity(192)
+    c.mouse_into(mut out, kind, x, y, button, clicks)?
+    c.send_out(out)?
 }
 
 /// Where to press `hit`, in the top page: inside a selected iframe the local point plus the frame's
@@ -77,29 +83,41 @@ fn Chrome.at(c: Chrome, hit: std.json.Value) -> (f64, f64) {
 /// Moves to a point and clicks there `times` times.
 fn Chrome.clicks(mut c: Chrome, hit: std.json.Value, button: str, times: u64) needs { std.sys.Net, std.sys.Random } fails { Fail } {
     let (x, y) = c.at(hit)
-    c.mouse("mouseMoved", x, y, "", 0)?
+    let out = std.bytes.Bytes.with_capacity(192 * (1 + 2 * times))
+    c.mouse_into(mut out, "mouseMoved", x, y, "", 0)?
     for n in 1..times + 1 {
-        c.mouse("mousePressed", x, y, button, n)?
-        c.mouse("mouseReleased", x, y, button, n)?
+        c.mouse_into(mut out, "mousePressed", x, y, button, n)?
+        c.mouse_into(mut out, "mouseReleased", x, y, button, n)?
     }
+    c.send_out(out)?
 }
 
-/// Sends one key event with the held modifiers and `extra` ones.
-fn Chrome.key(mut c: Chrome, down: bool, name: str, extra: u64) needs { std.sys.Net, std.sys.Random } fails { Fail } {
+fn key_about(vk: u64, code: str, kname: str) -> str {
+    let place = if code.ends_with("Left") && !code.starts_with("Arrow") { ",\"location\":1" } else { "" }
+    "\"key\":${quote(kname)},\"code\":${quote(code)},\"windowsVirtualKeyCode\":$vk$place"
+}
+
+fn Chrome.key_into(mut c: Chrome, mut out: std.bytes.Bytes, down: bool, name: str, extra: u64) needs { std.sys.Random } fails { Fail } {
     let mods = c.held.mods() | extra
     let .Some(key) = key_info(if (mods & 8) != 0 { shifted(name) } else { name.clone() }) else { fail Fail { msg: "don't know the key $name; try Enter, Escape, Tab, ArrowDown, or Control+a" } }
     let (vk, code, kname, typed) = move key
-    let place = if code.ends_with("Left") && !code.starts_with("Arrow") { ",\"location\":1" } else { "" }
-    let about = "\"key\":${quote(kname)},\"code\":${quote(code)},\"windowsVirtualKeyCode\":$vk$place"
+    let about = key_about(vk, code, kname)
     if !down {
-        c.act("Input.dispatchKeyEvent", "{\"type\":\"keyUp\",\"modifiers\":$mods,$about}")?
+        c.act_into(mut out, "Input.dispatchKeyEvent", "{\"type\":\"keyUp\",\"modifiers\":$mods,$about}")
         return
     }
     // Control and Meta make shortcuts, not text.
     let text = if (mods & 6) != 0 { "" } else { move typed }
     let kind = if text.is_empty() { "rawKeyDown" } else { "keyDown" }
     let again = c.held.keys.contains(code)
-    c.act("Input.dispatchKeyEvent", "{\"type\":\"$kind\",\"modifiers\":$mods,\"autoRepeat\":$again,\"text\":${quote(text)},$about}")?
+    c.act_into(mut out, "Input.dispatchKeyEvent", "{\"type\":\"$kind\",\"modifiers\":$mods,\"autoRepeat\":$again,\"text\":${quote(text)},$about}")
+}
+
+/// Sends one key event with the held modifiers and `extra` ones.
+fn Chrome.key(mut c: Chrome, down: bool, name: str, extra: u64) needs { std.sys.Net, std.sys.Random } fails { Fail } {
+    let out = std.bytes.Bytes.with_capacity(192)
+    c.key_into(mut out, down, name, extra)?
+    c.send_out(out)?
 }
 
 /// Holds or releases one key until another command says otherwise. Like the rest here, `settle` waits for it.
@@ -122,15 +140,31 @@ fn hold_key(mut c: Chrome, down: bool, name: str) needs { std.sys.Net, std.sys.R
 
 /// Types into whatever has focus, with a key press per character when the keyboard has it.
 fn type_keys(mut c: Chrome, text: str) needs { std.sys.Net, std.sys.Random } fails { Fail } {
+    let out = std.bytes.Bytes.with_capacity(192 * text.len())
     for ch in text.chars() {
         let s = if ch == 10 { "Enter" } else { std.text.from_scalar(ch) }
-        if key_info(s) is .Some(_) {
-            c.key(true, s, 0)?
-            c.key(false, s, 0)?
+        let known = key_info(s)
+        if known is .Some(_) {
+            let mods = c.held.mods()
+            let name = if (mods & 8) != 0 { shifted(s) } else { s.clone() }
+            let .Some(key) = key_info(name) else { fail Fail { msg: "don't know the key $s; try Enter, Escape, Tab, ArrowDown, or Control+a" } }
+            let (vk, code, kname, typed) = move key
+            let about = key_about(vk, code, kname)
+            // Control and Meta make shortcuts, not text.
+            let text_part = if (mods & 6) != 0 { "" } else { move typed }
+            let kind = if text_part.is_empty() { "rawKeyDown" } else { "keyDown" }
+            let again = c.held.keys.contains(code)
+            c.act_into(mut out, "Input.dispatchKeyEvent", "{\"type\":\"$kind\",\"modifiers\":$mods,\"autoRepeat\":$again,\"text\":${quote(text_part)},$about}")
+            c.act_into(mut out, "Input.dispatchKeyEvent", "{\"type\":\"keyUp\",\"modifiers\":$mods,$about}")
         } else {
-            c.act("Input.insertText", "{\"text\":${quote(s)}}")?
+            c.act_into(mut out, "Input.insertText", "{\"text\":${quote(s)}}")
+        }
+        if out.len() >= 65536 {
+            let flushed = std.mem.replace(mut out, std.bytes.Bytes.with_capacity(4096))
+            c.send_out(flushed)?
         }
     }
+    if out.len() > 0 { c.send_out(out)? }
 }
 
 /// A number of CSS pixels typed by the person.

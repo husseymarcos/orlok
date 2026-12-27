@@ -37,11 +37,17 @@ fn probe_element(mut c: Chrome, q: str, mode: str, want: str, nth: u64) -> std.j
     } else {
         "((q,part,nth,mode,want)=>{${EYES}${SEEK}${EXPECT}return probe(q,part,nth,mode,want)})(${quote(q)},${quote(c.part)},$nth,${quote(mode)},${quote(want)})"
     }
-    c.eval(code)?
+    let r = try { c.eval(code)? } catch { Fail { msg } => if torn_down(msg) { std.json.Value.Null } else { fail Fail { msg } } }
+    move r
 }
 
 fn probe_page(mut c: Chrome, mode: str, want: str) -> (bool, str) needs { World } fails { Fail } {
-    let r = c.eval("${PAGE_PROBE}(${quote(mode)},${quote(want)})")?
+    let code = if c.warm && c.context_id == 0 {
+        "__orlok_kit.page(${quote(mode)},${quote(want)})"
+    } else {
+        "${PAGE_PROBE}(${quote(mode)},${quote(want)})"
+    }
+    let r = c.eval(code)?
     let err = text_of(r, "error")
     if !err.is_empty() { fail Fail { msg: "invalid pattern \"$want\" ($err)" } }
     ((dig(r, "pass").as_bool() ?? false), text_of(r, "found"))
@@ -134,7 +140,7 @@ fn expect_count(mut c: Chrome, ask: Ask, q: str, want_n: u64) needs { World } fa
     let nap = 5u64
     let last = 0u64
     while true {
-        let r = probe_element(mut c, q, "state", "", 0)?
+        let r = probe_element(mut c, q, "count", "", 0)?
         let n = list_len(dig(r, "hits"))
         if (n == want_n) != ask.negate {
             let neg = if ask.negate { "not " } else { "" }
@@ -199,21 +205,33 @@ fn expect_shot(mut c: Chrome, ask: Ask, dim: str, file: str) needs { World } fai
     let last_diff: Vec<u8> = []
     while true {
         let got_bytes = grab(mut c, false, ask.full, ask.scale, ask.el)?
-        let .Some(got) = png_decode(got_bytes.view_of()) else { fail Fail { msg: "Chrome sent a broken image" } }
-        let (count, diff) = png_difference(want.w, want.h, want.rgba.view_of(), got.w, got.h, got.rgba.view_of())
-        let positive = count == 0 && want.w == got.w && want.h == got.h
+        // Byte-identical screenshots match without decoding either image or diffing pixels.
+        let same_bytes = got_bytes == want_bytes
+        let count = 0u64
+        let gw = want.w
+        let gh = want.h
+        let diff: Vec<u8> = []
+        if !same_bytes {
+            let .Some(got) = png_decode(got_bytes.view_of()) else { fail Fail { msg: "Chrome sent a broken image" } }
+            let (dc, dd) = png_difference(want.w, want.h, want.rgba.view_of(), got.w, got.h, got.rgba.view_of())
+            count = dc
+            gw = got.w
+            gh = got.h
+            diff = move dd
+        }
+        let positive = same_bytes || (count == 0 && want.w == gw && want.h == gh)
         if positive != ask.negate {
             if positive {
                 say("ok shot $file")
             } else {
-                write_diff(diff_file, got.w, got.h, diff.view_of())?
+                write_diff(diff_file, gw, gh, diff.view_of())?
                 say("ok shot differs from $file (diff: $diff_file)")
             }
             return
         }
         last_count = count
-        last_w = got.w
-        last_h = got.h
+        last_w = gw
+        last_h = gh
         last_diff = move diff
         if std.sys.Clock.now() >= until {
             if ask.negate { fail Fail { msg: "expected shot to differ from $file, found: identical" } }
@@ -245,7 +263,7 @@ fn expect_element(mut c: Chrome, ask: Ask) needs { World } fails { Fail } {
         expect_count(mut c, ask, q, n)?
         return
     }
-    let mode = if check == "text" { "text" } else if check == "value" { "value" } else { "state" }
+    let mode = if check == "text" { "text" } else if check == "value" { "value" } else if check == "visible" || check == "hidden" { "quick" } else { "state" }
     expect_wait(mut c, ask, q, check, mode, want)?
 }
 

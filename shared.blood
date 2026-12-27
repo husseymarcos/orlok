@@ -7,9 +7,14 @@ namespace orlok
 /// Folder of the shared Chrome that session `dir` joined, and its context there.
 fn joined(dir: str) -> Option<(str, str)> needs { std.sys.Fs } {
     let note = try { std.sys.Fs.read_text("$dir/shared")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
-    let lines = note.lines()
-    if lines.len() < 2 { return .None }
-    .Some((lines[0].clone(), lines[1].clone()))
+    let b: [u8] = note
+    if b.is_empty() { return .None }
+    let at = 0u64
+    let end1 = std.bytes.next_line(b, mut at)
+    if at >= b.len() { return .None }
+    let start2 = at
+    let end2 = std.bytes.next_line(b, mut at)
+    .Some((note[0..end1].clone(), note[start2..end2].clone()))
 }
 
 /// Folder of the Chrome that session `dir` uses.
@@ -31,7 +36,8 @@ fn pick_host(ask: Ask, dir: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys
     if !ask.profile.is_empty() { fail Fail { msg: "--share and --profile can't be used together" } }
     if borrowed(dir) is .Some(_) { fail Fail { msg: "--share can't be used in a session attached to another Chrome; run orlok close first" } }
     let host = home("+${ask.share}")?
-    if chrome_of(dir) != host && running(pid_of(dir)) {
+    let current = if now is .Some(j) { j.0.clone() } else { dir.clone() }
+    if current != host && running(pid_of(dir)) {
         fail Fail { msg: "${ask.name} is already open in another Chrome; close it first" }
     }
     move host

@@ -1,7 +1,7 @@
 namespace orlok
 
 /// Returns "url\ntitle" once the document, its fonts and the next painted frame are ready, or "" if not ready.
-const SETTLED: str = r##"(async()=>{if(document.readyState!=="complete")return"";await Promise.race([document.fonts.ready,new Promise(r=>setTimeout(r,2000))]);await new Promise(r=>{requestAnimationFrame(()=>setTimeout(r,0));setTimeout(r,200)});return location.href+"\n"+document.title})()"##
+const SETTLED: str = r##"(async()=>{if(document.readyState!=="complete")return"";if(document.fonts.status!=="loaded")await Promise.race([document.fonts.ready,new Promise(r=>setTimeout(r,2000))]);await new Promise(r=>{requestAnimationFrame(()=>setTimeout(r,0));setTimeout(r,200)});return location.href+"\n"+document.title})()"##
 
 /// Fast post-input settle: flushes microtasks and macrotasks without waiting for a 60Hz vsync.
 const SETTLED_FAST: str = r##"(async()=>{if(document.readyState!=="complete")return"";await new Promise(r=>setTimeout(r,0));return location.href+"\n"+document.title})()"##
@@ -11,8 +11,9 @@ const SETTLED_FAST: str = r##"(async()=>{if(document.readyState!=="complete")ret
 /// `deep` is querySelectorAll that also looks inside open shadow roots, `up` is the parent on screen
 /// (through slots and shadow roots), and `words` is innerText with shadow and slotted text in place.
 const EYES: str = r##"
-const flat=s=>(s||"").replace(/\s+/g," ").trim();
-const seen=e=>{const r=e.getBoundingClientRect();return r.width>1&&r.height>1&&e.checkVisibility({visibilityProperty:true,opacityProperty:true})};
+const WS_TEST=/(^\s|\s$|\s\s|[^\S ])/,WS_RUN=/\s+/g,NONASCII=/[^\x00-\x7f]/,CVO={visibilityProperty:true,opacityProperty:true};
+const flat=s=>{if(!s)return"";if(typeof s!=="string")s=String(s);return WS_TEST.test(s)?s.replace(WS_RUN," ").trim():s};
+const seen=e=>{const r=e.getBoundingClientRect();return r.width>1&&r.height>1&&e.checkVisibility(CVO)};
 // The document and each open shadow root, with the elements in it that have a shadow root.
 let kin;const roots=()=>{if(!kin){kin=new Map();const scan=r=>{const l=r===document?r.getElementsByTagName("*"):r.querySelectorAll("*"),hosts=[];kin.set(r,hosts);for(let i=0,n=l.length;i<n;i++)if(l[i].shadowRoot){hosts.push(l[i]);scan(l[i].shadowRoot)}};scan(document)}return kin};
 const deep=sel=>{const out=[],walk=r=>{const l=r.querySelectorAll(sel);let i=0;for(const h of roots().get(r)){let a=i,b=l.length;while(a<b){const m=a+b>>1;if(h.compareDocumentPosition(l[m])&4)b=m;else a=m+1}while(i<a)out.push(l[i++]);walk(h.shadowRoot)}while(i<l.length)out.push(l[i++])};walk(document);return out};
@@ -30,12 +31,52 @@ const spell=e=>{const shown=getComputedStyle(e).visibility==="visible",slotted=e
   out+=t;cut=block}
  return out};
 const FIELDS="input:not([type=hidden]):not([type=submit]):not([type=button]),textarea,select,[contenteditable=true],[contenteditable='']";
+const isField=e=>{const t=e.tagName;if(t==="INPUT"){const y=e.type;return y!=="hidden"&&y!=="submit"&&y!=="button"}if(t==="TEXTAREA"||t==="SELECT")return true;if(!e.hasAttribute||!e.hasAttribute("contenteditable"))return false;return e.matches(FIELDS)};
 const BUTTONS="a,button,summary,label,input,textarea,select,[role=button],[role=link],[role=menuitem],[role=tab],[role=option],[role=switch],[role=checkbox],[role=radio],[onclick],[tabindex='0']";
+const imgAlt=e=>e.getAttribute("alt")||(e.firstElementChild?e.querySelector?.("img[alt]")?.alt:undefined);
 const by=e=>flat((e.getAttribute("aria-labelledby")||"").split(/\s+/).map(i=>i&&e.getRootNode().getElementById?.(i)?.textContent).join(" "));
 let tagged;const tags=()=>{if(!tagged){tagged=new Map();for(const l of deep("label")){const c=l.control;if(c)tagged.set(c,[...(tagged.get(c)||[]),l])}}return tagged};
-const said=function*(e,dull){yield e.getAttribute("aria-label");if(e.hasAttribute("aria-labelledby"))yield by(e);for(const l of tags().get(e)||[])yield words(l);yield e.placeholder;if(e.matches("input[type=submit],input[type=button]"))yield e.value;if(!dull?.(e)&&!e.matches(FIELDS))yield words(e);yield e.title;yield e.getAttribute("alt")||e.querySelector?.("img[alt]")?.alt;yield e.name};
-const called=function*(e,dull){for(const s of said(e,dull)){const n=flat(s);if(n)yield n}};
-const names=e=>[...called(e)],first=e=>called(e).next().value;
+const names=e=>{
+ const out=[];
+ const put=s=>{const n=flat(s);if(n)out.push(n)};
+ put(e.getAttribute("aria-label"));
+ if(e.hasAttribute("aria-labelledby"))put(by(e));
+ for(const l of tags().get(e)||[])put(words(l));
+ put(e.placeholder);
+ if(e.tagName==="INPUT"&&(e.type==="submit"||e.type==="button"))put(e.value);
+ if(!isField(e))put(words(e));
+ put(e.title);
+ put(imgAlt(e));
+ put(e.name);
+ return out;
+};
+const first=e=>{
+ let n=flat(e.getAttribute("aria-label"));if(n)return n;
+ if(e.hasAttribute("aria-labelledby")){n=flat(by(e));if(n)return n}
+ const ls=tags().get(e);if(ls)for(const l of ls){n=flat(words(l));if(n)return n}
+ n=flat(e.placeholder);if(n)return n;
+ if(e.tagName==="INPUT"&&(e.type==="submit"||e.type==="button")){n=flat(e.value);if(n)return n}
+ if(!isField(e)){n=flat(words(e));if(n)return n}
+ n=flat(e.title);if(n)return n;
+ n=flat(imgAlt(e));if(n)return n;
+ return flat(e.name);
+};
+/// Best match score of any name `e` has, without building the array (same order as `names`).
+const rank=(e,dull,fit)=>{
+ let top=0;
+ const put=s=>{if(!s)return false;const n=flat(s);if(!n)return false;const r=fit.oneFlat(n);if(r>top)top=r;return r===3};
+ if(put(e.getAttribute("aria-label")))return 3;
+ if(e.hasAttribute("aria-labelledby")&&put(by(e)))return 3;
+ for(const l of tags().get(e)||[])if(put(words(l)))return 3;
+ if(put(e.placeholder))return 3;
+ if(e.tagName==="INPUT"&&(e.type==="submit"||e.type==="button")&&put(e.value))return 3;
+ if(!dull?.(e)&&!isField(e)&&put(words(e)))return 3;
+ if(put(e.title))return 3;
+ const alt=e.getAttribute("alt");if(alt&&put(alt))return 3;
+ if(!alt&&e.firstElementChild&&put(e.querySelector?.("img[alt]")?.alt))return 3;
+ if(put(e.name))return 3;
+ return top;
+};
 "##
 
 /// Waits until an element has kept its place for two frames. Looking at a frame takes about 16 ms, so it
@@ -68,6 +109,7 @@ return async(e,until)=>{
 /// TEXT of `--in`, or "". Goes after `EYES`.
 const SEEK: str = r##"
 const low=s=>flat(s).toLowerCase(),any=()=>true,halt=m=>{const e=new Error(m);e.stack=m;throw e};
+const RE_REF=/^e\d+$/,RE_KIND=/^(css|role|testid|label|placeholder|text)=(.*)$/s,RE_SLASH=/^\/(.+)\/([a-z]*)$/s,RE_QUOTED=/^"(.*)"$/s,RE_TESTID=/^(".*"|\/.+\/[a-z]*)$/s,RE_ROLE=/^([a-z-]+)(?:\[name=(.*)\])?$/s,RE_FLAGS=/[gy]/g;
 // References from the last `see`: `e5` is the actual element (also inside an iframe), so a ref whose
 // element is gone fails instead of landing on whatever replaced it.
 const refOf=q=>{const s=window.__orlok_snap;return s&&s.map?s.map.get(q):undefined};
@@ -75,11 +117,13 @@ const refEl=q=>{const el=refOf(q);return el&&el.isConnected!==false?el:null};
 // How well a name fits a value: 3 all of it, 2 its start, 1 a part. "Go" wants the whole name with the same capitals and
 // /go/i is a regular expression, unless `raw`. `may` says if the letters are there at all, whatever CSS does to their case.
 const fits=(v,raw)=>{
- const r=!raw&&/^\/(.+)\/([a-z]*)$/s.exec(v),quoted=!raw&&/^"(.*)"$/s.exec(v);
- if(r){let re;try{re=new RegExp(r[1],r[2].replace(/[gy]/g,""))}catch(e){halt(e.message)}return{one:n=>re.test(n)?3:0,may:any}}
+ const r=!raw&&RE_SLASH.exec(v),quoted=!raw&&RE_QUOTED.exec(v);
+ if(r){let re;try{re=new RegExp(r[1],r[2].replace(RE_FLAGS,""))}catch(e){halt(e.message)}const one=n=>re.test(n)?3:0;return{one,oneFlat:one,may:any}}
  const want=low(quoted?quoted[1]:v),same=quoted&&flat(quoted[1]);
- return{want,one:quoted?n=>n===same?3:0:n=>{const l=low(n);return l===want?3:l.startsWith(want)?2:l.includes(want)?1:0},may:t=>low(t).includes(want)}};
-const most=(ns,fit)=>{let b=0;for(const n of ns){const r=fit.one(n);if(r===3)return 3;b=Math.max(b,r)}return b};
+ if(quoted){const one=n=>n===same?3:0;return{want,one,oneFlat:one,may:t=>low(t).includes(want)}}
+ const oneFlat=n=>{const l=n.toLowerCase();return l===want?3:l.startsWith(want)?2:l.includes(want)?1:0};
+ return{want,one:n=>oneFlat(flat(n)),oneFlat,may:t=>low(t).includes(want)}};
+const most=(ns,fit)=>{let b=0;for(const n of ns){const r=fit.oneFlat(n);if(r===3)return 3;b=Math.max(b,r)}return b};
 const best=(l,rank,see)=>{let top=1,out=[];for(const e of l){const r=rank(e);if(r<top||!see(e))continue;if(r>top){top=r;out=[]}out.push(e)}return out};
 // What has a role without saying so.
 const HEADS="h1,h2,h3,h4,h5,h6",ROLES={button:"button,summary,input:is([type=button],[type=submit],[type=reset],[type=image],[type=file])",link:"a[href],area[href]",checkbox:"input[type=checkbox]",radio:"input[type=radio]",textbox:"textarea,input:not([type],[list]),input:is([type=text],[type=email],[type=tel],[type=url]):not([list])",searchbox:"input[type=search]:not([list])",spinbutton:"input[type=number]",slider:"input[type=range]",combobox:"select:not([multiple],[size]),input[list]",listbox:"select:is([multiple],[size])",option:"option",heading:HEADS,img:"img:not([alt=''])",list:"ul,ol,menu",listitem:"li",navigation:"nav",main:"main",complementary:"aside",region:"section:is([aria-label],[aria-labelledby])",form:"form",article:"article",dialog:"dialog",table:"table",row:"tr",cell:"td",columnheader:"thead th,th[scope=col]",rowheader:"th[scope=row]",paragraph:"p",separator:"hr",progressbar:"progress",meter:"meter",status:"output",group:"fieldset,details"};
@@ -91,13 +135,13 @@ const around=e=>{
  for(let p=up(e);p&&!p.matches("html,body,main,[role=main]")&&!rivals.some(h=>inside(p,h));p=up(p)){at=p;if(p.matches(PARTS)||others.some(o=>inside(p,o)&&seen(o)))break}
  return at};
 const parts=q=>{
- const[,kind,v]=/^(css|role|testid|label|placeholder|text)=(.*)$/s.exec(q)||[,"",q];
+ const[,kind,v]=RE_KIND.exec(q)||[,"",q];
  if(kind&&kind!=="text")return seek(q,kind==="css"?"read":"wait","");
  const fit=fits(v,!kind),head=HEADS+",[role=heading],legend,caption,summary";
- const near=best(deep(head+",[aria-label],[aria-labelledby]").filter(e=>e.matches(head)||!e.matches(BUTTONS)),e=>most(called(e),fit),seen);
+ const near=best(deep(head+",[aria-label],[aria-labelledby]").filter(e=>e.matches(head)||!e.matches(BUTTONS)),e=>rank(e,undefined,fit),seen);
  return near.length?near.map(e=>e.matches(head)?around(e):e):seek(q,"wait","").map(around)};
 const seek=(q,use,part)=>{
- if(/^e\d+$/.test(q)){
+ if(RE_REF.test(q)){
   const el=refEl(q);
   if(!el){if(use==="wait"&&refOf(q))return[];halt("stale reference "+q)}
   if(use==="file"&&!el.matches("input[type=file]"))halt("reference "+q+" is not a file input");
@@ -105,18 +149,18 @@ const seek=(q,use,part)=>{
  }
  const whole=part?parts(part):null,here=e=>!whole||whole.some(o=>o!==e&&inside(o,e)),pool=s=>whole?deep(s).filter(here):deep(s);
  if(q.startsWith("css=")){const l=pool(q.slice(4));return use==="read"||use==="file"||use==="expect"?l:l.filter(seen)}
- const[,kind,v]=/^(role|testid|label|placeholder|text)=(.*)$/s.exec(q)||[,"",q];
+ const[,kind,v]=RE_KIND.exec(q)||[,"",q];
  if(kind&&kind!=="text"){
-  const fit=fits(kind==="testid"&&!/^(".*"|\/.+\/[a-z]*)$/s.test(v)?`"${v}"`:v);let l,rank;
+  const fit=fits(kind==="testid"&&!RE_TESTID.test(v)?`"${v}"`:v);let l,rank;
   if(kind==="role"){
-   const m=/^([a-z-]+)(?:\[name=(.*)\])?$/s.exec(v);if(!m)halt(`can't read ${q}; try role=button[name="Go"]`);
+   const m=RE_ROLE.exec(v);if(!m)halt(`can't read ${q}; try role=button[name="Go"]`);
    const name=m[2]===undefined?null:fits(m[2]);
    l=pool(`[role~=${m[1]}]`+(ROLES[m[1]]?","+ROLES[m[1]]:"")).filter(e=>{const r=flat(e.getAttribute("role")).split(" ")[0];return!r||r===m[1]});
    rank=e=>name?name.one(first(e)||""):3;
   }else if(kind==="testid"){l=pool("[data-testid]");rank=e=>fit.one(e.dataset.testid)}
   else if(kind==="placeholder"){l=pool("[placeholder]");rank=e=>fit.one(flat(e.getAttribute("placeholder")))}
   else{l=pool("[aria-label],[aria-labelledby],button,meter,output,progress,"+FIELDS);rank=e=>most([e.getAttribute("aria-label"),by(e),...(tags().get(e)||[]).map(words)].map(flat).filter(Boolean),fit)}
-  if(use==="field")l=l.filter(e=>e.matches(FIELDS));
+  if(use==="field")l=l.filter(isField);
   if(use==="file")l=l.filter(e=>e.matches("input[type=file]"));
   return best(l,rank,use==="file"||use==="expect"?any:seen);
  }
@@ -125,8 +169,8 @@ const seek=(q,use,part)=>{
  if(use==="file"){const all=pool("input[type=file]"),l=best(all,e=>{const r=most(names(e),fit);return r===2?1:r},any);return!l.length&&all.length===1&&(fit.want===""||fit.want==="file")?all:l}
  if(use==="read"&&!kind){const l=pool(BUTTONS+",h1,h2,h3,p,div,section,article"),e=l.find(e=>names(e).some(n=>low(n)===fit.want)&&seen(e))||l.find(e=>low(words(e)).includes(fit.want)&&seen(e));return e?[e]:[]}
  // Text that can't match is ruled out without asking for layout. Beyond ASCII, CSS capitals can change the letters.
- const dull=e=>{if(e.childElementCount||!e.firstChild||e.shadowRoot)return false;const t=e.textContent;return!/[^\x00-\x7f]/.test(t)&&!fit.may(t)};
- let hits=best(pool(use==="field"?FIELDS:BUTTONS),e=>most(called(e,dull),fit),use==="expect"?any:seen);
+ const dull=e=>{if(e.childElementCount||!e.firstChild||e.shadowRoot)return false;const t=e.textContent;return!NONASCII.test(t)&&!fit.may(t)};
+ let hits=best(pool(use==="field"?FIELDS:BUTTONS),e=>rank(e,dull,fit),use==="expect"?any:seen);
  // Any other text: a box without it has nothing inside to look at, unless it has no layout of its own.
  if(!hits.length&&use!=="field"){const walk=p=>{if(p.shadowRoot)walk(p.shadowRoot);for(const e of p.children){const t=words(e);if(!fit.may(t)&&t!==undefined&&getComputedStyle(e).display!=="contents")continue;if(fit.one(flat(t))&&here(e)&&(use==="expect"||seen(e)))hits.push(e);walk(e)}};walk(document.body)}
  // Keep the innermost.
@@ -148,7 +192,8 @@ const valOf=e=>{
  if(e.isContentEditable)return flat(words(e)||"");
  return null};
 const probe=(q,part,nth,mode,want)=>{
- const hits=seek(q,"expect",part),show=e=>({name:(first(e)||e.tagName.toLowerCase()).slice(0,80),seen:seen(e),dis:!!e.disabled||e.getAttribute("aria-disabled")==="true",chk:!!e.checked||e.getAttribute("aria-checked")==="true"});
+ const hits=seek(q,"expect",part);
+ const show=mode==="count"?(e=>0):mode==="quick"?(e=>({seen:seen(e)})):(e=>({name:(first(e)||e.tagName.toLowerCase()).slice(0,80),seen:seen(e),dis:!!e.disabled||e.getAttribute("aria-disabled")==="true",chk:!!e.checked||e.getAttribute("aria-checked")==="true"}));
  const list=hits.map(show);
  if(mode==="text"){
   const e=nth?hits[nth-1]:hits[0];
@@ -191,7 +236,7 @@ const loc_css=e=>{
  while(n&&n.nodeType===1){parts.unshift(seg(n));n=n.parentElement||(n.parentNode&&n.parentNode.host)||null}
  return parts.join(" > ")};
 const loc_cands=(e,use)=>{
- const out=[],name=first(e)||"",tid=e.getAttribute("data-testid"),role=loc_role(e),field=use==="field"&&e.matches(FIELDS);
+ const out=[],name=first(e)||"",tid=e.getAttribute("data-testid"),role=loc_role(e),field=use==="field"&&isField(e);
  if(tid)out.push("testid="+loc_bare(tid));
  if(field&&name)out.push("label="+loc_bare(name));
  if(role&&name&&name.length<=80)out.push("role="+role+"[name="+loc_q(name)+"]");
@@ -221,7 +266,7 @@ const rec_loc=(e,use)=>loc_try(e,use)||{loc:first(e)||e.tagName.toLowerCase(),nt
 let rec_last_fill="",rec_suppress=0,rec_down=null,rec_drag=null;
 const rec_push=o=>{const el=o._el;delete o._el;o.at=performance.now();rq.push(o);if(el)window.__orlok_hl(el,1200)};
 const rec_flush=e=>{
- if(!e||!e.tagName||!e.matches(FIELDS)||e.tagName==="SELECT"||e.matches("input[type=checkbox],input[type=radio],input[type=file]"))return;
+ if(!e||!e.tagName||!isField(e)||e.tagName==="SELECT"||e.matches("input[type=checkbox],input[type=radio],input[type=file]"))return;
  const v=e.isContentEditable?flat(words(e)):e.value;if(typeof v!=="string")return;
  const r=rec_loc(e,"field"),key=r.loc+" "+r.nth+" "+v;
  if(key===rec_last_fill)return;rec_last_fill=key;
@@ -243,7 +288,7 @@ const rec_change=ev=>{
  if(e.matches("input[type=radio]")){if(e.checked){const r=rec_loc(e,"press");rec_push({k:"check",loc:r.loc,nth:r.nth,_el:e})}return}
  rec_flush(e)};
 const rec_key=ev=>{
- const e=rec_tgt(ev);if(!e||!e.tagName)return;const k=ev.key,field=e.matches(FIELDS);
+ const e=rec_tgt(ev);if(!e||!e.tagName)return;const k=ev.key,field=isField(e);
  if(k==="Enter"){
   if(field&&e.tagName!=="SELECT"&&e.tagName!=="TEXTAREA"&&!e.isContentEditable){rec_flush(e);rec_push({k:"press",key:"Enter"})}
   else if(!field){rec_push({k:"press",key:"Enter",_el:e});rec_suppress=performance.now()+500}
@@ -293,7 +338,7 @@ if(typing&&!off){
  const tell=()=>{e.dispatchEvent(new Event("input",{bubbles:true,composed:true}));e.dispatchEvent(new Event("change",{bubbles:true}))};
  if(e.tagName==="SELECT"){const l=s=>flat(s).toLowerCase(),o=[...e.options].find(o=>l(o.text)===l(val)||o.value===val)||[...e.options].find(o=>l(o.text).includes(l(val)));if(!o)how="no option";else{e.value=o.value;tell();how="done"}}
  else if(/^(date|time|month|week|datetime-local|color|range)$/.test(e.type)){Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value").set.call(e,val);tell();how="done"}
- else if(/^(checkbox|radio|file)$/.test(e.type)||!e.matches(FIELDS)){how="not text"}
+ else if(/^(checkbox|radio|file)$/.test(e.type)||!isField(e)){how="not text"}
  else{e.focus();if(!append){if(e.select)e.select();else getSelection().selectAllChildren(e)}else if(e.setSelectionRange){const n=e.value.length;e.setSelectionRange(n,n)}how="keys"}
 }
 return{found:hits.length,x:p.x,y:p.y,tx:p.tx,ty:p.ty,trx:p.trx,try:p.try,rx:p.rx,ry:p.ry,rw:p.rw,rh:p.rh,checked:!!e.checked||e.getAttribute("aria-checked")==="true",name:(first(e)||e.tagName.toLowerCase()).slice(0,80),off,how,tag:e.tagName.toLowerCase(),kind:e.type||""};
@@ -304,8 +349,9 @@ return{found:hits.length,x:p.x,y:p.y,tx:p.tx,ty:p.ty,trx:p.trx,try:p.try,rx:p.rx
 /// the contents of same-site iframes (indented). The references are remembered in the page, so one
 /// whose element has gone is stale instead of pointing at something else.
 const LOOK: str = r##"
+const NONS=/\S/,CHK=/checkbox|radio/;
 const done=new Set(),cover=new Set(),wrap=new Set(),entries=[];
-const written=e=>{for(let c=e.firstChild;c;c=c.nextSibling)if(c.nodeType===3&&/\S/.test(c.data))return true;return false};
+const written=e=>{for(let c=e.firstChild;c;c=c.nextSibling)if(c.nodeType===3&&NONS.test(c.data))return true;return false};
 const direct=e=>{let s="";for(let c=e.firstChild;c;c=c.nextSibling)if(c.nodeType===3)s+=c.data;return flat(s)};
 // `cover` elements already spoke for their whole text (a paragraph, a button); `wrap` ones are the
 // pressables an image's alt would only repeat.
@@ -333,13 +379,13 @@ const handle=(e,depth)=>{
   const n=(first(e)||"").slice(0,80);if(n)emit(e,"! "+n,depth,1);
   return;
  }
- const field=(tag==="INPUT"||tag==="TEXTAREA"||tag==="SELECT"||(e.hasAttribute&&e.hasAttribute("contenteditable")))&&e.matches(FIELDS);
+ const field=isField(e);
  if(field){
   if(!seen(e))return;
   const n=(first(e)||"(no name)").slice(0,80);
-  const now=/checkbox|radio/.test(e.type)?(e.checked?" = on":" = off"):e.type==="password"?(e.value?" = ***":""):tag==="SELECT"?" = "+flat(e.selectedOptions[0]?.text):e.value?" = "+flat(e.value).slice(0,60):"";
+  const now=CHK.test(e.type)?(e.checked?" = on":" = off"):e.type==="password"?(e.value?" = ***":""):tag==="SELECT"?" = "+flat(e.selectedOptions[0]?.text):e.value?" = "+flat(e.value).slice(0,60):"";
   // A file input can be the button that opens the picker, so it wraps nothing and covers nothing.
-  emit(e,(/checkbox|radio/.test(e.type)?"[check] ":"[field] ")+n+now+(e.disabled?" (disabled)":""),depth);return;
+  emit(e,(CHK.test(e.type)?"[check] ":"[field] ")+n+now+(e.disabled?" (disabled)":""),depth);return;
  }
  if(tag==="IFRAME"||tag==="FRAME"){
   if(!seen(e))return;
@@ -348,9 +394,9 @@ const handle=(e,depth)=>{
   emit(e,"[iframe] "+(nm||"frame").slice(0,80),depth);return;
  }
  const inter=INTAGS.has(tag)||INTROLES.has(role)||(e.hasAttribute&&e.hasAttribute("onclick"))||e.getAttribute&&e.getAttribute("tabindex")==="0";
- if(inter&&e.matches(BUTTONS)){
+ if(inter){
   if(!seen(e))return;
-  let p=up(e);while(p&&!p.matches("a,button"))p=up(p);if(p)return;
+  let p=up(e);while(p&&p.tagName!=="A"&&p.tagName!=="BUTTON"&&p.tagName!=="a")p=up(p);if(p)return;
   const n=(first(e)||"").slice(0,80);if(!n)return;
   emit(e,(tag==="A"?"[link] ":"[button] ")+n+(e.disabled?" (disabled)":""),depth,2);return;
  }
@@ -392,7 +438,29 @@ const lines=shown.map((en,i)=>"  ".repeat(en.depth)+"e"+(i+1)+" "+en.line);
 return (top?"(only the dialog on top)\n":"")+lines.join("\n")+(entries.length>200?"\n... "+(entries.length-200)+" more":"");
 "##
 
+/// Plain text presence for `wait`.
+const WAIT: str = r##"
+const waitFor=(q,part)=>{if(RE_REF.test(q)||/^(css|role|testid|label|placeholder|text)=/.test(q))return!!seek(q,"wait",part).length;return(part?parts(part):[document.body]).some(e=>low(words(e)).includes(low(q)))};
+"##
+
+/// Page text or HTML of the whole document or one element, for `text` and `html`.
+const READ: str = r##"
+const readDom=(q,part,html)=>{if(!q)return html?document.documentElement.outerHTML:(words(document.body)||"");const el=seek(q,"read",part)[0];if(!el)return null;return html?el.outerHTML:words(el)};
+"##
+
 /// `FIND`, `EXPECT` and `LOOK` as functions, installed once per document by the daemon.
+/// The helper scope is built once; only the per-DOM caches reset before each call.
 fn kit() -> str {
-    "window.__orlok_kit={find:async(q,typing,val,nth,append,part)=>{$EYES$SEEK$FIND},expect:(q,part,nth,mode,want)=>{$EYES$SEEK$EXPECT return probe(q,part,nth,mode,want)},look:()=>{${EYES}return location.href+\"\\n\"+document.title+\"\\n\"+(()=>{$LOOK})()}};1"
+    "(function(){${EYES}${SEEK}${EXPECT}${WAIT}${READ}
+const pageProbe=${PAGE_PROBE};
+const resetEyes=()=>{kin=undefined;mix=undefined;tagged=undefined;spelt.clear()};
+const find=async(q,typing,val,nth,append,part)=>{resetEyes();${FIND}};
+const look=()=>{resetEyes();return location.href+\"\\n\"+document.title+\"\\n\"+(()=>{${LOOK}})()};
+const expect=(q,part,nth,mode,want)=>{resetEyes();return probe(q,part,nth,mode,want)};
+const wait=(q,part)=>{resetEyes();return waitFor(q,part)};
+const read=(q,part,html)=>{resetEyes();return readDom(q,part,html)};
+const upload=(q,nth,part)=>{resetEyes();const hs=seek(q,\"file\",part),el=nth?hs[nth-1]:hs[0];if(!el)return null;window.__orlok_up=el;return names(el)[0]||el.name||\"file\"};
+const settleFast=async()=>{if(document.readyState!==\"complete\")return\"\";await new Promise(r=>setTimeout(r,0));return location.href+\"\\n\"+document.title};
+const settle=async()=>{if(document.readyState!==\"complete\")return\"\";if(document.fonts.status!==\"loaded\")await Promise.race([document.fonts.ready,new Promise(r=>setTimeout(r,2000))]);await new Promise(r=>{requestAnimationFrame(()=>setTimeout(r,0));setTimeout(r,200)});return location.href+\"\\n\"+document.title};
+window.__orlok_kit={find,expect,look,wait,read,upload,page:pageProbe,settleFast,settle};})();1"
 }

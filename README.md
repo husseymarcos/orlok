@@ -91,7 +91,7 @@ orlok batch < flow.txt
 
 ### Running test files
 
-`orlok test DIR` runs every `*.test` file under DIR (subfolders included, in path order) and reports one result per file. A test file is the commands you would type, one per line; `#` starts a comment. An optional `setup.txt` beside the tests runs before every file, in the same session, so a login done there is there for the steps. Each file gets its own browser session in one shared Chrome (the `open --share` machinery): its cookies, storage, downloads and tabs start empty and stay its own, and a retry starts from an empty session again. Files run in parallel, `--workers N` at a time (default 4). Steps run in the folder that holds the file, so `expect shot baseline.png` finds the baseline beside the test; an `open` URL is written as usual (an absolute path, `localhost:3000`, a full address). The runner owns the session, so `batch`, `close`, `tab`, `tabs`, `attach` and `test` cannot be steps, and neither can `--name`, `--share`, `--profile`, `--headed` or `--proxy`. A step may start with `orlok`, which is ignored. Two comment directives tune a file: `# name: TEXT` sets its report name (default: the file name) and `# retries: N` overrides `--retries` for that file. A file that cannot be read as steps fails with the reason and its line number, without stopping the others.
+`orlok test DIR` runs every `*.test` file under DIR (subfolders included, in path order) and reports one result per file. A test file is the commands you would type, one per line; `#` starts a comment. An optional `setup.txt` beside the tests runs before every file, in the same session, so a login done there is there for the steps. Each file gets its own browser session in one shared Chrome (the `open --share` machinery): its cookies, storage, downloads and tabs start empty and stay its own, and a retry starts from an empty session again. Files run in parallel, `--workers N` at a time (by default 2 to 8, scaled to the CPU count). Steps run in the folder that holds the file, so `expect shot baseline.png` finds the baseline beside the test; an `open` URL is written as usual (an absolute path, `localhost:3000`, a full address). The runner owns the session, so `batch`, `close`, `tab`, `tabs`, `attach` and `test` cannot be steps, and neither can `--name`, `--share`, `--profile`, `--headed` or `--proxy`. A step may start with `orlok`, which is ignored. Two comment directives tune a file: `# name: TEXT` sets its report name (default: the file name) and `# retries: N` overrides `--retries` for that file. A file that cannot be read as steps fails with the reason and its line number, without stopping the others.
 
 ```sh
 # tests/setup.txt
@@ -114,7 +114,7 @@ expect shot checkout.png
 |---|---|
 | `--grep TEXT` | Only files whose relative path or name contains TEXT (case-insensitive). |
 | `--shard I/N` | Only shard I of N: of the filtered files in path order, file j (from 0) goes to shard `j % N + 1` on every machine, so run `--shard 1/4` … `--shard 4/4` on four machines and merge the reports. |
-| `--workers N` | Files at once (default 4). |
+| `--workers N` | Files at once (default: 2 to 8, scaled to the CPU count). |
 | `--retries N` | Retry a failed file N more times, each time in a fresh session (default 0; `# retries:` in a file wins). |
 | `--out DIR` | Folder for the report and failure artifacts (default `test-results`). |
 | `--report FILE` | Where the JUnit report goes (default `DIR/results.xml` inside `--out`). |
@@ -251,21 +251,21 @@ to use another one. Run `orlok` alone to see every command and option.
 
 ## Speed
 
-Measured on a shared 4-core Linux server against a local demo shop (1280x800, same Chrome,
+Measured on a shared 4-core Linux server against local test pages (1280x800, same Chrome,
 median of 9 runs):
 
 | Command | Time |
 |---|---|
-| `orlok eval 1+1` | **3.9 ms** |
-| `orlok see` | **6.1 ms** |
-| `orlok type` | **10.4 ms** |
-| `orlok click` | **13.1 ms** |
-| `orlok open` (warm) | **28–36 ms** |
-| `orlok shot` (PNG) | **54–71 ms** |
-| `orlok open --shot` (PNG) | **86–117 ms** |
-| `orlok batch` (5 commands, 1 connection) | **31.8 ms** |
-| `orlok expect TEXT visible` | **5.4 ms** |
-| `orlok expect shot` (identical PNG) | **137 ms** |
+| `orlok eval 1+1` | **5–7 ms** |
+| `orlok see` | **6–7 ms** |
+| `orlok type` | **9–11 ms** |
+| `orlok click` | **13–17 ms** |
+| `orlok open` (warm) | **31–33 ms** |
+| `orlok shot` (PNG) | **45–50 ms** |
+| `orlok open --shot` (PNG) | **91–124 ms** |
+| `orlok batch` (5 commands, 1 connection) | **19–24 ms** |
+| `orlok expect TEXT visible` | **6–8 ms** |
+| `orlok expect shot` (identical PNG) | **95–97 ms** |
 
 ## Good to know
 
