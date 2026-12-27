@@ -42,20 +42,175 @@ fn keep_note(dir: str, name: str, text: str) needs { std.sys.Fs } fails { Fail }
 }
 
 fn json_of(s: str) -> std.json.Value {
-    try { std.json.decode_value_bytes(std.bytes.of_str(s), 50)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    try { std.json.decode_value_bytes(s, 50)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+}
+
+/// Stat data older than this is safe to trust: a rewrite gets a newer timestamp even on a
+/// filesystem with coarse timestamp ticks. Fresh files are re-read until they settle.
+const CACHE_MARGIN_NS: i64 = 50000000
+
+fn note_name(i: u64) -> str {
+    if i == 0 { "scripts.json" } else if i == 1 { "clock.json" } else if i == 2 { "routes.json" } else if i == 3 { "auth.json" } else if i == 4 { "proxy.json" } else { "insecure" }
+}
+
+fn pad20(v: u64) -> str {
+    let digits = "$v"
+    if digits.len() >= 20 { return move digits }
+    let zeros = "00000000000000000000"
+    let pad = zeros[0..20 - digits.len()]
+    "$pad$digits"
+}
+
+/// Mask of the notes that exist and their stat fingerprints, captured before reading them.
+/// `provisional` is true when a timestamp is still fresh enough that another write in the same
+/// clock tick could leave it unchanged; such a cache entry is only used to skip re-sending.
+fn fingerprint_fields(dir: str) -> (bool, bool, str, str) needs { std.sys.Fs, std.sys.Clock } {
+    let dst = try { std.sys.Fs.stat(dir)? } catch { std.sys.IoError { .. } => return (false, false, "", "") }
+    let now = std.sys.Clock.wall().ns
+    let provisional = !settled(dst, now)
+    let mask = ""
+    let tail = "|${dst.modified.ns.to_u64()}|${dst.changed.ns.to_u64()}|${dst.len}|${dst.inode}|"
+    let i = 0u64
+    while i < 6 {
+        let p = "$dir/${note_name(i)}"
+        match (try std.sys.Fs.stat(p)) {
+            .Ok(st) => {
+                if !settled(st, now) { provisional = true }
+                mask = "${mask}1"
+                tail = "$tail${st.modified.ns.to_u64()}|${st.changed.ns.to_u64()}|${st.len}|${st.inode}|"
+            }
+            .Err(_) => mask = "${mask}0",
+        }
+        i = i + 1
+    }
+    (true, provisional, move mask, move tail)
+}
+
+fn take_num(s: str, mut at: u64, delim: u8) -> Option<u64> {
+    let start = at
+    while at < s.len() && s.byte(at) != delim { at = at + 1 }
+    if at >= s.len() { return .None }
+    let v = try { std.num.parse_u64(s[start..at])? } catch { _ => return .None }
+    at = at + 1
+    .Some(v)
+}
+
+/// True when the cached fingerprint still matches the notes and is old enough to trust.
+fn cache_hit(cached: str, dir: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    // flag(1) + provisional(1) + mask(6) + hash(20) + '|' + fields
+    if cached.len() < 29 { return false }
+    if cached.byte(0) != 48u8 && cached.byte(0) != 49u8 { return false }
+    if cached.byte(1) != 48u8 { return false }
+    if cached.byte(28) != 124u8 { return false }
+    let now = std.sys.Clock.wall().ns
+    let dst = try { std.sys.Fs.stat(dir)? } catch { std.sys.IoError { .. } => return false }
+    if !settled(dst, now) { return false }
+    let at = 29u64
+    let .Some(dm) = take_num(cached, mut at, 124u8) else { return false }
+    if dm != dst.modified.ns.to_u64() { return false }
+    let .Some(dc) = take_num(cached, mut at, 124u8) else { return false }
+    if dc != dst.changed.ns.to_u64() { return false }
+    let .Some(dl) = take_num(cached, mut at, 124u8) else { return false }
+    if dl != dst.len { return false }
+    let .Some(di) = take_num(cached, mut at, 124u8) else { return false }
+    if di != dst.inode { return false }
+    let i = 0u64
+    while i < 6 {
+        let m = cached.byte(2 + i)
+        if m != 48u8 && m != 49u8 { return false }
+        if m == 49u8 {
+            let st = try { std.sys.Fs.stat("$dir/${note_name(i)}")? } catch { std.sys.IoError { .. } => return false }
+            if !settled(st, now) { return false }
+            let .Some(fm) = take_num(cached, mut at, 124u8) else { return false }
+            if fm != st.modified.ns.to_u64() { return false }
+            let .Some(fc) = take_num(cached, mut at, 124u8) else { return false }
+            if fc != st.changed.ns.to_u64() { return false }
+            let .Some(fl) = take_num(cached, mut at, 124u8) else { return false }
+            if fl != st.len { return false }
+            let .Some(fi) = take_num(cached, mut at, 124u8) else { return false }
+            if fi != st.inode { return false }
+        }
+        i = i + 1
+    }
+    at == cached.len()
+}
+
+fn settled(st: std.sys.Stat, now: i64) -> bool {
+    now - st.modified.ns >= CACHE_MARGIN_NS && now - st.changed.ns >= CACHE_MARGIN_NS
+}
+
+fn cached_hash(cached: str) -> Option<u64> {
+    // flag(1) + provisional(1) + mask(6) + hash(20) + '|' + fields
+    if cached.len() < 29 || cached.byte(28) != 124u8 { return .None }
+    if cached.byte(0) != 48u8 && cached.byte(0) != 49u8 { return .None }
+    if cached.byte(1) != 48u8 && cached.byte(1) != 49u8 { return .None }
+    let i = 2u64
+    while i < 8 {
+        let m = cached.byte(i)
+        if m != 48u8 && m != 49u8 { return .None }
+        i = i + 1
+    }
+    try { .Some(std.num.parse_u64(cached[8..28])?) } catch { _ => .None }
+}
+
+fn cache_has_notes(c: Chrome) -> bool {
+    // The nonempty note flag from the cache, for whether Fetch may already be enabled.
+    !c.prepared.is_empty() && c.prepared.byte(0) == 49u8
+}
+
+fn content_hash(scripts: str, clock: str, routes: str, auth: str, proxy: str, insecure: str) -> u64 {
+    let h = std.hash.Fnv64.new()
+    std.hash.Fnv64.update(mut h, scripts)
+    std.hash.Fnv64.update(mut h, clock)
+    std.hash.Fnv64.update(mut h, routes)
+    std.hash.Fnv64.update(mut h, auth)
+    std.hash.Fnv64.update(mut h, proxy)
+    std.hash.Fnv64.update(mut h, insecure)
+    std.hash.Fnv64.finish(h)
+}
+
+fn str_map_of(raw: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new<str, str>()
+    let doc = try { std.json.decode_value_bytes(raw, 50)? } catch { std.json.Bad { .. } => return move out }
+    match doc {
+        std.json.Value.Object { keys, values } => {
+            for i in 0..keys.len() {
+                if values[i].as_str() is .Some(v) { let _ = out.insert(keys[i].clone(), move v) }
+            }
+        }
+        _ => {}
+    }
+    move out
 }
 
 /// Brings the connection up to date with the saved scripts, clock, routes, logins and certificate choice.
-/// Without any of them it sends nothing.
+/// Without any of them it sends nothing. A cheap stat cache in `c.prepared` skips re-reading the
+/// notes while they are unchanged; any change in contents or metadata invalidates it.
 fn prepare(mut c: Chrome, dir: str) needs { World } fails { Fail } {
+    if cache_hit(c.prepared, dir) { return }
+    let had = cache_has_notes(c)
+    let has_old = false
+    let old_hash = 0u64
+    let old = cached_hash(c.prepared)
+    if old is .Some(h) { old_hash = move h; has_old = true }
+    let (fields_ok, provisional, mask, tail) = fingerprint_fields(dir)
     let scripts = note_of(dir, "scripts.json")
     let clock = note_of(dir, "clock.json")
     let routes = note_of(dir, "routes.json")
     let auth = note_of(dir, "auth.json")
     let proxy = note_of(dir, "proxy.json")
     let insecure = note_of(dir, "insecure")
-    let want = "$scripts$clock$routes$auth$proxy$insecure"
-    if want == c.prepared { return }
+    let h = content_hash(scripts, clock, routes, auth, proxy, insecure)
+    let nonempty = !scripts.is_empty() || !clock.is_empty() || !routes.is_empty() || !auth.is_empty() || !proxy.is_empty() || !insecure.is_empty()
+    let flag = if nonempty { "1" } else { "0" }
+    let pflag = if provisional { "1" } else { "0" }
+    let stored = if fields_ok { "$flag$pflag$mask${pad20(h)}$tail" } else { "" }
+    // Metadata-only changes (a touch, or a new unrelated file in the directory) keep the same
+    // content hash: refresh the cache without sending anything to the page, as before.
+    if has_old && old_hash == h {
+        c.prepared = move stored
+        return
+    }
     for id in c.scripts { let _ = c.post("Page.removeScriptToEvaluateOnNewDocument", "{\"identifier\":${quote(id)}}")? }
     c.scripts = []
     if !clock.is_empty() {
@@ -71,12 +226,12 @@ fn prepare(mut c: Chrome, dir: str) needs { World } fails { Fail } {
         run_first(mut c, "(()=>{const k=Symbol.for('orlok.script.$i');if(window[k])return;Object.defineProperty(window,k,{value:1});\n${s.as_str() ?? ""}\n})()")?
     }
     if !insecure.is_empty() { let _ = c.post("Security.setIgnoreCertificateErrors", "{\"ignore\":true}")? }
-    c.auth = load_str_map("$dir/auth.json")
-    c.proxy = load_str_map("$dir/proxy.json")
+    c.auth = str_map_of(auth)
+    c.proxy = str_map_of(proxy)
     c.asked = Set.new<str>()
-    if !c.prepared.is_empty() { let _ = c.post("Fetch.disable", "{}")? }
+    if had { let _ = c.post("Fetch.disable", "{}")? }
     apply_routes(mut c, dir)?
-    c.prepared = move want
+    c.prepared = move stored
 }
 
 fn run_first(mut c: Chrome, code: str) needs { Wire } fails { Fail } {

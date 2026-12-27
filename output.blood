@@ -6,10 +6,10 @@ namespace orlok
 fn wants_json(args: Vec<str>) -> bool {
     let i = 0u64
     while i < args.len() {
-        let a = args[i].clone()
+        let a = args[i]
         if a == "--" { return false }
         if a == "--json" { return true }
-        if takes_value(a) {
+        if a.starts_with("--") && takes_value(a) {
             i = i + 2
             continue
         }
@@ -22,16 +22,15 @@ fn wants_json(args: Vec<str>) -> bool {
 fn first_word(args: Vec<str>) -> str {
     let i = 0u64
     while i < args.len() {
-        let a = args[i].clone()
+        let a = args[i]
         if a == "--" {
             return if i + 1 < args.len() { args[i + 1].clone() } else { "" }
         }
-        if takes_value(a) {
-            i = i + 2
+        if a.starts_with("--") {
+            if takes_value(a) { i = i + 2 } else { i = i + 1 }
             continue
         }
-        if !a.starts_with("--") { return a }
-        i = i + 1
+        return a.clone()
     }
     ""
 }
@@ -60,9 +59,12 @@ fn split_error(err: str) -> (str, Vec<str>) {
 /// (on failure, only what it printed before failing); `message` is its usual error
 /// wording without the `orlok: ` prefix; `notes` are the other stderr lines.
 fn envelope(ok: bool, command: str, code: u64, text: str, message: str, notes: Vec<str>) -> str {
-    let quoted: Vec<str> = []
-    for n in notes { quoted.push(quote(n)) }
-    let list = "[${std.text.join(quoted, ",")}]"
+    let list = "[]"
+    if !notes.is_empty() {
+        let quoted: Vec<str> = []
+        for n in notes { quoted.push(quote(n)) }
+        list = "[${std.text.join(quoted, ",")}]"
+    }
     if ok { return "{\"ok\":true,\"command\":${quote(command)},\"exit\":$code,\"result\":{\"text\":${quote(text)}},\"notes\":$list}" }
     let partial = if text.is_empty() { "" } else { ",\"text\":${quote(text)}" }
     "{\"ok\":false,\"command\":${quote(command)},\"exit\":$code,\"error\":{\"message\":${quote(message)}$partial},\"notes\":$list}"
@@ -94,7 +96,7 @@ fn main_json(raw: Vec<str>) -> u8 needs { World } {
         }
     }
     let code = 0u64
-    let command = first_word(raw)
+    let command = ""
     let failure = ""
     let out_text = ""
     let err_text = ""
@@ -119,13 +121,15 @@ fn main_json(raw: Vec<str>) -> u8 needs { World } {
         out_text = move o
         err_text = move e
     }
+    if command.is_empty() { command = first_word(raw) }
+    let shown: view str = if out_text.ends_with("\n") { out_text[0..out_text.len() - 1] } else { out_text }
     let (message, notes) = if code == 0 {
-        ("", err_text.lines())
+        ("", if err_text.is_empty() { [] } else { err_text.lines() })
     } else if failure.is_empty() {
         split_error(err_text)
     } else {
         (failure, err_text.lines())
     }
-    say(envelope(code == 0, command, code, drop_trailing_newline(out_text), message, notes))
+    say(envelope(code == 0, command, code, shown, message, notes))
     code.to_u8()
 }

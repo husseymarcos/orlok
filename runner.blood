@@ -81,6 +81,11 @@ fn last_seg(parts: Vec<str>) -> str {
 /// like any other `#` line; every other line is a step, optionally starting with `orlok`.
 /// Problems are collected in `problem` (with the line number) instead of failing.
 fn parse_test_text(text: str, stem: str) -> OneFile {
+    parse_test_text_impl(text, stem, true)
+}
+
+/// The worker already gets files the runner validated, so it can skip validating each step again.
+fn parse_test_text_impl(text: str, stem: str, validate: bool) -> OneFile {
     let f = OneFile { name: stem.clone() }
     let ln = 0u64
     for raw in text.lines() {
@@ -112,10 +117,12 @@ fn parse_test_text(text: str, stem: str) -> OneFile {
             tokens = tokens.slice(1, tokens.len())
         }
         if tokens.is_empty() { continue }
-        let why = step_problem(tokens.clone())
-        if !why.is_empty() {
-            f.problem = "$why (line $ln)"
-            return move f
+        if validate {
+            let why = step_problem(tokens.clone())
+            if !why.is_empty() {
+                f.problem = "$why (line $ln)"
+                return move f
+            }
         }
         f.steps.push(move tokens)
     }
@@ -269,6 +276,56 @@ fn junit_report(suite: str, outcomes: Vec<TestOutcome>) -> str {
     "${head}${suit}${body}  </testsuite>\n</testsuites>\n"
 }
 
+/// Whether this step names a relative file path (which resolves against the test file's own
+/// folder, so such a file runs in a worker whose working directory is that folder).
+fn relative_path_in(tokens: Vec<str>) -> bool {
+    let pos: Vec<str> = []
+    let i = 0u64
+    let after_dd = false
+    while i < tokens.len() {
+        let a = tokens[i].clone()
+        if !after_dd && a == "--" {
+            after_dd = true
+            i = i + 1
+            continue
+        }
+        if !after_dd && a.starts_with("--") && takes_value(a) {
+            if i + 1 < tokens.len() {
+                let v = tokens[i + 1]
+                if (a == "--shot" || a == "--diff" || a == "--path") && !v.starts_with("/") { return true }
+            }
+            i = i + 2
+            continue
+        }
+        if !after_dd && a.starts_with("--") {
+            i = i + 1
+            continue
+        }
+        pos.push(a)
+        i = i + 1
+    }
+    if pos.is_empty() { return false }
+    let cmd = pos[0].clone()
+    if cmd == "expect" && pos.len() >= 3 && pos[1] == "shot" { return !pos[2].starts_with("/") }
+    if (cmd == "shot" || cmd == "pdf") && pos.len() >= 2 { return !pos[1].starts_with("/") }
+    if cmd == "state" && pos.len() >= 3 { return !pos[2].starts_with("/") }
+    if cmd == "script" && pos.len() >= 3 { return pos[2].ends_with(".js") && !pos[2].starts_with("/") }
+    if (cmd == "trace" || cmd == "video" || cmd == "network") && pos.len() >= 3 { return !pos[2].starts_with("/") }
+    if cmd == "upload" && pos.len() >= 3 {
+        for part in pos[2].split(",") {
+            let p = part.trim()
+            if !p.is_empty() && !p.starts_with("/") { return true }
+        }
+    }
+    false
+}
+
+fn needs_workdir(setup_steps: Vec<Vec<str>>, steps: Vec<Vec<str>>) -> bool {
+    for s in setup_steps { if relative_path_in(s.clone()) { return true } }
+    for s in steps { if relative_path_in(s.clone()) { return true } }
+    false
+}
+
 /// Runs one step on the worker's connection.
 fn test_step(mut c: Chrome, tokens: Vec<str>, dim: str, dir: str) needs { World } fails { Fail } {
     let ask = parse(tokens)?
@@ -285,38 +342,125 @@ fn keep_artifacts(mut c: Chrome, dir: str, base: str, dim: str) needs { World } 
     let _ = try capture(mut c, shot.clone(), false, 0, dim, "")
     flush_logs(dir, c.logs.clone())
     flush_net_log(dir, c.net_log.clone())
-    let _ = try std.sys.write_text("$base.console.log", read_text_or("$dir/console.log", "(no console messages)\n"))
-    let _ = try std.sys.write_text("$base.network.log", read_text_or("$dir/network.log", "(no network activity)\n"))
+    let _ = write_fast("$base.console.log", read_text_or("$dir/console.log", "(no console messages)\n"))
+    let _ = write_fast("$base.network.log", read_text_or("$dir/network.log", "(no network activity)\n"))
+}
+
+/// The per-connection part of `prep_active` for a brand-new session: `new_tab` already enabled
+/// the domains and loaded the dialog policy, and the folder is fresh, so only the download
+/// folder, headers, emulation and saved page settings remain.
+fn prep_test_session(mut c: Chrome, dir: str) needs { World } fails { Fail } {
+    if borrowed(dir) is .None {
+        let ctx = c.context.clone()
+        let in_ctx = if ctx.is_empty() { "" } else { "\"browserContextId\":${quote(ctx)}," }
+        let _ = c.post("Browser.setDownloadBehavior", "{${in_ctx}\"behavior\":\"allow\",\"downloadPath\":${quote("$dir/downloads")},\"eventsEnabled\":true}")?
+    }
+    apply_headers(mut c, dir, "")?
+    apply_emulation(mut c, dir)?
+    prepare(mut c, dir)?
+    let _ = try resume_video(mut c, dir)
+}
+
+/// Opens a fresh test session over `c`: picks the tab, applies the saved session settings once
+/// and arms the helper kit. There is no page to paint yet (the tab is already about:blank), so
+/// it skips the navigation and settle the user-facing `open` does.
+fn open_test_session(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
+    load_my_entries(mut c, dir)
+    let dim = new_tab(mut c, "", [], dir)?
+    prep_test_session(mut c, dir)?
+    // Settle the tab's initial blank page before the first step navigates, so its late load
+    // events cannot strand the next page's settle for STUCK.
+    navigate_to(mut c, "about:blank", true)?
+    // Install the page helper once, like the daemon does, so every step shares one compiled
+    // helper instead of re-sending its source.
+    let tools = kit()
+    let _ = c.post("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quote(tools)}}")?
+    let _ = c.eval(tools)?
+    let _ = c.post("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quote(STILL)}}")?
+    let _ = c.eval(STILL)?
+    c.warm = true
+    // Kept in the step log the same way `open about:blank` prints it.
+    say("about:blank  ")
+    move dim
+}
+
+/// Runs the setup and steps of one attempt over the open session `c`, keeping artifacts under
+/// `base` when something fails. Gives whether it passed and why not.
+fn run_in_session(mut c: Chrome, dir: str, setup_steps: Vec<Vec<str>>, steps: Vec<Vec<str>>, base: str) -> (bool, str) needs { World } {
+    let failure = ""
+    let dim = "1280x800"
+    try {
+        dim = open_test_session(mut c, dir)?
+        for s in setup_steps { test_step(mut c, s.clone(), dim.clone(), dir)? }
+        for s in steps {
+            test_step(mut c, s.clone(), dim.clone(), dir)?
+        }
+    } catch {
+        Fail { msg } => failure = move msg,
+    }
+    if failure.is_empty() { return (true, "") }
+    keep_artifacts(mut c, dir, base, dim)
+    (false, move failure)
 }
 
 /// One attempt at a file in a fresh session: the shared Chrome at `host` gets a new browser
 /// context for `dir`, so cookies and storage start empty and stay this file's own.
 /// Gives whether it passed and, if not, why; artifacts land under `base` on failure.
 fn test_attempt(dir: str, host: str, setup_steps: Vec<Vec<str>>, steps: Vec<Vec<str>>, base: str) -> (bool, str) needs { World } {
-    let _ = try shut(dir, false)
+    if there(dir) { let _ = try shut(dir, false) }
     let c = match try join(dir, host) {
         .Ok(c) => c,
         .Err(e) => return (false, e.msg.clone()),
     }
-    let failure = ""
-    let dim = "1280x800"
-    try {
-        dim = open_new(mut c, "about:blank", "", [], dir, "")?
-        prep_active(mut c, dir, "")?
-        for s in setup_steps { test_step(mut c, s.clone(), dim.clone(), dir)? }
-        for s in steps { test_step(mut c, s.clone(), dim.clone(), dir)? }
-    } catch {
-        Fail { msg } => failure = move msg,
-    }
-    if failure.is_empty() {
-        Chrome.hang_up(move c)
-        let _ = try leave(dir, false)
-        return (true, "")
-    }
-    keep_artifacts(mut c, dir, base, dim)
+    let (ok, why) = run_in_session(mut c, dir, setup_steps, steps, base)
     Chrome.hang_up(move c)
     let _ = try leave(dir, false)
-    (false, move failure)
+    (ok, why)
+}
+
+/// One attempt at a file in a Chrome of its own (`dir`), with no shared context to make or drop.
+/// Used for a run with one file whose steps need no test-folder working directory.
+fn test_attempt_direct(dir: str, setup_steps: Vec<Vec<str>>, steps: Vec<Vec<str>>, base: str) -> (bool, str) needs { World } {
+    if there(dir.clone()) { let _ = try shut(dir.clone(), false) }
+    let bin = match try find_browser() {
+        .Ok(b) => b,
+        .Err(e) => return (false, e.msg.clone()),
+    }
+    let c = match try start_browser(bin, dir.clone(), false, "1280x800", "", "") {
+        .Ok(c) => c,
+        .Err(e) => return (false, e.msg.clone()),
+    }
+    let (ok, why) = run_in_session(mut c, dir.clone(), setup_steps, steps, base)
+    Chrome.hang_up(move c)
+    let _ = try shut(dir.clone(), false)
+    (ok, why)
+}
+
+/// Runs one file in a Chrome of its own, attempt after attempt, like `run_test_file`.
+fn run_test_file_direct(dir: str, setup_steps: Vec<Vec<str>>, steps: Vec<Vec<str>>, retries: u64, base: str) -> TestOutcome needs { World } {
+    let o = TestOutcome {}
+    let tries = retries + 1
+    let n = 0u64
+    let msg = ""
+    while n < tries {
+        let (ok, why) = test_attempt_direct(dir.clone(), setup_steps.clone(), steps.clone(), base.clone())
+        o.attempts = n + 1
+        if ok {
+            o.ok = true
+            o.message = ""
+            for ext in [".png", ".console.log", ".network.log"] {
+                let _ = try std.sys.Fs.remove("$base$ext")
+            }
+            return move o
+        }
+        msg = move why
+        n = n + 1
+    }
+    o.message = move msg
+    o.shot = "$base.png"
+    o.console_file = "$base.console.log"
+    o.network_file = "$base.network.log"
+    move o
 }
 
 /// Runs one file: setup then steps, in a fresh session per attempt, up to `retries` extra
@@ -328,6 +472,74 @@ fn run_test_file(dir: str, host: str, setup_steps: Vec<Vec<str>>, steps: Vec<Vec
     let msg = ""
     while n < tries {
         let (ok, why) = test_attempt(dir.clone(), host.clone(), setup_steps.clone(), steps.clone(), base.clone())
+        o.attempts = n + 1
+        if ok {
+            o.ok = true
+            o.message = ""
+            for ext in [".png", ".console.log", ".network.log"] {
+                let _ = try std.sys.Fs.remove("$base$ext")
+            }
+            return move o
+        }
+        msg = move why
+        n = n + 1
+    }
+    o.message = move msg
+    o.shot = "$base.png"
+    o.console_file = "$base.console.log"
+    o.network_file = "$base.network.log"
+    move o
+}
+
+/// Ends the session of `dir` like `leave`, but leaves the shared Chrome running for the
+/// runner's next file. The runner shuts the shared Chrome down itself after its last file.
+fn leave_quiet(dir: str) needs { World } {
+    let .Some((host, context)) = joined(dir) else { return }
+    let lock = match try lock_host(host.clone()) {
+        .Ok(l) => l,
+        .Err(_) => return,
+    }
+    defer std.sys.Fs.close_quiet(move lock)
+    if context_of(dir) != context { return }
+    let live = match try dial_host(host.clone()) {
+        .Ok(c) => c,
+        .Err(_) => {
+            let _ = try clear(dir, false)
+            return
+        },
+    }
+    stop_daemon(dir)
+    if move live is .Some(c) {
+        defer Chrome.hang_up(move c)
+        c.context = context.clone()
+        let ctx = quote(context)
+        let _ = try c.call("Target.disposeBrowserContext", "{\"browserContextId\":$ctx}")
+    }
+    let _ = try clear(dir, false)
+}
+
+/// Like `test_attempt`, but with `leave_quiet` cleanup for a runner worker.
+fn test_attempt_worker(dir: str, host: str, setup_steps: Vec<Vec<str>>, steps: Vec<Vec<str>>, base: str) -> (bool, str) needs { World } {
+    if there(dir) { let _ = try shut(dir, false) }
+    let c = match try join(dir, host) {
+        .Ok(c) => c,
+        .Err(e) => return (false, e.msg.clone()),
+    }
+    let (ok, why) = run_in_session(mut c, dir, setup_steps, steps, base)
+    Chrome.hang_up(move c)
+    leave_quiet(dir)
+    (ok, why)
+}
+
+/// The worker-side runner: same outcomes as `run_test_file`, leaving the shared Chrome up
+/// until the runner's own cleanup.
+fn run_test_file_worker(dir: str, host: str, setup_steps: Vec<Vec<str>>, steps: Vec<Vec<str>>, retries: u64, base: str) -> TestOutcome needs { World } {
+    let o = TestOutcome {}
+    let tries = retries + 1
+    let n = 0u64
+    let msg = ""
+    while n < tries {
+        let (ok, why) = test_attempt_worker(dir.clone(), host.clone(), setup_steps.clone(), steps.clone(), base.clone())
         o.attempts = n + 1
         if ok {
             o.ok = true
@@ -391,7 +603,7 @@ fn test_worker(file: str, setup_path: str, retries: u64, base: str, name: str, g
         }
     }
     let text = read_text_or(file.clone(), "")
-    let f = parse_test_text(text, stem_of(file.clone()))
+    let f = parse_test_text_impl(text, stem_of(file.clone()), false)
     if !f.problem.is_empty() {
         say(result_line(TestOutcome { message: f.problem.clone() }))
         return 1u8
@@ -404,7 +616,7 @@ fn test_worker(file: str, setup_path: str, retries: u64, base: str, name: str, g
         }
     } }
     let want_retries = if f.has_retries { f.retries } else { retries }
-    let o = run_test_file(dir, host, setup_steps, f.steps.clone(), want_retries, base)
+    let o = run_test_file_worker(dir, host, setup_steps, f.steps.clone(), want_retries, base)
     say(result_line(o.clone()))
     if o.ok { 0u8 } else { 1u8 }
 }
@@ -445,7 +657,7 @@ fn outcome_of(log: str, code: u64, rel: str, name: str) -> TestOutcome needs { s
 }
 
 fn write_or(p: str, text: str) -> bool needs { std.sys.Fs } {
-    (try std.sys.write_text(p, text)).is_ok()
+    write_fast(p, text)
 }
 
 /// A worker in flight: which file, when it started, and where its output goes.
@@ -453,6 +665,64 @@ struct RunMeta {
     idx: u64,
     started: u64,
     log: str,
+}
+
+/// How many CPUs this process may run on: its allowed CPU list, else the online CPUs, else 4.
+fn host_cpus() -> u64 needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text("/proc/self/status")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    for line in raw.lines() {
+        if line.starts_with("Cpus_allowed_list:") {
+            let parts = line.split(":")
+            if parts.len() >= 2 {
+                let n = count_cpus(parts[1].clone())
+                if n > 0 { return n }
+            }
+            break
+        }
+    }
+    let online = try { std.sys.Fs.read_text("/sys/devices/system/cpu/online")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    let n = count_cpus(online)
+    if n > 0 { n } else { 4u64 }
+}
+
+fn count_cpus(list: str) -> u64 {
+    let n = 0u64
+    for part in list.trim().split(",") {
+        let p = part.trim()
+        if p.is_empty() { continue }
+        let pair = p.split("-")
+        if pair.len() == 2 {
+            let lo = std.num.parse_u64(pair[0].trim()) ?? 0
+            let hi = std.num.parse_u64(pair[1].trim()) ?? 0
+            if hi >= lo { n = n + (hi - lo + 1) }
+        } else {
+            n = n + 1
+        }
+    }
+    move n
+}
+
+/// Test files spend most of their time waiting on the shared browser, so a few more workers
+/// than CPUs overlap those waits; never more than twice the CPUs or eight, and always at least two.
+fn default_workers() -> u64 needs { std.sys.Fs } {
+    let c = host_cpus()
+    let w = c + 2
+    if w < 2 { 2 } else if w > c * 2 { c * 2 } else if w > 8 { 8 } else { w }
+}
+
+/// Runs one file under captured stdio so its log holds exactly what a worker's log would.
+fn run_test_captured(dir: str, setup_steps: Vec<Vec<str>>, steps: Vec<Vec<str>>, retries: u64, base: str) -> (TestOutcome, str, str) needs { World } {
+    let got = TestOutcome {}
+    let out = ""
+    let err = ""
+    provide { std.sys.Stdio.Capture } {
+        let t0 = std.sys.Clock.now()
+        got = run_test_file_direct(dir, setup_steps, steps, retries, base)
+        got.ms = (std.sys.Clock.now() - t0) / 1000000
+        out = try { std.sys.Stdio.Capture.stdout_text()? } catch { std.Malformed { .. } => "" }
+        err = try { std.sys.Stdio.Capture.stderr_text()? } catch { std.Malformed { .. } => "" }
+    }
+    (move got, move out, move err)
 }
 
 /// `orlok test DIR`: discovers `*.test` files, runs them in parallel workers sharing one
@@ -467,7 +737,7 @@ fn handle_test(ask: Ask) -> u8 needs { World } fails { Fail } {
     let single = !is_dir(target.clone())
     let root = if single { std.path.parent(target.clone()) ?? target.clone() } else { target.clone() }
     let setup_path = "$root/setup.txt"
-    let _setup = load_setup(setup_path.clone())?
+    let setup_steps = load_setup(setup_path.clone())?
     let paths: Vec<str> = if single { [target.clone()] } else { find_test_files(target.clone())? }
     let files: Vec<OneFile> = []
     for p in paths {
@@ -495,18 +765,56 @@ fn handle_test(ask: Ask) -> u8 needs { World } fails { Fail } {
         if f.problem.is_empty() { pending.push(j) }
         j = j + 1
     }
+    // Start files with more steps first so long ones never trail the run; ties keep path order.
+    let si = 1u64
+    while si < pending.len() {
+        let key = pending[si]
+        let kw = picked[key].steps.len()
+        let sj = si
+        while sj > 0 && picked[pending[sj - 1]].steps.len() < kw {
+            pending[sj] = pending[sj - 1]
+            sj = sj - 1
+        }
+        pending[sj] = key
+        si = si + 1
+    }
     let exe = self_exe()
     if !pending.is_empty() && exe.is_empty() { fail Fail { msg: "could not find this program to run test workers" } }
     let group = run_group()
-    let want_workers = if ask.workers > 0 { ask.workers } else { 4u64 }
+    let want_workers = if ask.workers > 0 { ask.workers } else { default_workers() }
     let workers = if want_workers < pending.len() && !pending.is_empty() { want_workers } else if pending.is_empty() { 1u64 } else { pending.len() }
     say("running ${pending.len()} test file(s) with $workers worker(s)")
     let began = std.sys.Clock.now()
+    let use_direct = false
+    if pending.len() == 1 {
+        let only = pending[0]
+        use_direct = !needs_workdir(setup_steps.clone(), picked[only].steps.clone())
+    }
+    if use_direct {
+        // One file whose steps need no test-folder working directory runs here in a Chrome of
+        // its own, skipping the worker process, the shared context and reading the test back.
+        let idx = pending[0]
+        let f = picked[idx].clone()
+        let retries = if f.has_retries { f.retries } else { ask.retries }
+        let base = "$out/failures/${artifact_base(f.rel.clone())}"
+        let log = "$out/logs/${artifact_base(f.rel.clone())}.log"
+        let dir = home("${group}w0")?
+        let (got, cap_out, cap_err) = run_test_captured(dir.clone(), setup_steps.clone(), f.steps.clone(), retries, base)
+        if there(dir.clone()) { let _ = try shut(dir.clone(), false) }
+        got.rel = f.rel.clone()
+        got.name = f.name.clone()
+        let line = result_line(got.clone())
+        let _ = write_or(log.clone(), "$cap_out$line\n")
+        let _ = write_or("$log.err", cap_err)
+        if got.ok { say("ok ${got.rel} (${secs_str(got.ms)}s)") } else { say("FAIL ${got.rel}: ${got.message}") }
+        outcomes[idx] = move got
+    }
     let children: Vec<std.sys.IoChild> = []
     let metas: Vec<RunMeta> = []
     let names: Vec<str> = []
-    let next = 0u64
+    let next = if use_direct { pending.len() } else { 0u64 }
     let launched = 0u64
+    let setup_arg = if there(setup_path.clone()) { setup_path.clone() } else { "" }
     while next < pending.len() || !children.is_empty() {
         while next < pending.len() && children.len() < workers {
             let idx = pending[next]
@@ -518,8 +826,7 @@ fn handle_test(ask: Ask) -> u8 needs { World } fails { Fail } {
             let name = "${group}w$launched"
             launched = launched + 1
             names.push(name.clone())
-            let setup_arg = if there(setup_path.clone()) { setup_path.clone() } else { "" }
-            match spawn_worker(exe.clone(), f.path.clone(), setup_arg, retries, base, name, group.clone(), std.path.parent(f.path.clone()) ?? root.clone(), log.clone()) {
+            match spawn_worker(exe.clone(), f.path.clone(), setup_arg.clone(), retries, base, name, group.clone(), std.path.parent(f.path.clone()) ?? root.clone(), log.clone()) {
                 .Some(ch) => {
                     children.push(move ch)
                     metas.push(RunMeta { idx, started: std.sys.Clock.now(), log: move log })
@@ -584,13 +891,15 @@ fn handle_test(ask: Ask) -> u8 needs { World } fails { Fail } {
         }
         for ch in move still_c { children.push(move ch) }
         for m in move still_m { metas.push(move m) }
-        if !progressed { std.sys.Clock.sleep(std.time.millis(5)) }
+        if !progressed { std.sys.Clock.sleep(std.time.millis(2)) }
     }
     for ch in move children { std.sys.IoChild.abort(move ch) }
     for name in names {
-        if (try home(name.clone())) is .Ok(d) { let _ = try shut(d, false) }
+        if (try home(name.clone())) is .Ok(d) {
+            if there(d.clone()) { let _ = try shut(d, false) }
+        }
     }
-    if (try home("+$group")) is .Ok(host) {
+    if !names.is_empty() && (try home("+$group")) is .Ok(host) {
         let _ = try shut(host.clone(), false)
         let _ = try std.sys.Fs.remove("$host.lock")
     }

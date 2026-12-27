@@ -61,6 +61,7 @@ fn adler32(data: [u8]) -> (u64, u64) {
 
 /// Reads `want` bits, least significant first. Past the end reads as zero;
 /// the caller checks the length it produced, so a truncated stream is refused there.
+@inline(always)
 fn get_bits(data: [u8], mut pos: u64, mut acc: u64, mut nbits: u64, want: u64) -> u64 {
     while nbits < want {
         let b = if pos < data.len() { data[pos].to_u64() } else { 0 }
@@ -74,10 +75,18 @@ fn get_bits(data: [u8], mut pos: u64, mut acc: u64, mut nbits: u64, want: u64) -
     v
 }
 
-/// One canonical Huffman code: how many codes of each length, and the symbols in code order.
+/// One canonical Huffman code: how many codes of each length, the symbols in code order,
+/// and a 9-bit lookup table (length in the high 16 bits, symbol in the low 16).
 struct Huff {
     counts: Vec<u64>,
     symbols: Vec<u64>,
+    table: Vec<u32>,
+}
+
+fn reverse_low(v: u64, n: u64) -> u64 {
+    let r = 0u64
+    for i in 0..n { r = (r << 1) | ((v >> i) & 1) }
+    r
 }
 
 fn huff_build(lengths: [u8]) -> Option<Huff> {
@@ -103,15 +112,59 @@ fn huff_build(lengths: [u8]) -> Option<Huff> {
             offs[l] = offs[l] + 1
         }
     }
-    .Some(Huff { counts: move counts, symbols: move symbols })
+    let next: Vec<u64> = Vec.filled(16, 0u64)
+    let code = 0u64
+    for len in 1..16u64 {
+        code = (code + counts[len - 1]) << 1
+        next[len] = code
+    }
+    let table: Vec<u32> = Vec.filled(512, 0u32)
+    for len in 1..10u64 {
+        let per = 1u64 << (9 - len)
+        for k in 0..counts[len] {
+            let sym = symbols[offs[len] - counts[len] + k]
+            let c = next[len]
+            next[len] = c + 1
+            let base = reverse_low(c, len)
+            let ent = ((len << 16) | (sym & 65535u64)).to_u32()
+            let fill = 0u64
+            while fill < per {
+                table[base | (fill << len)] = ent
+                fill = fill + 1
+            }
+        }
+    }
+    .Some(Huff { counts: move counts, symbols: move symbols, table: move table })
 }
 
+@inline(always)
 fn huff_decode(h: Huff, data: [u8], mut pos: u64, mut acc: u64, mut nbits: u64) -> Option<u64> {
+    while nbits < 9 {
+        let b = if pos < data.len() { data[pos].to_u64() } else { 0 }
+        acc = acc | (b << nbits)
+        pos = pos + 1
+        nbits = nbits + 8
+    }
+    let ent = h.table[acc & 511u64]
+    if ent != 0u32 {
+        let l = (ent >> 16).to_u64()
+        acc = acc >> l
+        nbits = nbits - l
+        return .Some((ent & 65535u32).to_u64())
+    }
     let code = 0i64
     let first = 0i64
     let index = 0i64
     for len in 1..16u64 {
-        code = code * 2 + get_bits(data, mut pos, mut acc, mut nbits, 1).to_i64()
+        if nbits == 0 {
+            let b = if pos < data.len() { data[pos].to_u64() } else { 0 }
+            acc = b
+            pos = pos + 1
+            nbits = 8
+        }
+        code = code * 2 + (acc & 1).to_i64()
+        acc = acc >> 1
+        nbits = nbits - 1
         let count = h.counts[len].to_i64()
         if code - first < count {
             let at = (index + (code - first)).to_u64()
@@ -307,54 +360,66 @@ fn png_decode(data: [u8]) -> Option<Png> {
     if channels == 0 { return .None }
     let stride = w * channels
     let .Some(raw) = inflate(idat.view_of(), h * (stride + 1)) else { return .None }
-    let rgba: Vec<u8> = Vec.with_capacity(w * h * 4)
+    let rgba = std.bytes.Bytes.with_capacity(w * h * 4)
     let prev: Vec<u8> = Vec.filled(stride, 0u8)
     for y in 0..h {
         let base = y * (stride + 1)
         let ftype = raw[base]
         if ftype > 4u8 { return .None }
-        let row: Vec<u8> = []
-        for i in 0..stride {
-            row.push(raw[base + 1 + i])
-        }
-        for i in 0..stride {
-            let a = if i >= channels { row[i - channels].to_u64() } else { 0 }
-            let b = prev[i].to_u64()
-            let c = if i >= channels { prev[i - channels].to_u64() } else { 0 }
-            let pred = if ftype == 0u8 { 0 } else if ftype == 1u8 { a } else if ftype == 2u8 { b } else if ftype == 3u8 { (a + b) / 2 } else { paeth(a, b, c) }
-            row[i] = ((row[i].to_u64() + pred) % 256).to_u8()
+        let row = raw.slice(base + 1, base + 1 + stride)
+        if ftype == 1u8 {
+            let i = channels
+            while i < stride {
+                row[i] = ((row[i].to_u64() + row[i - channels].to_u64()) & 255u64).to_u8()
+                i = i + 1
+            }
+        } else if ftype == 2u8 {
+            for i in 0..stride {
+                row[i] = ((row[i].to_u64() + prev[i].to_u64()) & 255u64).to_u8()
+            }
+        } else if ftype == 3u8 {
+            for i in 0..stride {
+                let a = if i >= channels { row[i - channels].to_u64() } else { 0 }
+                row[i] = ((row[i].to_u64() + (a + prev[i].to_u64()) / 2) & 255u64).to_u8()
+            }
+        } else if ftype == 4u8 {
+            for i in 0..stride {
+                let a = if i >= channels { row[i - channels].to_u64() } else { 0 }
+                let c = if i >= channels { prev[i - channels].to_u64() } else { 0 }
+                row[i] = ((row[i].to_u64() + paeth(a, prev[i].to_u64(), c)) & 255u64).to_u8()
+            }
         }
         if channels == 4 {
-            for v in row { rgba.push(v) }
+            rgba.push_bytes(row.view_of())
         } else if channels == 3 {
             let x = 0u64
             while x < stride {
-                rgba.push(row[x])
-                rgba.push(row[x + 1])
-                rgba.push(row[x + 2])
-                rgba.push(255u8)
+                rgba.push_byte(row[x])
+                rgba.push_byte(row[x + 1])
+                rgba.push_byte(row[x + 2])
+                rgba.push_byte(255u8)
                 x = x + 3
             }
         } else if channels == 1 {
             for v in row {
-                rgba.push(v)
-                rgba.push(v)
-                rgba.push(v)
-                rgba.push(255u8)
+                rgba.push_byte(v)
+                rgba.push_byte(v)
+                rgba.push_byte(v)
+                rgba.push_byte(255u8)
             }
         } else {
             let x = 0u64
             while x < stride {
-                rgba.push(row[x])
-                rgba.push(row[x])
-                rgba.push(row[x])
-                rgba.push(row[x + 1])
+                rgba.push_byte(row[x])
+                rgba.push_byte(row[x])
+                rgba.push_byte(row[x])
+                rgba.push_byte(row[x + 1])
                 x = x + 2
             }
         }
         prev = move row
     }
-    .Some(Png { w, h, rgba: move rgba })
+    .Some(Png { w, h, rgba: std.bytes.Bytes.into_vec(move rgba) })
 }
 
 /// Encodes RGBA as a PNG. The zlib stream stores blocks uncompressed, which every decoder reads.
@@ -403,28 +468,32 @@ fn png_encode(w: u64, h: u64, rgba: [u8]) -> Vec<u8> {
 /// differing pixels in red, the rest dark gray. A pixel outside `base` differs.
 fn png_difference(bw: u64, bh: u64, base: [u8], cw: u64, ch: u64, shot: [u8]) -> (u64, Vec<u8>) {
     let count = 0u64
-    let out: Vec<u8> = Vec.with_capacity(cw * ch * 4)
+    let out = std.bytes.Bytes.with_capacity(cw * ch * 4)
+    let gray: [u8; 4] = [40u8, 40u8, 40u8, 255u8]
+    let red: [u8; 4] = [255u8, 0u8, 0u8, 255u8]
+    let limit = if bw < cw { bw } else { cw }
     for y in 0..ch {
-        for x in 0..cw {
-            let si = (y * cw + x) * 4
-            let same = false
-            if x < bw && y < bh {
-                let bi = (y * bw + x) * 4
-                same = base[bi] == shot[si] && base[bi + 1] == shot[si + 1] && base[bi + 2] == shot[si + 2] && base[bi + 3] == shot[si + 3]
-            }
-            if same {
-                out.push(40u8)
-                out.push(40u8)
-                out.push(40u8)
-                out.push(255u8)
-            } else {
-                count = count + 1
-                out.push(255u8)
-                out.push(0u8)
-                out.push(0u8)
-                out.push(255u8)
+        let x = 0u64
+        if y < bh {
+            let si = y * cw * 4
+            let bi = y * bw * 4
+            while x < limit {
+                if base[bi] == shot[si] && base[bi + 1] == shot[si + 1] && base[bi + 2] == shot[si + 2] && base[bi + 3] == shot[si + 3] {
+                    out.push_bytes(gray)
+                } else {
+                    count = count + 1
+                    out.push_bytes(red)
+                }
+                si = si + 4
+                bi = bi + 4
+                x = x + 1
             }
         }
+        while x < cw {
+            count = count + 1
+            out.push_bytes(red)
+            x = x + 1
+        }
     }
-    (count, move out)
+    (count, std.bytes.Bytes.into_vec(move out))
 }
