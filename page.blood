@@ -16,25 +16,38 @@ fn find_browser() -> str needs { std.sys.Fs, std.sys.Env } fails { Fail } {
         if !there(p) { fail Fail { msg: "ORLOK_CHROME points to $p, which does not exist" } }
         return move p
     }
+    let h = std.sys.home_dir() ?? ""
+    if !h.is_empty() {
+        for plat in ["linux64", "mac-arm64", "mac-x64"] {
+            let own = "$h/.cache/orlok/chrome/chrome-headless-shell-$plat/chrome-headless-shell"
+            if there(own) { return move own }
+        }
+    }
     let path = std.sys.Env.var("PATH") ?? ""
-    for name in ["chrome-headless-shell", "google-chrome", "google-chrome-stable", "chromium", "chromium-browser"] {
+    for name in ["chrome-headless-shell", "google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "google-chrome-beta", "google-chrome-unstable", "brave-browser", "microsoft-edge"] {
         for dir in path.split(":") {
             if !dir.is_empty() && there("$dir/$name") { return "$dir/$name" }
         }
     }
-    let h = std.sys.home_dir() ?? ""
     for cache in ["$h/.cache/ms-playwright", "$h/Library/Caches/ms-playwright"] {
         let found = try { std.sys.Fs.list(cache)? } catch { std.sys.IoError { .. } => [] }
         for e in found {
-            for bin in ["chrome-headless-shell-linux64/chrome-headless-shell", "chrome-linux/headless_shell", "chrome-headless-shell-mac-arm64/chrome-headless-shell"] {
+            for bin in ["chrome-headless-shell-linux64/chrome-headless-shell", "chrome-linux/headless_shell", "chrome-headless-shell-mac-arm64/chrome-headless-shell", "chrome-headless-shell-mac-x64/chrome-headless-shell"] {
                 let n = e.name.clone()
                 if there("$cache/$n/$bin") { return "$cache/$n/$bin" }
             }
         }
     }
-    let mac = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-    if there(mac) { return move mac }
-    fail Fail { msg: "no Chrome found; install one or set ORLOK_CHROME to its path" }
+    for mac in [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    ] {
+        if there(mac) { return mac.clone() }
+    }
+    fail Fail { msg: "no Chrome found; run: orlok install, or set ORLOK_CHROME to its path" }
 }
 
 fn start(bin: str, dir: str) -> Chrome needs { World } fails { Fail } {
@@ -189,6 +202,10 @@ fn clear(dir: str, keep_downloads: bool) needs { World } fails { Fail } {
 
 fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
     let cmd = ask.words[0].clone()
+    if cmd == "doctor" { return handle_doctor()? }
+    if cmd == "sessions" { handle_sessions()?; return 0u8 }
+    if cmd == "install" { handle_install()?; return 0u8 }
+    if cmd == "close" && ask.all { handle_close_all()?; return 0u8 }
     let dir = home(ask.name)?
     if cmd == "attach" {
         attach_to(dir, ask.words[1])?
@@ -410,7 +427,7 @@ const USES_HELD: Vec<str> = ["click", "dblclick", "rightclick", "hover", "drag",
 fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails { Fail } {
     let cmd = ask.words[0].clone()
     c.part = ask.part.clone()
-    if !c.part.is_empty() && ask.el.is_empty() && (ask.words.len() < 2 || !TAKES_TEXT.contains(cmd)) { fail Fail { msg: "--in works with commands that take TEXT and with --el" } }
+    if !c.part.is_empty() && ask.el.is_empty() && cmd != "see" && (ask.words.len() < 2 || !TAKES_TEXT.contains(cmd)) { fail Fail { msg: "--in works with commands that take TEXT and with --el" } }
     let arg = if ask.words.len() > 1 { ask.words[1].clone() } else { "" }
     let shot = ask.shot.clone()
     if ask.follow && cmd != "click" && cmd != "dblclick" && cmd != "press" { fail Fail { msg: "--follow works with click, dblclick and press" } }
@@ -610,12 +627,12 @@ fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails {
     } else if cmd == "see" {
         if !c.warm && there("$dir/emulate.json") { apply_emulation(mut c, dir)? }
         let code = if c.warm && c.context_id == 0 {
-            "__orlok_kit.look()"
+            "__orlok_kit.look(${quote(ask.find)},${ask.interactive},${quote(ask.part)},${ask.changes})"
         } else {
-            "(()=>{$EYES return location.href+\"\\n\"+document.title+\"\\n\"+(()=>{$LOOK})()})()"
+            "((find,interactive,part,changes)=>{$EYES$SEEK const body=(()=>{$LOOK})();return (find||changes)?body:location.href+\"\\n\"+document.title+\"\\n\"+body})(${quote(ask.find)},${ask.interactive},${quote(ask.part)},${ask.changes})"
         }
         let out = c.eval(code)?.as_str() ?? ""
-        say(if ask.find.is_empty() { move out } else { filter_see(out, ask.find) })
+        say(out)
     } else if cmd == "url" {
         say(c.eval("location.href")?.as_str() ?? "")
     } else if cmd == "title" {
@@ -803,7 +820,11 @@ fn find(mut c: Chrome, q: str, typing: bool, val: str, nth: u64, append: bool) -
     }
     let n = num_of(r, "found").to_u64()
     let over = text_of(r, "covered")
-    if n == 0 { fail Fail { msg: "can't find ${c.named(q)} on the page; run: orlok see" } }
+    if n == 0 {
+        let near = strs_from_json(dig(r, "nearby"))
+        if !near.is_empty() { c.notes.push("nearby: ${std.text.join(near, ", ")}") }
+        fail Fail { msg: "can't find ${c.named(q)} on the page; run: orlok see" }
+    }
     if dig(r, "few").as_bool() ?? false { fail Fail { msg: "only $n match ${c.named(q)}" } }
     if num_of(r, "x") == 0.0 { fail Fail { msg: "\"$q\" is covered by \"$over\"" } }
     if dig(r, "off").as_bool() ?? false { fail Fail { msg: "\"$q\" is disabled" } }

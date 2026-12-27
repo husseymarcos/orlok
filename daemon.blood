@@ -241,13 +241,18 @@ fn hand_over(dir: str, port: u16, tid: str, dim: str) needs { World } {
     while !there("$dir/orlok.sock") && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.nanos(200000)) }
 }
 
-/// This program's own path, for running itself again.
+/// This program's own path, for running itself again (even from a different working directory).
 fn self_exe() -> str needs { std.sys.Fs, std.sys.Env } {
     try { std.sys.Fs.read_link("/proc/self/exe")? } catch { std.sys.IoError { .. } => {
-        match std.sys.Env.arg0_bytes() {
+        let raw = match std.sys.Env.arg0_bytes() {
             .Some(b) => try { std.text.from_utf8_slice(b.view_of())? } catch { std.Malformed { .. } => "" },
             .None => "",
         }
+        if raw.is_empty() || raw.starts_with("/") { return move raw }
+        if raw.contains("/") {
+            return try { std.sys.Fs.resolve(raw)? } catch { std.sys.IoError { .. } => raw.clone() }
+        }
+        find_in_path(raw) ?? move raw
     } }
 }
 
@@ -446,6 +451,8 @@ fn handle_client(mut c: Chrome, client: std.os.Fd, dim: str, dir: str, used: Opt
             c.notes = []
         } catch {
             Fail { msg } => {
+                for n in c.notes { std.sys.Stdio.eprintln(n) }
+                c.notes = []
                 std.sys.Stdio.eprintln("orlok: $msg")
                 code = 1u8
                 if msg.contains("closed the connection") { keep = false }

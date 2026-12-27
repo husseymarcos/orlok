@@ -5,7 +5,13 @@ orlok=$1
 page=$(mktemp -d)
 trap '"$orlok" close --name smoke >/dev/null 2>&1 || :; rm -rf "$page"' EXIT
 echo '<title>Smoke</title><label>Name <input></label><button onclick="document.title=document.querySelector(`input`).value">Save</button>' > "$page/a.html"
+"$orlok" --version | grep -F "orlok "
+"$orlok" --help | grep -F "usage: orlok"
+"$orlok" see --help | grep -F -- "--interactive"
+"$orlok" doctor | grep -F "chrome: ok"
 "$orlok" open "$page/a.html" --name smoke
+"$orlok" sessions | grep -F "smoke"
+"$orlok" see --interactive --json --name smoke | grep -F '"items":['
 "$orlok" type Name Ana --name smoke
 "$orlok" click Save --name smoke
 [ "$("$orlok" title --name smoke)" = Ana ]
