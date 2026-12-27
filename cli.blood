@@ -95,7 +95,7 @@ fn cache_root() -> str needs { std.sys.Env } fails { Fail } {
 
 /// Whether `name` is an internal cache directory rather than a user session.
 fn is_internal_dir(name: str) -> bool {
-    name == "chrome" || name.starts_with("share-") || name.starts_with(".")
+    name == "chrome" || name.starts_with("+") || name.starts_with("share-") || name.starts_with(".")
 }
 
 /// Checks if a session directory has a live browser or attached Chrome.
