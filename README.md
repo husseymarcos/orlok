@@ -223,6 +223,8 @@ orlok open example.com --profile ./shop-login
 
 You need [`chrome-headless-shell`](https://googlechromelabs.github.io/chrome-for-testing/) or a current Google Chrome; set `ORLOK_CHROME` to choose which one Orlok drives.
 
+Orlok is only for Chrome and Chromium-based browsers: it speaks the Chrome DevTools Protocol and does not support Firefox, Safari or WebKit. For those, use [Playwright](https://playwright.dev).
+
 **Homebrew (macOS Apple silicon, Linux x86_64):**
 
 ```sh
