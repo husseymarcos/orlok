@@ -1,6 +1,6 @@
 namespace orlok
 
-const VERSION: str = "0.2.0"
+const VERSION: str = "0.3.0"
 
 /// Short, high-signal help for a single command (used by `orlok help CMD` and `orlok CMD --help`).
 fn command_help(cmd: str) -> Option<str> {
