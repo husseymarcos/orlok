@@ -1,37 +1,69 @@
 <p align="center">
-  <img src="brand/logo.png" alt="Orlok: a white mouse pointer with black bat wings on red" width="160" />
+  <img src="brand/banner.svg" alt="Orlok — the browser your agent drives. A terminal shows orlok open, see, click, expect and console commands running against localhost." />
 </p>
 
 <h1 align="center">Orlok</h1>
 
 <p align="center">
-  <strong>Drive a real browser from the shell, one short command at a time.</strong><br/>
-  Written in <a href="https://blood-lang.org">Blood</a>, for coding agents and people who take a lot of screenshots
+  <strong>The browser your agent drives.</strong><br/>
+  A real Chrome that stays open between commands, from any shell, for any agent —
+  and the people who check its work.
 </p>
 
+The agent opens a page, looks at it, acts, checks what changed and leaves evidence behind:
+
 ```sh
-orlok open localhost:3000/login --phone
-orlok see                                # headings, buttons, links, fields and text, each with a ref like e5
-orlok type e7 ana@example.com            # the ref works wherever text does
-orlok press Enter
-orlok click "Add product" --shot sheet.png
-orlok state save auth.json               # Playwright-compatible storageState
-orlok close
+orlok open localhost:3000/cart --name feat --share dev
+orlok see --find checkout            # only the lines that matter, each with a ref like e5
+orlok click "Add product"
+orlok expect "css=.cart-count" text "1"
+orlok console error                  # anything red while the command ran?
+orlok network 3                      # what failed, if anything
+orlok shot cart.png
 ```
 
 Chrome stays open between commands, so the page, the login and the form you were filling in are
-still there. Elements are found by the text a person would read, and clicks and typing go
-through Chrome's real input, not a script. Each command waits for the page to finish loading.
+still there. Each command is short and returns in a few milliseconds, so the agent can change its
+mind after every step instead of sending a blind script; `batch` sends several commands over one
+connection when speed matters more. Elements are found by the text a person would read, and clicks
+and typing go through Chrome's real input, not a script. Each command waits for the page to finish
+loading.
+
 `see` gives every line a short reference (`e5`) that all commands accept, so two buttons called
 "Go" stay apart without `--nth`; a reference whose element has left the page fails as stale
 instead of pressing whatever replaced it. `see --find TEXT` prints only the lines matching TEXT,
 with a line of context around each.
+
 Wherever text works, so do `role=button[name="Go"]`, `label=Email`, `placeholder=Search`,
 `testid=pay`, exact `text="Go"` or a pattern like `text=/^go$/i`, and `css=#save`. Add
 `--in "Order summary"` to look only inside one part of the page, such as a section or a table row.
 Open shadow roots and the selected iframe are searched too; one `css=` selector can't cross from
 a page into a shadow root. `see` also lists the contents of iframes from this site (indented; use
 `frame` for one from another site) and the page's plain text.
+
+Every command takes `--json` and uses exit codes, so any agent or script can drive Orlok without an
+SDK. There is nothing to wire up: if it has a shell, it has a browser.
+
+## What Orlok is for
+
+- **Verify the web work it just did.** This is the normal session: open the local page, `see` what
+  is there, fill and click, `expect` the result, read `console` and `network`, take a `shot`. The
+  agent checks its own feature before saying it is done.
+- **Diagnose a bug on a page.** Reproduce it with `emulate --phone`, `route --delay`, `clock`,
+  `console`, `network` and a saved `HAR`; hand over a `trace` or a `video` that shows what happened.
+- **Hand a step to a person.** `--headed` shows the real window; the human logs in, solves the
+  CAPTCHA or points at the bug; the agent keeps using the same session. `attach` drives the
+  Chrome you already have open, `--profile` keeps a login between runs, and `record` turns what
+  the person did into commands that can be replayed.
+- **Keep what it learned.** When an exploratory flow should stay working, save the same commands
+  as a `.test` file and run them with sharding, retries, a JUnit report and failure artifacts. See
+  [When you want it to repeat](#when-you-want-it-to-repeat-test-files).
+- **Run several agents at once.** `--name` gives each task its own session; `--share GROUP` puts
+  them in one Chrome with separate cookies, storage, downloads and tabs.
+
+Orlok is not a Playwright replacement and does not try to run existing browser test suites
+unchanged. It speaks only Chrome DevTools Protocol: one engine, real Chrome, deep coverage of what
+a real browser does. For cross-browser test suites, use [Playwright](https://playwright.dev).
 
 ## Commands
 
@@ -61,6 +93,18 @@ orlok expect shot baseline.png
 - `expect shot FILE.png` captures the page (with `--shot`'s `--full`, `--scale` and `--el`) and compares every pixel with the saved PNG. On a mismatch it writes the differing pixels in red, the rest dark, to `FILE.diff.png` (or `--diff FILE`) and fails. Save a baseline once with `orlok shot FILE.png`. JPEG baselines are not compared: they are lossy.
 - For example, a failure looks like: `expected "css=#total" text to contain "Tax", found: "Total: 12"`.
 
+## Working with a person
+
+A visible window lets a person do the steps an agent cannot: log in, answer 2FA, read a code or
+point at what is wrong. The session stays the same, so the agent continues from there.
+
+```sh
+orlok open localhost:3000 --headed
+```
+
+`--headed` launches a visible browser window, and Orlok never closes that window for you. Without a
+URL, `record` watches the page that is already open.
+
 ### Recording what a person does
 
 `orlok record https://example.com --headed` opens a visible window and prints one Orlok command for each thing done there — clicks, typing, selects, checkboxes, drags, and key presses such as Enter — ready to save for `batch`. Each element is outlined as it is taken down. Stop with Ctrl-C, by closing the window, or from another terminal with `orlok record stop`. With no URL it records the page that is already open.
@@ -75,60 +119,37 @@ orlok batch < flow.txt
 - Recording listens to the top page, not inside iframes. Hovering, scrolling and file uploads are not recorded.
 - `orlok locator "Pay"` prints the best way to refer to an element — a test id first, then role and name, a field's label, exact text, or a CSS selector — verifies it finds that element, and outlines it. Give the printed line to `click`/`type` as it is, `--nth` included when it prints one.
 
-### Recording what a person does
+### Your own Chrome, or a kept login
 
-`orlok record https://example.com --headed` opens a visible window and prints one Orlok command for each thing done there — clicks, typing, selects, checkboxes, drags, and key presses such as Enter — ready to save for `batch`. Each element is outlined as it is taken down. Stop with Ctrl-C, by closing the window, or from another terminal with `orlok record stop`. With no URL it records the page that is already open.
-
-```sh
-orlok record https://shop.test --headed > flow.txt   # use the window, then stop it
-orlok batch < flow.txt
-```
-
-- A navigation nobody clicked for gets its own `open` line; one a click caused is left to that click, so replaying does not open the page twice.
-- Typed values are printed as they are, passwords included: keep the file like a secret. Text typed across lines becomes one line with spaces.
-- Recording listens to the top page, not inside iframes. Hovering, scrolling and file uploads are not recorded.
-- `orlok locator "Pay"` prints the best way to refer to an element — a test id first, then role and name, a field's label, exact text, or a CSS selector — verifies it finds that element, and outlines it. Give the printed line to `click`/`type` as it is, `--nth` included when it prints one.
-
-### Running test files
-
-`orlok test DIR` runs every `*.test` file under DIR (subfolders included, in path order) and reports one result per file. A test file is the commands you would type, one per line; `#` starts a comment. An optional `setup.txt` beside the tests runs before every file, in the same session, so a login done there is there for the steps. Each file gets its own browser session in one shared Chrome (the `open --share` machinery): its cookies, storage, downloads and tabs start empty and stay its own, and a retry starts from an empty session again. Files run in parallel, `--workers N` at a time (by default 2 to 8, scaled to the CPU count). Steps run in the folder that holds the file, so `expect shot baseline.png` finds the baseline beside the test; an `open` URL is written as usual (an absolute path, `localhost:3000`, a full address). The runner owns the session, so `batch`, `close`, `tab`, `tabs`, `attach` and `test` cannot be steps, and neither can `--name`, `--share`, `--profile`, `--headed` or `--proxy`. A step may start with `orlok`, which is ignored. Two comment directives tune a file: `# name: TEXT` sets its report name (default: the file name) and `# retries: N` overrides `--retries` for that file. A file that cannot be read as steps fails with the reason and its line number, without stopping the others.
+`attach` drives a Chrome that is already open, on the tab last used there. Start that Chrome with a
+debugging port and a folder of its own:
 
 ```sh
-# tests/setup.txt
-open localhost:3000/login
-type Email ana@example.com
-click "Sign in"
-wait Dashboard
-```
-```sh
-# tests/cart.test
-# name: add to cart
-click "Add product"
-expect "Checkout" visible
-click Checkout
-expect url "*/checkout/*"
-expect shot checkout.png
+google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/chrome-debug"
+orlok attach 9222
+orlok see
+orlok close                              # only disconnects; Chrome and its tabs stay open
 ```
 
-| Option | Meaning |
-|---|---|
-| `--grep TEXT` | Only files whose relative path or name contains TEXT (case-insensitive). |
-| `--shard I/N` | Only shard I of N: of the filtered files in path order, file j (from 0) goes to shard `j % N + 1` on every machine, so run `--shard 1/4` … `--shard 4/4` on four machines and merge the reports. |
-| `--workers N` | Files at once (default: 2 to 8, scaled to the CPU count). |
-| `--retries N` | Retry a failed file N more times, each time in a fresh session (default 0; `# retries:` in a file wins). |
-| `--out DIR` | Folder for the report and failure artifacts (default `test-results`). |
-| `--report FILE` | Where the JUnit report goes (default `DIR/results.xml` inside `--out`). |
-| `--timeout MS` | Give up on a file (all its tries) after MS; its log is kept. |
+`open URL` then loads in that tab; use `tab new URL` to leave it as it is. Downloads go where that Chrome
+puts them, not to `orlok downloads`.
 
-It writes a JUnit report (`testsuites`/`testsuite`/`testcase`, one testcase per file, `failure` with the message for a failed file) and, per failure, `DIR/failures/NAME.png`, `NAME.console.log` and `NAME.network.log` from the last try, named after the file's path (`auth/login.test` becomes `auth__login`). Every file's step output is in `DIR/logs/NAME.log`. Exit is 1 when any file failed, 0 when all passed (a filter or shard that matches nothing passes with an empty report); `--json` wraps the summary as usual.
+`--profile` keeps cookies and logins in a folder for next time. Orlok never deletes that folder:
 
 ```sh
-orlok test tests --workers 4 --retries 1        # inspect test-results/results.xml
-orlok test tests --shard 2/4 --report shard2.xml
-orlok test tests/cart.test                       # one file
+orlok open example.com/login --profile ./shop-login
+orlok close
+orlok open example.com --profile ./shop-login
 ```
 
-### Before the page loads
+- Pass it each time `open` starts Chrome; without it you get an empty profile.
+- One browser at a time can use a folder. A second one is refused.
+- Cookies without an expiry date are lost when Chrome closes, as in any browser.
+- Use a folder made for Orlok, not your everyday Chrome's: Orlok turns off extensions and the system
+  keyring, so logins saved there may not work.
+- Anyone who can read the folder can use its logins. Keep it out of git.
+
+## Before the page loads
 
 These need an open browser (`orlok open about:blank` will do), apply to every later page and new
 tab, and last until `close`.
@@ -189,35 +210,49 @@ and a failing line stops the batch with that line's error in `error.message`.
 Typed per-command results (elements for `see`, entries for `network`, file paths for
 screenshots) are follow-ups; the envelope, field names and exit codes above stay as they are.
 
-## Your own Chrome, or a kept login
+## When you want it to repeat: test files
 
-`attach` drives a Chrome that is already open, on the tab last used there. Start that Chrome with a
-debugging port and a folder of its own:
+The session above is exploratory. When a flow proved worth keeping, save the same commands as a
+`.test` file and let Orlok run it on every change. A test file is the commands you would type, one
+per line; `#` starts a comment. There is no SDK and no build step.
 
-```sh
-google-chrome --remote-debugging-port=9222 --user-data-dir="$HOME/chrome-debug"
-orlok attach 9222
-orlok see
-orlok close                              # only disconnects; Chrome and its tabs stay open
-```
-
-`open URL` then loads in that tab; use `tab new URL` to leave it as it is. Downloads go where that Chrome
-puts them, not to `orlok downloads`.
-
-`--profile` keeps cookies and logins in a folder for next time. Orlok never deletes that folder:
+`orlok test DIR` runs every `*.test` file under DIR (subfolders included, in path order) and reports one result per file. An optional `setup.txt` beside the tests runs before every file, in the same session, so a login done there is there for the steps. Each file gets its own browser session in one shared Chrome (the `open --share` machinery): its cookies, storage, downloads and tabs start empty and stay its own, and a retry starts from an empty session again. Files run in parallel, `--workers N` at a time (by default 2 to 8, scaled to the CPU count). Steps run in the folder that holds the file, so `expect shot baseline.png` finds the baseline beside the test; an `open` URL is written as usual (an absolute path, `localhost:3000`, a full address). The runner owns the session, so `batch`, `close`, `tab`, `tabs`, `attach` and `test` cannot be steps, and neither can `--name`, `--share`, `--profile`, `--headed` or `--proxy`. A step may start with `orlok`, which is ignored. Two comment directives tune a file: `# name: TEXT` sets its report name (default: the file name) and `# retries: N` overrides `--retries` for that file. A file that cannot be read as steps fails with the reason and its line number, without stopping the others.
 
 ```sh
-orlok open example.com/login --profile ./shop-login
-orlok close
-orlok open example.com --profile ./shop-login
+# tests/setup.txt
+open localhost:3000/login
+type Email ana@example.com
+click "Sign in"
+wait Dashboard
 ```
 
-- Pass it each time `open` starts Chrome; without it you get an empty profile.
-- One browser at a time can use a folder. A second one is refused.
-- Cookies without an expiry date are lost when Chrome closes, as in any browser.
-- Use a folder made for Orlok, not your everyday Chrome's: Orlok turns off extensions and the system
-  keyring, so logins saved there may not work.
-- Anyone who can read the folder can use its logins. Keep it out of git.
+```sh
+# tests/cart.test
+# name: add to cart
+click "Add product"
+expect "Checkout" visible
+click Checkout
+expect url "*/checkout/*"
+expect shot checkout.png
+```
+
+| Option | Meaning |
+|---|---|
+| `--grep TEXT` | Only files whose relative path or name contains TEXT (case-insensitive). |
+| `--shard I/N` | Only shard I of N: of the filtered files in path order, file j (from 0) goes to shard `j % N + 1` on every machine, so run `--shard 1/4` … `--shard 4/4` on four machines and merge the reports. |
+| `--workers N` | Files at once (default: 2 to 8, scaled to the CPU count). |
+| `--retries N` | Retry a failed file N more times, each time in a fresh session (default 0; `# retries:` in a file wins). |
+| `--out DIR` | Folder for the report and failure artifacts (default `test-results`). |
+| `--report FILE` | Where the JUnit report goes (default `DIR/results.xml` inside `--out`). |
+| `--timeout MS` | Give up on a file (all its tries) after MS; its log is kept. |
+
+It writes a JUnit report (`testsuites`/`testsuite`/`testcase`, one testcase per file, `failure` with the message for a failed file) and, per failure, `DIR/failures/NAME.png`, `NAME.console.log` and `NAME.network.log` from the last try, named after the file's path (`auth/login.test` becomes `auth__login`). Every file's step output is in `DIR/logs/NAME.log`. Exit is 1 when any file failed, 0 when all passed (a filter or shard that matches nothing passes with an empty report); `--json` wraps the summary as usual.
+
+```sh
+orlok test tests --workers 4 --retries 1        # inspect test-results/results.xml
+orlok test tests --shard 2/4 --report shard2.xml
+orlok test tests/cart.test                       # one file
+```
 
 ## Install
 
@@ -304,7 +339,6 @@ median of 9 runs):
   orlok open localhost:3000 --name ben --share shop
   orlok click "Sign in" --name ana
   ```
-- `--headed` launches a visible browser window.
 - `alert`, `confirm` and `prompt` boxes are dismissed by default, or configured with `orlok dialog`.
 - Page errors are printed if they happen while a command runs, and console/network activity can be
   inspected with `orlok console` and `orlok network`. Both show failed requests with their address.
