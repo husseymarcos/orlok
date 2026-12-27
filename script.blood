@@ -315,7 +315,15 @@ window.__orlok_rec_off=()=>{for(const[n,f]of recs)removeEventListener(n,f,true);
 /// Finds the best visible match, scrolls to it and says where to press.
 const FIND: str = r##"
 const hits=seek(q,typing?"field":"press",part);
-if(!hits.length)return{found:0};
+if(!hits.length){
+ const near=[];
+ for(const e of deep(typing?FIELDS:BUTTONS)){
+  if(!seen(e))continue;
+  const n=(first(e)||"").slice(0,50);
+  if(n&&!near.includes(n)){near.push(n);if(near.length>=6)break}
+ }
+ return{found:0,nearby:near};
+}
 const frame=()=>new Promise(r=>{requestAnimationFrame(r);setTimeout(r,60)});
 // `x`/`y` are in the element's own document; `tx`/`ty` (and `trx`/`try`) are in the top page, for
 // elements `see` listed inside an iframe but pressed from the top.
@@ -348,7 +356,9 @@ return{found:hits.length,x:p.x,y:p.y,tx:p.tx,ty:p.ty,trx:p.trx,try:p.try,rx:p.rx
 /// TEXT command accepts. Headings, fields, buttons and links as before, plus plain text, images and
 /// the contents of same-site iframes (indented). The references are remembered in the page, so one
 /// whose element has gone is stale instead of pointing at something else.
+/// Parameters in scope: `find` (str), `interactive` (bool), `part` (str), `changes` (bool).
 const LOOK: str = r##"
+const _find=typeof find==="string"?find:"",_inter=typeof interactive!=="undefined"&&!!interactive,_part=typeof part==="string"?part:"",_changes=typeof changes!=="undefined"&&!!changes;
 const NONS=/\S/,CHK=/checkbox|radio/;
 const done=new Set(),cover=new Set(),wrap=new Set(),entries=[];
 const written=e=>{for(let c=e.firstChild;c;c=c.nextSibling)if(c.nodeType===3&&NONS.test(c.data))return true;return false};
@@ -359,13 +369,27 @@ const claimed=e=>{for(let p=up(e);p;p=up(p))if(cover.has(p))return true;return f
 const wrapped=e=>{for(let p=up(e);p;p=up(p))if(wrap.has(p))return true;return false};
 // claim: 1 also covers descendants' text, 2 also wraps images.
 const emit=(e,line,depth,claim)=>{if(done.has(e))return;done.add(e);if(claim)cover.add(e);if(claim===2)wrap.add(e);entries.push({el:e,line,depth})};
-const top=deep("dialog,[role=dialog],[role=alertdialog]").filter(d=>seen(d)&&(d.matches(":modal")||d.getAttribute("aria-modal")==="true")).at(-1);
+const ariaState=e=>{
+ let s="";
+ const ex=e.getAttribute&&e.getAttribute("aria-expanded");
+ if(ex==="true")s+=" (expanded)";else if(ex==="false")s+=" (collapsed)";
+ if(e.getAttribute&&e.getAttribute("aria-selected")==="true")s+=" (selected)";
+ if(e.getAttribute&&e.getAttribute("aria-pressed")==="true")s+=" (pressed)";
+ const cur=e.getAttribute&&e.getAttribute("aria-current");
+ if(cur&&cur!=="false")s+=" (current)";
+ if(e.getAttribute&&e.getAttribute("aria-invalid")==="true")s+=" (invalid)";
+ return s;
+};
+const whole=_part?parts(_part):null;
+const inScope=e=>!whole||whole.some(o=>o===e||inside(o,e));
+const top=_part?null:deep("dialog,[role=dialog],[role=alertdialog]").filter(d=>seen(d)&&(d.matches(":modal")||d.getAttribute("aria-modal")==="true")).at(-1);
 const INTAGS=new Set(["A","BUTTON","SUMMARY","INPUT","TEXTAREA","SELECT"]);
 const INTROLES=new Set(["button","link","menuitem","tab","option","switch","checkbox","radio"]);
 const TEXTB=new Set(["P","BLOCKQUOTE","FIGCAPTION","LI","TD","TH","SUMMARY"]);
 const BOXES=new Set(["BODY","DIV","SECTION","ARTICLE","MAIN","HEADER","FOOTER","ASIDE","NAV","FIGURE","FORM","FIELDSET","ADDRESS","PRE","DD","DT","CAPTION"]);
 const handle=(e,depth)=>{
  if(top&&!inside(top,e))return;
+ if(!inScope(e))return;
  const tag=e.tagName||"",role=flat(e.getAttribute&&e.getAttribute("role"));
  if(tag==="LABEL")return;
  const head=(tag[0]==="H"&&tag[1]>="1"&&tag[1]<="6"&&tag.length===2)||role==="heading";
@@ -384,8 +408,10 @@ const handle=(e,depth)=>{
   if(!seen(e))return;
   const n=(first(e)||"(no name)").slice(0,80);
   const now=CHK.test(e.type)?(e.checked?" = on":" = off"):e.type==="password"?(e.value?" = ***":""):tag==="SELECT"?" = "+flat(e.selectedOptions[0]?.text):e.value?" = "+flat(e.value).slice(0,60):"";
+  const dis=(e.disabled||e.getAttribute("aria-disabled")==="true")?" (disabled)":"";
+  const req=(e.required||e.getAttribute("aria-required")==="true")?" (required)":"";
   // A file input can be the button that opens the picker, so it wraps nothing and covers nothing.
-  emit(e,(CHK.test(e.type)?"[check] ":"[field] ")+n+now+(e.disabled?" (disabled)":""),depth);return;
+  emit(e,(CHK.test(e.type)?"[check] ":"[field] ")+n+now+dis+req+ariaState(e),depth);return;
  }
  if(tag==="IFRAME"||tag==="FRAME"){
   if(!seen(e))return;
@@ -397,9 +423,21 @@ const handle=(e,depth)=>{
  if(inter){
   if(!seen(e))return;
   let p=up(e);while(p&&p.tagName!=="A"&&p.tagName!=="BUTTON"&&p.tagName!=="a")p=up(p);if(p)return;
-  const n=(first(e)||"").slice(0,80);if(!n)return;
-  emit(e,(tag==="A"?"[link] ":"[button] ")+n+(e.disabled?" (disabled)":""),depth,2);return;
+  let n=(first(e)||"").slice(0,80);
+  if(!n&&(tag==="BUTTON"||role==="button"||tag==="A"||role==="link")){
+   const svg=e.querySelector&&e.querySelector("svg");
+   const svgTitle=svg?flat(svg.querySelector("title")?.textContent||svg.getAttribute("aria-label")||""):"";
+   const tid=flat(e.getAttribute("data-testid")||e.id||"");
+   n=(svgTitle||tid||(svg?"(icon)":"")).slice(0,80);
+  }
+  if(!n)return;
+  const isChk=role==="checkbox"||role==="switch"||role==="radio";
+  const chkVal=isChk?(e.getAttribute("aria-checked")==="true"?" = on":" = off"):"";
+  const dis=(e.disabled||e.getAttribute("aria-disabled")==="true")?" (disabled)":"";
+  const kind=tag==="A"||role==="link"?"[link] ":isChk?"[check] ":"[button] ";
+  emit(e,kind+n+chkVal+dis+ariaState(e),depth,2);return;
  }
+ if(_inter)return;
  if(tag==="IMG"){
   const alt=flat(e.getAttribute("alt"));if(!alt||wrapped(e)||!seen(e))return;
   emit(e,"[img] "+alt.slice(0,80),depth);return;
@@ -431,10 +469,44 @@ const walkKids=(node,depth)=>{
  }
 };
 if(document.body)walkKids(document.body,0);
-const shown=entries.slice(0,200);
-const map=new Map();shown.forEach((en,i)=>map.set("e"+(i+1),en.el));
+const map=new Map();entries.forEach((en,i)=>map.set("e"+(i+1),en.el));
 window.__orlok_snap={map};
-const lines=shown.map((en,i)=>"  ".repeat(en.depth)+"e"+(i+1)+" "+en.line);
+const fmt=(en,i)=>"  ".repeat(en.depth)+"e"+(i+1)+" "+en.line;
+if(_find){
+ const want=_find.toLowerCase();
+ const keep=new Set();
+ for(let i=0;i<entries.length;i++){
+  if(entries[i].line.toLowerCase().includes(want)){
+   keep.add(i);if(i>0)keep.add(i-1);if(i+1<entries.length)keep.add(i+1);
+  }
+ }
+ const out=[];
+ for(let i=0;i<entries.length&&out.length<200;i++)if(keep.has(i))out.push(fmt(entries[i],i));
+ return out.length?out.join("\n"):"(no matches)";
+}
+const curLines=entries.map(en=>en.line);
+const prev=window.__orlok_prev_see;
+if(!_part)window.__orlok_prev_see={url:location.href,title:document.title,lines:curLines};
+if(_changes&&prev){
+ const prevCounts=new Map();for(const l of prev.lines)prevCounts.set(l,(prevCounts.get(l)||0)+1);
+ const curCounts=new Map();for(const l of curLines)curCounts.set(l,(curCounts.get(l)||0)+1);
+ const diff=[];
+ if(prev.url!==location.href)diff.push("url: "+location.href);
+ if(prev.title!==document.title)diff.push("title: "+document.title);
+ const seenAdd=new Map();
+ for(let i=0;i<entries.length;i++){
+  const l=entries[i].line,n=(seenAdd.get(l)||0)+1;seenAdd.set(l,n);
+  if(n>(prevCounts.get(l)||0))diff.push("+ "+fmt(entries[i],i));
+ }
+ const seenRem=new Map();
+ for(const l of prev.lines){
+  const n=(seenRem.get(l)||0)+1;seenRem.set(l,n);
+  if(n>(curCounts.get(l)||0))diff.push("- "+l);
+ }
+ return diff.length?diff.slice(0,200).join("\n"):"(no changes)";
+}
+const shown=entries.slice(0,200);
+const lines=shown.map((en,i)=>fmt(en,i));
 return (top?"(only the dialog on top)\n":"")+lines.join("\n")+(entries.length>200?"\n... "+(entries.length-200)+" more":"");
 "##
 
@@ -455,7 +527,7 @@ fn kit() -> str {
 const pageProbe=${PAGE_PROBE};
 const resetEyes=()=>{kin=undefined;mix=undefined;tagged=undefined;spelt.clear()};
 const find=async(q,typing,val,nth,append,part)=>{resetEyes();${FIND}};
-const look=()=>{resetEyes();return location.href+\"\\n\"+document.title+\"\\n\"+(()=>{${LOOK}})()};
+const look=(find,interactive,part,changes)=>{resetEyes();const body=(()=>{${LOOK}})();return (find||changes)?body:location.href+\"\\n\"+document.title+\"\\n\"+body};
 const expect=(q,part,nth,mode,want)=>{resetEyes();return probe(q,part,nth,mode,want)};
 const wait=(q,part)=>{resetEyes();return waitFor(q,part)};
 const read=(q,part,html)=>{resetEyes();return readDom(q,part,html)};

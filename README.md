@@ -31,8 +31,11 @@ loading.
 
 `see` gives every line a short reference (`e5`) that all commands accept, so two buttons called
 "Go" stay apart without `--nth`; a reference whose element has left the page fails as stale
-instead of pressing whatever replaced it. `see --find TEXT` prints only the lines matching TEXT,
-with a line of context around each.
+instead of pressing whatever replaced it. `see --interactive` skips body prose and images so large
+apps stay compact, `see --in "Order summary"` scopes the view to one section or modal, `see --find TEXT`
+searches the full page (even past 200 items) with a line of context around each match, and
+`see --changes` shows only what appeared or disappeared since the last `see`. Icon-only buttons and
+ARIA states (`expanded`, `collapsed`, `selected`, `current`, `invalid`) are included too.
 
 Wherever text works, so do `role=button[name="Go"]`, `label=Email`, `placeholder=Search`,
 `testid=pay`, exact `text="Go"` or a pattern like `text=/^go$/i`, and `css=#save`. Add
@@ -70,8 +73,8 @@ a real browser does. For cross-browser test suites, use [Playwright](https://pla
 - **Navigation & tabs:** `open` (`--profile DIR`), `attach PORT`, `back`, `forward`, `reload`, `resize WxH`, `tabs`, `tab N|new|close`, `frame SEL|top`
 - **Interaction:** `click` (`--follow` goes to the tab it opens), `dblclick`, `rightclick`, `hover`, `drag`, `drop` (`--path FILE`, `--data TYPE=VALUE`), `type` (`--append`; without a field it types into whatever has focus), `select`, `check`/`uncheck`, `upload`, `press` (supports chords like `Control+a`, `Shift+Tab`), `scroll`, `record` (prints what a person does in a `--headed` window as commands for `batch`)
 - **Keyboard & mouse:** `keydown`/`keyup KEY`, `mousemove X Y`, `mousedown`/`mouseup [left|right|middle]`, `mousewheel DX DY`, for canvas apps, games and maps
-- **Inspection & capture:** `see` (`--find TEXT` filters it), `url`, `title`, `text`, `html`, `wait` (`--gone`, `--url`, `--timeout`), `expect` (checks that retry, below), `shot` (`--full`, `--scale`, `--el`), `pdf`, `downloads`, `console` (`error|warning|clear`), `network`, `eval`, `trace start|stop FILE.html` (every command with its screenshot, console and network in one HTML file), `video start|stop FILE.webm|FILE.png` (record the page as a video), `locator` (the best way to refer to an element, outlined on the page; `locator clear` removes the outline)
-- **State, emulation & mocking:** `cookies` (`get|set|delete|clear`, `--domain`), `storage` (`get|set|delete|clear`, `--session`), `state save|load`, `header`, `emulate` (`dark|light|print|screen|offline|phone|geo|tz|ua|reduced-motion|forced-colors|contrast|locale|permissions|reset`), `route` (mock/abort requests), `script`, `clock`, `auth`, `dialog`, `batch` (multi-step stdin over one connection), `test DIR` (run `*.test` files in parallel, below), `close`
+- **Inspection & capture:** `see` (`--interactive`, `--find TEXT`, `--in PART`, `--changes`), `url`, `title`, `text`, `html`, `wait` (`--gone`, `--url`, `--timeout`), `expect` (checks that retry, below), `shot` (`--full`, `--scale`, `--el`), `pdf`, `downloads`, `console` (`error|warning|clear`), `network`, `eval`, `trace start|stop FILE.html` (every command with its screenshot, console and network in one HTML file), `video start|stop FILE.webm|FILE.png` (record the page as a video), `locator` (the best way to refer to an element, outlined on the page; `locator clear` removes the outline)
+- **State, emulation & mocking:** `cookies` (`get|set|delete|clear`, `--domain`), `storage` (`get|set|delete|clear`, `--session`), `state save|load`, `header`, `emulate` (`dark|light|print|screen|offline|phone|geo|tz|ua|reduced-motion|forced-colors|contrast|locale|permissions|reset`), `route` (mock/abort requests), `script`, `clock`, `auth`, `dialog`, `batch` (multi-step stdin over one connection), `test DIR` (run `*.test` files in parallel, below), `sessions` (list active sessions), `doctor` (check Chrome, sandbox and ffmpeg), `install` (download `chrome-headless-shell`), `help [CMD]` / `CMD --help`, `version`, `close` (`--all`)
 
 ### Checks that wait
 
@@ -207,8 +210,9 @@ Exit codes are the same with and without `--json`:
 `batch --json` prints one object for the whole batch: `result.text` is the combined output,
 and a failing line stops the batch with that line's error in `error.message`.
 
-Typed per-command results (elements for `see`, entries for `network`, file paths for
-screenshots) are follow-ups; the envelope, field names and exit codes above stay as they are.
+`see --json`, `tabs --json`, `network --json` and `console --json` also include structured fields
+alongside `result.text`: `items` (with `ref`, `kind`, `text`, `depth`) plus `url`/`title` for `see`,
+`tabs` for `tabs`, and `entries` for `network` and `console`.
 
 ## When you want it to repeat: test files
 
@@ -256,7 +260,7 @@ orlok test tests/cart.test                       # one file
 
 ## Install
 
-You need [`chrome-headless-shell`](https://googlechromelabs.github.io/chrome-for-testing/) or a current Google Chrome; set `ORLOK_CHROME` to choose which one Orlok drives.
+You need [`chrome-headless-shell`](https://googlechromelabs.github.io/chrome-for-testing/) or a current Chrome/Chromium/Brave/Edge; run `orlok install` to download `chrome-headless-shell` automatically, `orlok doctor` to check your setup, or set `ORLOK_CHROME`.
 
 Orlok is only for Chrome and Chromium-based browsers: it speaks the Chrome DevTools Protocol and does not support Firefox, Safari or WebKit. For those, use [Playwright](https://playwright.dev).
 
@@ -264,13 +268,25 @@ Orlok is only for Chrome and Chromium-based browsers: it speaks the Chrome DevTo
 
 ```sh
 brew install husseymarcos/tap/orlok
+orlok install   # optional: downloads chrome-headless-shell if no Chrome is installed
+orlok doctor
 ```
 
-Ready-made programs for Linux (x86_64) and
+Ready-made programs for Linux (`x86_64`, `arm64`) and
 macOS (Apple silicon) are also on the [releases page](https://github.com/husseymarcos/orlok/releases):
 
 ```sh
-curl -fsSL https://github.com/husseymarcos/orlok/releases/latest/download/orlok-linux-x86_64.tar.gz | tar -xz orlok   # or orlok-macos-arm64
+curl -fsSL https://github.com/husseymarcos/orlok/releases/latest/download/orlok-linux-x86_64.tar.gz | tar -xz orlok   # or orlok-linux-arm64, orlok-macos-arm64
+```
+
+### Wire it into your agent
+
+Copy [skills/orlok/SKILL.md](skills/orlok/SKILL.md) into your agent's skills directory, or add this to your `AGENTS.md` / `CLAUDE.md`:
+
+```markdown
+- Use `orlok` to inspect and verify web pages (`orlok open URL`, `orlok see --interactive`,
+  `orlok click e5`, `orlok see --changes`, `orlok console error`, `orlok network`, `orlok close`).
+- Run `orlok <cmd> --help` for flags and `orlok doctor` if Chrome fails to start.
 ```
 
 To build it yourself, install [Blood](https://blood-lang.org) 0.0.19+:

@@ -21,6 +21,9 @@ jobs:
           - name: linux-x86_64-google-chrome
             os: ubuntu-24.04
             chrome: google
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            chrome: none
           - name: macos-arm64
             os: macos-15
             chrome: mac-arm64
@@ -42,7 +45,7 @@ jobs:
           sh "$RUNNER_TEMP/install.sh" --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Install chrome-headless-shell
-        if: matrix.chrome != 'google'
+        if: matrix.chrome != 'google' && matrix.chrome != 'none'
         run: |
           name=chrome-headless-shell-${{ matrix.chrome }}
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/chrome.zip" "https://storage.googleapis.com/chrome-for-testing-public/$CHROME_VERSION/${{ matrix.chrome }}/$name.zip"
@@ -67,13 +70,21 @@ jobs:
       - name: Test without a browser
         run: ORLOK_CHROME= ./test.sh
       - name: Test with a browser
+        if: matrix.chrome != 'none'
         run: |
           blood test --tag browser --list
           ./test.sh --slowest 20
       - name: Build
         run: blood build orlok.main --release -o ./orlok
       - name: Try the built program
+        if: matrix.chrome != 'none'
         run: .github/smoke.sh ./orlok
+      - name: Smoke check CLI (no browser)
+        if: matrix.chrome == 'none'
+        run: |
+          ./orlok --version
+          ./orlok --help >/dev/null
+          ./orlok see --help >/dev/null
       - name: Pack
         run: tar -czf "orlok-${{ matrix.name }}.tar.gz" orlok LICENSE README.md
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

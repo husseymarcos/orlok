@@ -446,6 +446,8 @@ fn handle_client(mut c: Chrome, client: std.os.Fd, dim: str, dir: str, used: Opt
             c.notes = []
         } catch {
             Fail { msg } => {
+                for n in c.notes { std.sys.Stdio.eprintln(n) }
+                c.notes = []
                 std.sys.Stdio.eprintln("orlok: $msg")
                 code = 1u8
                 if msg.contains("closed the connection") { keep = false }

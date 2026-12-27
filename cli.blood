@@ -1,0 +1,274 @@
+namespace orlok
+
+const VERSION: str = "0.2.0"
+
+/// Short, high-signal help for a single command (used by `orlok help CMD` and `orlok CMD --help`).
+fn command_help(cmd: str) -> Option<str> {
+    if cmd == "open" {
+        return .Some("usage: orlok open URL [--size WxH|--phone|--device NAME] [--headed] [--profile DIR] [--share GROUP] [--name NAME] [--insecure] [--proxy URL] [--header K:V] [--shot FILE]\n\nOpen URL in the session's browser (starts Chrome on first call).\nExamples:\n  orlok open localhost:3000\n  orlok open localhost:3000 --name feat --share dev\n  orlok open example.com --profile ./login --headed")
+    }
+    if cmd == "see" {
+        return .Some("usage: orlok see [--interactive] [--find TEXT] [--in PART] [--changes] [--frame SEL] [--name NAME] [--json]\n\nList headings, alerts, fields, buttons, links, iframes and text on screen, each with a ref like e5.\nOptions:\n  --interactive   only controls, headings and alerts (skip body text and images)\n  --find TEXT     search the full page (beyond 200 items) and show matching lines with context\n  --in PART       scope output to one section, modal, table or container\n  --changes       show only what appeared or disappeared since the last see\n  --json          return structured JSON with url, title and items[]")
+    }
+    if cmd == "click" || cmd == "dblclick" || cmd == "rightclick" || cmd == "hover" {
+        return .Some("usage: orlok $cmd TEXT [--in PART] [--nth N] [--follow] [--frame SEL] [--shot FILE] [--name NAME]\n\nFind TEXT (plain text, e5 ref, role=..., label=..., testid=..., text=..., css=...) and $cmd it.\nUse --follow (click/dblclick) to switch to a tab opened by the click.")
+    }
+    if cmd == "type" {
+        return .Some("usage: orlok type FIELD TEXT [--append] [--in PART] [--nth N] [--frame SEL] [--name NAME]\n       orlok type TEXT [--name NAME]\n\nFill FIELD (by label, placeholder, ref or locator) with TEXT. Replaces existing text unless --append is set.\nWith one argument, types into whichever element currently has focus.")
+    }
+    if cmd == "expect" {
+        return .Some("usage: orlok expect TEXT visible|hidden|enabled|disabled|checked|unchecked [--not] [--timeout MS]\n       orlok expect TEXT text|value VALUE [--not] [--timeout MS]\n       orlok expect TEXT count N [--not] [--timeout MS]\n       orlok expect url|title PATTERN [--not] [--timeout MS]\n       orlok expect shot FILE.png [--diff OUT.png] [--full] [--scale N] [--el TEXT]\n\nRetry until the check passes or --timeout MS expires (default 10000). Exits 1 on failure.")
+    }
+    if cmd == "wait" {
+        return .Some("usage: orlok wait TEXT [--gone|--url] [--in PART] [--timeout MS]\n       orlok wait --response PATTERN [--timeout MS]\n\nWait until TEXT appears (or disappears with --gone), URL matches (--url), or a network request finishes (--response).")
+    }
+    if cmd == "route" {
+        return .Some("usage: orlok route [add PATTERN [OPTIONS]|remove PATTERN|clear]\n\nIntercept matching requests:\n  --abort               block matching requests\n  --status N            mock HTTP status code\n  --body TEXT           mock response body\n  --type MIME           mock Content-Type\n  --method METHOD       only match this HTTP method\n  --resp-header K:V     set response header (repeatable)\n  --delay MS            delay response by MS\n  --pass                let the real response run; modify with --replace OLD=NEW, --status, --type, --resp-header")
+    }
+    if cmd == "network" {
+        return .Some("usage: orlok network [N|clear|save FILE.har|replay FILE.har] [--json]\n\nList numbered requests, inspect request N's headers and bodies, clear the log, or save/replay HAR files.")
+    }
+    if cmd == "console" {
+        return .Some("usage: orlok console [error|warning|clear] [--json]\n\nPrint captured console messages (and failed request errors), filter by level, or clear the log.")
+    }
+    if cmd == "shot" {
+        return .Some("usage: orlok shot FILE.png [--full] [--scale 1..3] [--el TEXT] [--in PART] [--name NAME]\n\nSave a screenshot (.png or .jpg). --el captures one element; --full captures the full page.")
+    }
+    if cmd == "close" {
+        return .Some("usage: orlok close [--name NAME|--all]\n\nQuit the session's Chrome and delete its temporary cookies (after attach, only disconnects).\nUse --all to close every active session.")
+    }
+    if cmd == "sessions" {
+        return .Some("usage: orlok sessions [--json]\n\nList active Orlok browser sessions, their status (open, attached, shared) and current URL.")
+    }
+    if cmd == "doctor" {
+        return .Some("usage: orlok doctor [--json]\n\nCheck Chrome discovery, version, container sandbox status, ffmpeg (for video) and active sessions.")
+    }
+    if cmd == "install" {
+        return .Some("usage: orlok install\n\nDownload chrome-headless-shell into ~/.cache/orlok/chrome for zero-config headless browsing.")
+    }
+    if cmd == "test" {
+        return .Some("usage: orlok test DIR|FILE [--grep TEXT] [--shard I/N] [--workers N] [--retries N] [--out DIR] [--report FILE]\n\nRun *.test files in parallel, each in its own browser session, with JUnit XML and failure artifacts.")
+    }
+    if cmd == "batch" {
+        return .Some("usage: orlok batch [--name NAME] [--json] < commands.txt\n\nRun multiple Orlok commands from stdin over one persistent connection.")
+    }
+    if cmd == "tabs" || cmd == "tab" {
+        return .Some("usage: orlok tabs [--json]\n       orlok tab N|new [URL]|close [N]\n\nList open tabs, switch to tab N, open a new tab, or close a tab.")
+    }
+    if cmd == "cookies" {
+        return .Some("usage: orlok cookies [clear] [--domain NAME]\n       orlok cookies get|delete NAME [--domain NAME]\n       orlok cookies set NAME VALUE [URL|DOMAIN] [--http-only] [--secure] [--same-site Strict|Lax|None] [--expires SEC]")
+    }
+    if cmd == "storage" {
+        return .Some("usage: orlok storage [clear] [--session]\n       orlok storage get|delete KEY [--session]\n       orlok storage set KEY VALUE [--session]")
+    }
+    if cmd == "emulate" {
+        return .Some("usage: orlok emulate MODE [VAL]\n\nModes: dark|light|print|screen|offline|online|phone|geo|tz|ua|reduced-motion|forced-colors|contrast|locale|permissions|reset")
+    }
+    if cmd == "trace" || cmd == "video" {
+        return .Some("usage: orlok $cmd start\n       orlok $cmd stop FILE\n\nRecord a session trace (HTML) or video (WebM / animated PNG).")
+    }
+    if cmd == "attach" {
+        return .Some("usage: orlok attach PORT [--name NAME]\n\nConnect to an already-running Chrome started with --remote-debugging-port=PORT.")
+    }
+    if cmd == "record" {
+        return .Some("usage: orlok record [URL] [--headed]\n       orlok record stop\n\nRecord clicks, typing, selects, checkboxes, drags and key presses as batch-ready Orlok commands.")
+    }
+    if cmd == "locator" {
+        return .Some("usage: orlok locator TEXT [--in PART] [--nth N]\n       orlok locator clear\n\nPrint the most durable locator for TEXT and outline it on the page.")
+    }
+    if cmd == "state" {
+        return .Some("usage: orlok state save|load FILE.json\n\nSave or restore cookies and localStorage across all visited sites (Playwright storageState format).")
+    }
+    if cmd == "frame" {
+        return .Some("usage: orlok frame SEL|top\n\nSwitch into an iframe (css=..., index, or name) or return to the top document.")
+    }
+    if cmd == "select" || cmd == "check" || cmd == "uncheck" || cmd == "upload" || cmd == "drag" || cmd == "drop" || cmd == "press" || cmd == "scroll" || cmd == "eval" || cmd == "text" || cmd == "html" || cmd == "url" || cmd == "title" || cmd == "pdf" || cmd == "downloads" || cmd == "back" || cmd == "forward" || cmd == "reload" || cmd == "resize" || cmd == "header" || cmd == "script" || cmd == "clock" || cmd == "auth" || cmd == "dialog" || cmd == "keydown" || cmd == "keyup" || cmd == "mousemove" || cmd == "mousedown" || cmd == "mouseup" || cmd == "mousewheel" {
+        return .Some("usage: orlok $cmd ... (run `orlok --help` for full command list)")
+    }
+    .None
+}
+
+fn cache_root() -> str needs { std.sys.Env } fails { Fail } {
+    let .Some(h) = std.sys.home_dir() else { fail Fail { msg: "HOME is not set" } }
+    "$h/.cache/orlok"
+}
+
+/// Whether `name` is an internal cache directory rather than a user session.
+fn is_internal_dir(name: str) -> bool {
+    name == "chrome" || name.starts_with("share-") || name.starts_with(".")
+}
+
+/// Checks if a session directory has a live browser or attached Chrome.
+fn session_state(dir: str) -> str needs { World } {
+    if borrowed(dir) is .Some(b) {
+        let p = b.0
+        if answers(.Some(b)) { return "attached:$p" }
+        return ""
+    }
+    if joined(dir) is .Some(g) {
+        if answers(own_door(dir)) { return "shared:$g" }
+        return ""
+    }
+    if answers(own_door(dir)) || running(pid_of(dir)) { return "open" }
+    ""
+}
+
+fn session_url(dir: str) -> str needs { World } {
+    let had = open_tab(dir)
+    if had.len() != 2 { return "" }
+    let .Some(d) = door(dir) else { return "" }
+    let tabs = try { ask_http(d.0, "/json/list")? } catch { Fail { .. } => return "" }
+    let i = 0u64
+    while at_index(tabs, i) is .Some(t) {
+        i = i + 1
+        if text_of(t, "id") == had[0] { return text_of(t, "url") }
+    }
+    ""
+}
+
+fn handle_sessions() needs { World } fails { Fail } {
+    let root = cache_root()?
+    let entries = try { std.sys.Fs.list(root)? } catch { std.sys.IoError { .. } => [] }
+    let found = 0u64
+    for e in entries {
+        if is_internal_dir(e.name) { continue }
+        let dir = "$root/${e.name}"
+        let st = session_state(dir)
+        if st.is_empty() { continue }
+        let u = session_url(dir)
+        if u.is_empty() { say("${e.name}  $st") } else { say("${e.name}  $st  $u") }
+        found = found + 1
+    }
+    if found == 0 { say("(no active sessions)") }
+}
+
+fn handle_close_all() needs { World } fails { Fail } {
+    let root = cache_root()?
+    let entries = try { std.sys.Fs.list(root)? } catch { std.sys.IoError { .. } => [] }
+    let closed = 0u64
+    for e in entries {
+        if is_internal_dir(e.name) { continue }
+        let dir = "$root/${e.name}"
+        if !session_state(dir).is_empty() {
+            let _ = try shut(dir, false)
+            closed = closed + 1
+        }
+    }
+    say(if closed == 0 { "no active sessions" } else if closed == 1 { "closed 1 session" } else { "closed $closed sessions" })
+}
+
+fn run_version_line(bin: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.Command { args: ["--version"], ..std.sys.command(bin) }
+    let got = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => return "" }
+    let out = got.stdout.trim()
+    if !out.is_empty() { return out.lines()[0].clone() }
+    let err = got.stderr.trim()
+    if !err.is_empty() { return err.lines()[0].clone() }
+    ""
+}
+
+fn in_container() -> bool needs { std.sys.Fs } {
+    if there("/.dockerenv") || there("/run/.containerenv") { return true }
+    let cg = try { std.sys.Fs.read_text("/proc/1/cgroup")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    cg.contains("docker") || cg.contains("kubepods") || cg.contains("containerd")
+}
+
+fn handle_doctor() -> u8 needs { World } fails { Fail } {
+    say("orlok: $VERSION")
+    let ok = true
+    match try find_browser() {
+        .Ok(bin) => {
+            let ver = run_version_line(bin)
+            if ver.is_empty() { say("chrome: ok ($bin)") } else { say("chrome: ok ($bin, $ver)") }
+        }
+        .Err(_) => {
+            say("chrome: missing (run: orlok install, or set ORLOK_CHROME)")
+            ok = false
+        }
+    }
+    if in_container() {
+        if std.sys.Env.var("ORLOK_NO_SANDBOX") is .Some(_) {
+            say("sandbox: container detected, ORLOK_NO_SANDBOX is set")
+        } else {
+            say("sandbox: container detected; set ORLOK_NO_SANDBOX=1 if Chrome fails to start")
+        }
+    } else {
+        say("sandbox: ok")
+    }
+    match find_ffmpeg() {
+        .Some(ff) => say("ffmpeg: ok ($ff)"),
+        .None => say("ffmpeg: not found (optional; needed for WebM video recording)"),
+    }
+    let root = cache_root()?
+    let entries = try { std.sys.Fs.list(root)? } catch { std.sys.IoError { .. } => [] }
+    let active = 0u64
+    for e in entries {
+        if !is_internal_dir(e.name) && !session_state("$root/${e.name}").is_empty() { active = active + 1 }
+    }
+    say("sessions: $active active")
+    if ok { 0u8 } else { 1u8 }
+}
+
+fn find_in_path(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let path = std.sys.Env.var("PATH") ?? ""
+    for dir in path.split(":") {
+        if !dir.is_empty() && there("$dir/$name") { return .Some("$dir/$name") }
+    }
+    .None
+}
+
+fn cft_platform() -> str needs { std.sys.Process } fails { Fail } {
+    let arch = try {
+        let got = std.sys.Process.run_status(std.sys.Command { args: ["-m"], ..std.sys.command("uname") })?
+        got.stdout.trim().clone()
+    } catch { std.sys.IoError { .. } => "" }
+    if std.os.target() is .MacOs {
+        return if arch == "arm64" { "mac-arm64" } else { "mac-x64" }
+    }
+    if arch == "x86_64" || arch == "amd64" { return "linux64" }
+    fail Fail { msg: "Google Chrome for Testing has no prebuilt chrome-headless-shell for linux/$arch; install system chromium (e.g. apt install chromium) and set ORLOK_CHROME" }
+}
+
+/// Downloads chrome-headless-shell into ~/.cache/orlok/chrome/ using curl and unzip.
+fn handle_install() needs { World } fails { Fail } {
+    let .Some(curl) = find_in_path("curl") else { fail Fail { msg: "curl is required for orlok install" } }
+    let .Some(unzip) = find_in_path("unzip") else { fail Fail { msg: "unzip is required for orlok install" } }
+    let plat = cft_platform()?
+    let meta_cmd = std.sys.Command {
+        args: ["-fsSL", "--retry", "3", "https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json"],
+        ..std.sys.command(curl)
+    }
+    let meta = try { std.sys.Process.run_status(meta_cmd)? } catch { std.sys.IoError { .. } => fail Fail { msg: "failed to fetch Chrome for Testing metadata" } }
+    let doc = try { std.json.decode_value_bytes(std.bytes.of_str(meta.stdout), 50)? } catch { std.json.Bad { .. } => fail Fail { msg: "could not parse Chrome for Testing metadata" } }
+    let stable = dig(doc, "channels.Stable")
+    let ver = text_of(stable, "version")
+    let list = dig(stable, "downloads.chrome-headless-shell")
+    let dl_url = ""
+    let i = 0u64
+    while at_index(list, i) is .Some(item) {
+        i = i + 1
+        if text_of(item, "platform") == plat {
+            dl_url = text_of(item, "url")
+            break
+        }
+    }
+    if dl_url.is_empty() { fail Fail { msg: "no chrome-headless-shell download found for $plat" } }
+    let root = cache_root()?
+    let dest = "$root/chrome"
+    let zip = "$dest/chrome-headless-shell.zip"
+    try {
+        std.sys.Fs.make_dir_all(dest)?
+    } catch { std.sys.IoError { .. } => fail Fail { msg: "could not create $dest" } }
+    let dl_cmd = std.sys.Command { args: ["-fsSL", "--retry", "3", "-o", zip.clone(), dl_url.clone()], ..std.sys.command(curl) }
+    let dl_out = try { std.sys.Process.run_status(dl_cmd)? } catch { std.sys.IoError { .. } => fail Fail { msg: "failed to download $dl_url" } }
+    let dl_ok = match dl_out.status { std.sys.Exit.Code { code } => code == 0u8, _ => false }
+    if !dl_ok { fail Fail { msg: "download failed for $dl_url" } }
+    let unz_cmd = std.sys.Command { args: ["-q", "-o", zip.clone(), "-d", dest.clone()], ..std.sys.command(unzip) }
+    let unz_out = try { std.sys.Process.run_status(unz_cmd)? } catch { std.sys.IoError { .. } => fail Fail { msg: "failed to unzip $zip" } }
+    let _ = try std.sys.Fs.remove(zip)
+    let unz_ok = match unz_out.status { std.sys.Exit.Code { code } => code == 0u8, _ => false }
+    if !unz_ok { fail Fail { msg: "unzip failed for $zip" } }
+    let bin = "$dest/chrome-headless-shell-$plat/chrome-headless-shell"
+    if !there(bin) { fail Fail { msg: "installed archive did not contain $bin" } }
+    say("installed chrome-headless-shell $ver at $bin")
+}

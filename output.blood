@@ -55,6 +55,108 @@ fn split_error(err: str) -> (str, Vec<str>) {
     (lines[at][7..lines[at].len()].clone(), move notes)
 }
 
+/// Parses a single `see` line (e.g. `  e5 [button] Pay`) into a JSON object, or "" if not a ref line.
+fn see_item_json(line: str) -> str {
+    let i = 0u64
+    while i < line.len() && line.byte(i) == 32u8 { i = i + 1 }
+    let depth = i / 2
+    let rest = line[i..line.len()]
+    if rest.len() < 3 || rest.byte(0) != 101u8 { return "" }
+    let sp = 1u64
+    while sp < rest.len() && rest.byte(sp) >= 48u8 && rest.byte(sp) <= 57u8 { sp = sp + 1 }
+    if sp == 1 || sp >= rest.len() || rest.byte(sp) != 32u8 { return "" }
+    let r = rest[0..sp]
+    let body = rest[sp + 1..rest.len()]
+    let kind = "text"
+    let label = body.clone()
+    if body.starts_with("#") {
+        kind = "heading"
+        let k = 0u64
+        while k < body.len() && body.byte(k) == 35u8 { k = k + 1 }
+        if k < body.len() && body.byte(k) == 32u8 { label = body[k + 1..body.len()].clone() }
+    } else if body.starts_with("! ") {
+        kind = "alert"
+        label = body[2..body.len()].clone()
+    } else if body.starts_with("[") {
+        let close = find_byte(body, 93u8)
+        if close > 1 {
+            let cu = close.to_u64()
+            kind = body[1..cu].clone()
+            let after = cu + 1
+            if after < body.len() && body.byte(after) == 32u8 { after = after + 1 }
+            label = body[after..body.len()].clone()
+        }
+    }
+    "{\"ref\":${quote(r)},\"kind\":${quote(kind)},\"text\":${quote(label)},\"depth\":$depth}"
+}
+
+/// Typed structured JSON fields appended inside `result` for key read commands.
+fn extra_result_json(command: str, text: str) -> str {
+    if command == "see" {
+        let lines = text.lines()
+        if lines.is_empty() { return "" }
+        let start = 0u64
+        let url_field = ""
+        let title_field = ""
+        if lines.len() >= 2 && see_item_json(lines[0]).is_empty() && !lines[0].starts_with("(") && !lines[0].starts_with("+ ") && !lines[0].starts_with("- ") && !lines[0].starts_with("url: ") && !lines[0].starts_with("title: ") {
+            url_field = ",\"url\":${quote(lines[0])}"
+            title_field = ",\"title\":${quote(lines[1])}"
+            start = 2
+        }
+        let items: Vec<str> = []
+        for idx in start..lines.len() {
+            let ln = lines[idx]
+            let item = see_item_json(if ln.starts_with("+ ") { ln[2..ln.len()].clone() } else { ln.clone() })
+            if !item.is_empty() { items.push(move item) }
+        }
+        return "$url_field$title_field,\"items\":[${std.text.join(items, ",")}]"
+    }
+    if command == "tabs" {
+        let items: Vec<str> = []
+        for ln in text.lines() {
+            if ln.is_empty() || ln.starts_with("(") { continue }
+            let active = ln.starts_with("*")
+            let body = if active || ln.starts_with(" ") { ln[1..ln.len()].trim().clone() } else { ln.trim().clone() }
+            let sp = find_byte(body, 32u8)
+            if sp <= 0 { continue }
+            let idx = std.num.parse_u64(body[0..sp.to_u64()]) ?? 0
+            if idx == 0 { continue }
+            let rest = body[sp.to_u64()..body.len()].trim()
+            let parts = rest.split("  ")
+            let url = parts[0]
+            let title = if parts.len() > 1 { parts[1] } else { "" }
+            items.push("{\"index\":$idx,\"active\":$active,\"url\":${quote(url)},\"title\":${quote(title)}}")
+        }
+        return ",\"tabs\":[${std.text.join(items, ",")}]"
+    }
+    if command == "network" {
+        let items: Vec<str> = []
+        for ln in text.lines() {
+            let parts = ln.split(" ")
+            if parts.len() < 4 { continue }
+            let idx = std.num.parse_u64(parts[0]) ?? 0
+            if idx == 0 { continue }
+            let url = std.text.join(parts[3..parts.len()].to_vec(), " ")
+            items.push("{\"index\":$idx,\"method\":${quote(parts[1])},\"status\":${quote(parts[2])},\"url\":${quote(url)}}")
+        }
+        if !items.is_empty() { return ",\"entries\":[${std.text.join(items, ",")}]" }
+        return ""
+    }
+    if command == "console" {
+        let items: Vec<str> = []
+        for ln in text.lines() {
+            if ln.is_empty() || ln.starts_with("(") || ln == "cleared console log" { continue }
+            let sp = find_byte(ln, 32u8)
+            let level = if sp > 0 { ln[0..sp.to_u64()].clone() } else { "log" }
+            let msg = if sp > 0 { ln[sp.to_u64() + 1..ln.len()].clone() } else { ln.clone() }
+            items.push("{\"level\":${quote(level)},\"text\":${quote(msg)}}")
+        }
+        if !items.is_empty() { return ",\"entries\":[${std.text.join(items, ",")}]" }
+        return ""
+    }
+    ""
+}
+
 /// The one JSON object every `--json` run prints. `text` is what the command printed
 /// (on failure, only what it printed before failing); `message` is its usual error
 /// wording without the `orlok: ` prefix; `notes` are the other stderr lines.
@@ -65,7 +167,10 @@ fn envelope(ok: bool, command: str, code: u64, text: str, message: str, notes: V
         for n in notes { quoted.push(quote(n)) }
         list = "[${std.text.join(quoted, ",")}]"
     }
-    if ok { return "{\"ok\":true,\"command\":${quote(command)},\"exit\":$code,\"result\":{\"text\":${quote(text)}},\"notes\":$list}" }
+    if ok {
+        let extra = extra_result_json(command, text)
+        return "{\"ok\":true,\"command\":${quote(command)},\"exit\":$code,\"result\":{\"text\":${quote(text)}$extra},\"notes\":$list}"
+    }
     let partial = if text.is_empty() { "" } else { ",\"text\":${quote(text)}" }
     "{\"ok\":false,\"command\":${quote(command)},\"exit\":$code,\"error\":{\"message\":${quote(message)}$partial},\"notes\":$list}"
 }
@@ -104,12 +209,36 @@ fn main_json(raw: Vec<str>) -> u8 needs { World } {
         if !feed.is_empty() { feed_captured(feed.view_of()) }
         try {
             let ask = parse(raw)?
-            command = if ask.words.is_empty() { "" } else { ask.words[0].clone() }
-            if !valid_arity(command, ask.words.len()) {
-                code = 2
-                failure = USAGE
+            if ask.version || (ask.words.len() == 1 && ask.words[0] == "version") {
+                command = "version"
+                say("orlok $VERSION")
+                code = 0
+            } else if ask.help || (!ask.words.is_empty() && ask.words[0] == "help") {
+                command = "help"
+                let target = if ask.help && !ask.words.is_empty() && ask.words[0] != "help" {
+                    ask.words[0].clone()
+                } else if !ask.words.is_empty() && ask.words[0] == "help" && ask.words.len() >= 2 {
+                    ask.words[1].clone()
+                } else {
+                    ""
+                }
+                if target.is_empty() {
+                    say(USAGE)
+                    code = 0
+                } else {
+                    match command_help(target) {
+                        .Some(h) => { say(h); code = 0 }
+                        .None => { code = 2; failure = "unknown command $target" }
+                    }
+                }
             } else {
-                code = run(ask, raw)?.to_u64()
+                command = if ask.words.is_empty() { "" } else { ask.words[0].clone() }
+                if !valid_arity(command, ask.words.len()) {
+                    code = 2
+                    failure = USAGE
+                } else {
+                    code = run(ask, raw)?.to_u64()
+                }
             }
         } catch {
             Fail { msg } => {

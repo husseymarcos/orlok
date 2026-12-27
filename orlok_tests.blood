@@ -1945,7 +1945,8 @@ test "browser: elements are found by role, label, placeholder, test id, exact te
             (["text", "role=heading", "--in", "Order summary"], ""),
             (["click", "Pay", "--in", "Order summary", "--frame", "f"], "frame"),
             (["click", "testid=pay", "--frame", "f"], "frame"),
-            (["see", "--in", "Cart"], "--in works with"),
+            (["see", "--in", "Cart"], ""),
+            (["url", "--in", "Cart"], "--in works with"),
         ]
         let asked: Vec<Vec<str>> = []
         for t in cases { asked.push(t.0.clone()) }
@@ -2831,3 +2832,150 @@ test "junit reports totals and escapes failure text" {
     assert read_result("nothing here").attempts == 0
 }
 
+
+test "help, version, and agent flags parse cleanly" {
+    let a = parse(["--version"])?
+    assert a.version
+    let b = parse(["-V"])?
+    assert b.version
+    let c = parse(["see", "--help"])?
+    assert c.help && c.words == ["see"]
+    let d = parse(["-h"])?
+    assert d.help
+    let e = parse(["see", "--interactive", "--changes", "--in", "Cart"])?
+    assert e.interactive && e.changes && e.part == "Cart"
+    let f = parse(["close", "--all"])?
+    assert f.all
+    assert command_help("see") is .Some(_)
+    assert command_help("doctor") is .Some(_)
+    assert command_help("install") is .Some(_)
+    assert command_help("sessions") is .Some(_)
+    assert command_help("nonexistent_cmd") is .None
+    assert (try parse(["click", "Go", "--interactive"])).is_err()
+    assert (try parse(["open", "example.com", "--all"])).is_err()
+}
+
+test "typed json includes structured items, tabs, network, and console entries" {
+    let see_env = envelope(true, "see", 0, "https://app.test\nShop\ne1 # Cart\ne2 [button] Pay\n  e3 [field] Email = a@b.c", "", [])
+    let sv = std.json.decode_value_bytes(std.bytes.of_str(see_env), 50)?
+    assert text_of(sv, "result.url") == "https://app.test"
+    assert text_of(sv, "result.title") == "Shop"
+    let items = dig(sv, "result.items")
+    assert text_of(at_index(items, 0).unwrap_or(std.json.Value.Null), "ref") == "e1"
+    assert text_of(at_index(items, 0).unwrap_or(std.json.Value.Null), "kind") == "heading"
+    assert text_of(at_index(items, 1).unwrap_or(std.json.Value.Null), "kind") == "button"
+    assert text_of(at_index(items, 2).unwrap_or(std.json.Value.Null), "kind") == "field"
+
+    let net_env = envelope(true, "network", 0, "1 GET 200 https://app.test/api\n2 POST 500 https://app.test/pay", "", [])
+    let nv = std.json.decode_value_bytes(std.bytes.of_str(net_env), 50)?
+    let nentries = dig(nv, "result.entries")
+    assert text_of(at_index(nentries, 1).unwrap_or(std.json.Value.Null), "method") == "POST"
+    assert text_of(at_index(nentries, 1).unwrap_or(std.json.Value.Null), "status") == "500"
+
+    let tab_env = envelope(true, "tabs", 0, "* 1  https://app.test  Shop\n  2  https://app.test/2  Two", "", [])
+    let tv = std.json.decode_value_bytes(std.bytes.of_str(tab_env), 50)?
+    let tabs = dig(tv, "result.tabs")
+    assert text_of(at_index(tabs, 0).unwrap_or(std.json.Value.Null), "url") == "https://app.test"
+    assert text_of(at_index(tabs, 1).unwrap_or(std.json.Value.Null), "title") == "Two"
+}
+
+fn spa_walk(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
+    let items = ""
+    for i in 1..225 {
+        items = "$items<p>Filler item $i</p>"
+    }
+    let page = "<!doctype html><title>SPA</title><body><nav><a href=#1 aria-current=page>Home</a><button role=tab aria-selected=true>Overview</button><button role=tab aria-selected=false>Settings</button></nav><section aria-label=Billing><h2>Billing</h2><input aria-label=Card required aria-invalid=true><button id=drop aria-expanded=false onclick='this.setAttribute(\"aria-expanded\",\"true\");document.getElementById(\"toast\").style.display=\"block\"'>Options</button><div id=toast role=alert style=display:none>Saved!</div><button role=switch aria-checked=true>Auto-renew</button><button id=icon1 onclick='window.__clicked=(window.__clicked||\"\")+\"icon1,\"'><svg width=16 height=16><title>Close</title><path d=\"M0 0\"/></svg></button><button id=icon2 onclick='window.__clicked=(window.__clicked||\"\")+\"icon2,\"'><svg width=16 height=16><path d=\"M0 0\"/></svg></button></section>$items<button id=bottom onclick='window.__clicked=(window.__clicked||\"\")+\"bottom,\"'>Final Checkout</button></body>"
+    if !write_fast("$dir/spa.html", page) { fail Fail { msg: "could not write spa.html" } }
+    let _ = open_new(mut c, "$dir/spa.html", "1280x800", [], dir, "")?
+    let out1 = ""
+    provide { std.sys.Stdio.Capture } {
+        // 1. --interactive skips the 224 filler paragraphs and shows ARIA states + icon buttons
+        act_attached(mut c, parse(["see", "--interactive"])?, "1280x800", dir)?
+        let (o, _) = captured()
+        out1 = move o
+    }
+    let icon2_ref = ""
+    for ln in out1.lines() {
+        let t = ln.trim()
+        if t.contains("[button] icon2") { icon2_ref = t.split(" ")[0].clone() }
+    }
+    if !icon2_ref.is_empty() { act_attached(mut c, parse(["click", icon2_ref])?, "1280x800", dir)? }
+    let out2 = ""
+    provide { std.sys.Stdio.Capture } {
+        // 2. --in scopes see to Billing
+        act_attached(mut c, parse(["see", "--in", "Billing"])?, "1280x800", dir)?
+        // 3. --find finds Final Checkout even past 200 items and assigns a clickable ref
+        act_attached(mut c, parse(["see", "--find", "Final Checkout"])?, "1280x800", dir)?
+        let (o, _) = captured()
+        out2 = move o
+    }
+    let bottom_ref = ""
+    for ln in out2.lines() {
+        let t = ln.trim()
+        if t.contains("[button] Final Checkout") { bottom_ref = t.split(" ")[0].clone() }
+    }
+    if !bottom_ref.is_empty() { act_attached(mut c, parse(["click", bottom_ref])?, "1280x800", dir)? }
+    let out = "$out1\n$out2"
+    // Trigger dropdown + toast, then check `see --changes`
+    let changes_out = ""
+    provide { std.sys.Stdio.Capture } {
+        act_attached(mut c, parse(["see", "--interactive"])?, "1280x800", dir)?
+        act_attached(mut c, parse(["click", "Options"])?, "1280x800", dir)?
+        let _ = captured()
+    }
+    provide { std.sys.Stdio.Capture } {
+        act_attached(mut c, parse(["see", "--interactive", "--changes"])?, "1280x800", dir)?
+        let (o2, _) = captured()
+        changes_out = move o2
+    }
+    // Verify nearby note on missing element
+    let miss_note = ""
+    let _ = try act_attached(mut c, parse(["click", "NoSuchButton"])?, "1280x800", dir)
+    for n in std.mem.replace(mut c.notes, []) {
+        if n.starts_with("nearby:") { miss_note = move n }
+    }
+    let clicked = c.eval("window.__clicked || ''")?.as_str() ?? ""
+    "$out\n---CHANGES---\n$changes_out\n---CLICKED---\n$clicked\n---NOTE---\n$miss_note"
+}
+
+@tag("browser")
+test "browser: see handles large SPAs, --interactive, --in, --find past 200, --changes, icon buttons, and ARIA states" {
+    provide { std.sys.Host } {
+        let bin = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let dir = "$root/spa"
+        let got = try {
+            let c = start(bin, dir)?
+            defer Chrome.hang_up(move c)
+            let res = try spa_walk(mut c, dir)
+            let _ = try c.call("Browser.close", "{}")
+            res?
+        }
+        for _ in 0..100 {
+            if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
+            std.sys.Clock.sleep(std.time.millis(30))
+        }
+        std.r#test.TempDir.close(move tmp)?
+        let all = got?
+        for want in [
+            "(current)",
+            "(selected)",
+            "(collapsed)",
+            "(required)",
+            "(invalid)",
+            "[check] Auto-renew = on",
+            "[button] Close",
+            "[button] icon2",
+            "[button] Final Checkout",
+            "+ ",
+            "(expanded)",
+            "! Saved!",
+            "icon2,bottom,",
+            "nearby:",
+        ] {
+            std.r#test.assert_msg(all.contains(want), "missing $want in:\n$all")
+        }
+        std.r#test.assert_msg(!all.contains("Filler item 1\n"), "interactive see should skip filler text:\n$all")
+    }
+}
