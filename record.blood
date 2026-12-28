@@ -326,7 +326,7 @@ fn encode_webm(ffmpeg: str, dir: str, frames: Vec<VideoFrame>, file: str) -> u64
         let r = frame_delay(frames, i) / 100
         reps.push(if r == 0 { 1 } else { r })
     }
-    let args: Vec<str> = ["-y", "-hide_banner", "-loglevel", "error", "-framerate", "10", "-f", "image2pipe", "-codec:v", "mjpeg", "-i", "pipe:0", "-vf", "scale='iw-mod(iw\\,2)':'ih-mod(ih\\,2)'", "-c:v", "libvpx-vp9", "-pix_fmt", "yuv420p", "-b:v", "1M", file.clone()]
+    let args: Vec<str> = ["-y", "-hide_banner", "-loglevel", "error", "-framerate", "10", "-f", "image2pipe", "-codec:v", "mjpeg", "-i", "pipe:0", "-vf", "scale='iw-mod(iw\\,2)':'ih-mod(ih\\,2)'", "-c:v", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "8", "-row-mt", "1", "-tile-columns", "2", "-threads", "0", "-pix_fmt", "yuv420p", "-crf", "33", "-b:v", "0", file.clone()]
     let _ = pipe_frames(ffmpeg, dir, frames.clone(), reps, args)?
     file_len(file)
 }

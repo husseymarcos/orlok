@@ -194,6 +194,124 @@ test "png files from other encoders decode, and ours round trip" {
     assert wide == 1
 }
 
+test "adler32 defers the modulo past 5552 bytes and still matches" {
+    assert adler32([]) == (1u64, 0u64)
+    assert adler32(std.bytes.of_str("Wikipedia")) == (920u64, 4582u64)
+    let data: Vec<u8> = Vec.with_capacity<u8>(20000)
+    let i = 0u64
+    while i < 20000 {
+        data.push(((((i * 1103515245 + 12345) >> 16) & 255u64).to_u8()))
+        i = i + 1
+    }
+    let ra = 1u64
+    let rb = 0u64
+    let j = 0u64
+    while j < data.len() {
+        ra = (ra + data[j].to_u64()) % 65521
+        rb = (rb + ra) % 65521
+        j = j + 1
+    }
+    assert adler32(data.view_of()) == (ra, rb)
+    let maxed: Vec<u8> = Vec.filled(11104u64, 255u8)
+    let ma = 1u64
+    let mb = 0u64
+    let k = 0u64
+    while k < maxed.len() {
+        ma = (ma + maxed[k].to_u64()) % 65521
+        mb = (mb + ma) % 65521
+        k = k + 1
+    }
+    assert adler32(maxed.view_of()) == (ma, mb)
+}
+
+test "our png encoder round trips solid, diff, gradient, noisy and repeated-row images" {
+    let solid = std.bytes.Bytes.with_capacity(64u64 * 48 * 4)
+    for _y in 0..48u64 {
+        for _x in 0..64u64 {
+            solid.push_bytes([12u8, 34u8, 56u8, 255u8])
+        }
+    }
+    let solid_img = std.bytes.Bytes.into_vec(move solid)
+    let enc_solid = png_encode(64, 48, solid_img.view_of())
+    let .Some(back_solid) = png_decode(enc_solid.view_of()) else { fail Fail { msg: "solid png did not decode" } }
+    assert back_solid.w == 64 && back_solid.h == 48 && back_solid.rgba == solid_img
+    assert enc_solid.len() < 1000
+    let diff = std.bytes.Bytes.with_capacity(640u64 * 400 * 4)
+    for y in 0..400u64 {
+        for x in 0..640u64 {
+            if x >= 100 && x < 200 && y < 50 {
+                diff.push_bytes([255u8, 0u8, 0u8, 255u8])
+            } else {
+                diff.push_bytes([40u8, 40u8, 40u8, 255u8])
+            }
+        }
+    }
+    let diff_img = std.bytes.Bytes.into_vec(move diff)
+    let enc_diff = png_encode(640, 400, diff_img.view_of())
+    let .Some(back_diff) = png_decode(enc_diff.view_of()) else { fail Fail { msg: "diff png did not decode" } }
+    assert back_diff.w == 640 && back_diff.h == 400 && back_diff.rgba == diff_img
+    assert enc_diff.len() * 50 < diff_img.len()
+    let grad = std.bytes.Bytes.with_capacity(37u64 * 23 * 4)
+    for y in 0..23u64 {
+        for x in 0..37u64 {
+            grad.push_byte(((x * 7 + y * 3) & 255u64).to_u8())
+            grad.push_byte(((x * 3 + y * 11) & 255u64).to_u8())
+            grad.push_byte(((x + y) & 255u64).to_u8())
+            grad.push_byte(255u8)
+        }
+    }
+    let grad_img = std.bytes.Bytes.into_vec(move grad)
+    let .Some(back_grad) = png_decode(png_encode(37, 23, grad_img.view_of()).view_of()) else { fail Fail { msg: "gradient png did not decode" } }
+    assert back_grad.w == 37 && back_grad.h == 23 && back_grad.rgba == grad_img
+    let noisy = std.bytes.Bytes.with_capacity(41u64 * 17 * 4)
+    let seed = 42u64
+    let n = 0u64
+    while n < 41u64 * 17 * 4 {
+        seed = (seed * 1103515245 + 12345) % 2147483648
+        noisy.push_byte(((seed >> 16) & 255u64).to_u8())
+        n = n + 1
+    }
+    let noisy_img = std.bytes.Bytes.into_vec(move noisy)
+    let .Some(back_noisy) = png_decode(png_encode(41, 17, noisy_img.view_of()).view_of()) else { fail Fail { msg: "noisy png did not decode" } }
+    assert back_noisy.w == 41 && back_noisy.h == 17 && back_noisy.rgba == noisy_img
+    let rows = std.bytes.Bytes.with_capacity(16u64 * 16 * 4)
+    for _y in 0..16u64 {
+        for x in 0..16u64 {
+            rows.push_byte(((x * 16) & 255u64).to_u8())
+            rows.push_byte(0u8)
+            rows.push_byte(((255 - x * 16) & 255u64).to_u8())
+            rows.push_byte(255u8)
+        }
+    }
+    let rows_img = std.bytes.Bytes.into_vec(move rows)
+    let enc_rows = png_encode(16, 16, rows_img.view_of())
+    let .Some(back_rows) = png_decode(enc_rows.view_of()) else { fail Fail { msg: "repeated-row png did not decode" } }
+    assert back_rows.w == 16 && back_rows.h == 16 && back_rows.rgba == rows_img
+    assert enc_rows.len() < 400
+    let one: Vec<u8> = [200u8, 10u8, 10u8, 255u8]
+    let .Some(back_one) = png_decode(png_encode(1, 1, one.view_of()).view_of()) else { fail Fail { msg: "1x1 png did not decode" } }
+    assert back_one.w == 1 && back_one.h == 1 && back_one.rgba == one
+}
+
+test "png_diff_count matches png_difference without building the diff" {
+    let base: Vec<u8> = [10u8, 20u8, 30u8, 255u8, 1u8, 2u8, 3u8, 255u8]
+    let shot: Vec<u8> = [10u8, 20u8, 30u8, 255u8, 9u8, 2u8, 3u8, 255u8]
+    assert png_diff_count(2, 1, base.view_of(), 2, 1, shot.view_of()) == png_difference(2, 1, base.view_of(), 2, 1, shot.view_of()).0
+    assert png_diff_count(2, 1, base.view_of(), 2, 1, shot.view_of()) == 1
+    assert png_diff_count(2, 1, base.view_of(), 2, 1, base.view_of()) == 0
+    let tiny: Vec<u8> = [0u8, 0u8, 0u8, 255u8]
+    let big: Vec<u8> = [0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8, 0u8, 0u8, 0u8, 255u8]
+    assert png_diff_count(1, 1, tiny.view_of(), 2, 2, big.view_of()) == png_difference(1, 1, tiny.view_of(), 2, 2, big.view_of()).0
+    assert png_diff_count(1, 1, tiny.view_of(), 2, 2, big.view_of()) == 3
+    assert png_diff_count(2, 2, big.view_of(), 1, 1, tiny.view_of()) == png_difference(2, 2, big.view_of(), 1, 1, tiny.view_of()).0
+    assert png_diff_count(2, 2, big.view_of(), 1, 1, tiny.view_of()) == 0
+    let wide_base: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8]
+    let wide_shot: Vec<u8> = [1u8, 2u8, 3u8, 4u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8]
+    assert png_diff_count(3, 1, wide_base.view_of(), 3, 1, wide_shot.view_of()) == png_difference(3, 1, wide_base.view_of(), 3, 1, wide_shot.view_of()).0
+    assert png_diff_count(2, 1, wide_base.view_of(), 3, 1, wide_shot.view_of()) == png_difference(2, 1, wide_base.view_of(), 3, 1, wide_shot.view_of()).0
+    assert png_diff_count(2, 1, wide_base.view_of(), 3, 1, wide_shot.view_of()) == 2
+}
+
 test "expect verdicts read probe answers" {
     let r = std.json.decode_value_bytes(std.bytes.of_str("{\"hits\":[{\"name\":\"Pay\",\"seen\":true,\"dis\":false,\"chk\":false},{\"name\":\"Ghost\",\"seen\":false,\"dis\":true,\"chk\":true}]}"), 10)?
     assert judge_element(r, "visible", 0).0
@@ -1090,6 +1208,58 @@ test "removing a route drops only the first rule with its pattern" {
     assert kept[1].pattern == "*/a*"
     let (_, missing) = without_route([sample_rule("*/b*")], "*/zzz*")
     assert !missing
+}
+
+fn routes_roundtrip(dir: str, rules: Vec<RouteRule>, many: Vec<RouteRule>) -> (Vec<RouteRule>, Vec<RouteRule>, str) needs { std.sys.Fs } fails { Fail } {
+    save_routes(dir, rules)?
+    let raw = try { std.sys.Fs.read_text("$dir/routes.json")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    let loaded = load_routes(dir)
+    save_routes(dir, many)?
+    let loaded_many = load_routes(dir)
+    (move loaded, move loaded_many, move raw)
+}
+
+test "routes survive the file with every field, and many routes too" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let _ = try std.sys.Fs.make_dir_all("$root/b")
+        let rules: Vec<RouteRule> = [
+            RouteRule { pattern: "*/api/*", abort: false, status: 201, content_type: "application/json", body: "{\"mock\":true}\nsecond line", method: "POST", resp_headers: [Header { name: "X-Mock", value: "yes: really" }, Header { name: "X-Other", value: "v" }], delay_ms: 250, through: false, replace: [Replacement { old: "foo.bar", new: "x=y=z" }] },
+            RouteRule { pattern: "*.png", abort: true, status: 0, content_type: "", body: "", method: "", resp_headers: [], delay_ms: 0, through: false, replace: [] },
+            RouteRule { pattern: "http://x.test/*", abort: false, status: 0, content_type: "", body: "", method: "get", resp_headers: [], delay_ms: 5, through: true, replace: [Replacement { old: "foo", new: "bar" }] },
+        ]
+        let many: Vec<RouteRule> = []
+        let i = 0u64
+        while i < 300 {
+            many.push(RouteRule { pattern: "http://r$i.test/*", abort: false, status: 200, content_type: "text/plain", body: "body $i" })
+            i = i + 1
+        }
+        let got = try routes_roundtrip("$root/b", rules, many)
+        std.r#test.TempDir.close(move tmp)?
+        let (loaded, loaded_many, raw) = got?
+        assert raw.starts_with("[{\"pattern\":\"*/api/*\",\"abort\":false,\"status\":201,\"contentType\":\"application/json\"")
+        assert raw.contains("\"delayMs\":250,\"through\":false,\"replace\":[\"foo.bar=x=y=z\"]")
+        assert loaded.len() == 3
+        assert loaded[0].pattern == "*/api/*"
+        assert !loaded[0].abort
+        assert loaded[0].status == 201
+        assert loaded[0].content_type == "application/json"
+        assert loaded[0].body == "{\"mock\":true}\nsecond line"
+        assert loaded[0].method == "POST"
+        assert loaded[0].resp_headers.len() == 2
+        assert loaded[0].resp_headers[0].name == "X-Mock" && loaded[0].resp_headers[0].value == "yes: really"
+        assert loaded[0].resp_headers[1].name == "X-Other" && loaded[0].resp_headers[1].value == "v"
+        assert loaded[0].delay_ms == 250
+        assert !loaded[0].through
+        assert loaded[0].replace.len() == 1 && loaded[0].replace[0].old == "foo.bar" && loaded[0].replace[0].new == "x=y=z"
+        assert loaded[1].pattern == "*.png" && loaded[1].abort && loaded[1].status == 0
+        assert loaded[2].through && loaded[2].method == "get" && loaded[2].delay_ms == 5
+        assert loaded[2].replace.len() == 1 && loaded[2].replace[0].old == "foo" && loaded[2].replace[0].new == "bar"
+        assert loaded_many.len() == 300
+        assert loaded_many[0].pattern == "http://r0.test/*" && loaded_many[0].body == "body 0"
+        assert loaded_many[299].pattern == "http://r299.test/*" && loaded_many[299].body == "body 299"
+    }
 }
 
 test "epoch times become ISO 8601" {
@@ -3113,3 +3283,4 @@ test "script helpers choose warm kit or cold source in one place" {
     assert js_recorder().contains("__orlok_rec_q")
     assert js_frame("css=iframe").contains("__orlok_f")
 }
+

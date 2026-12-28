@@ -244,14 +244,20 @@ fn apply_headers(mut c: Chrome, dir: str, one_shot: str) needs { World } fails {
         }
     }
     if map.is_empty() { return }
-    let body = "{"
+    let need = 2u64
+    for e in map.entries() { need = need + e.0.len() + e.1.len() + 6 }
+    let body = std.bytes.Bytes.with_capacity(need)
+    body.push_byte(123u8)
     let first = true
     for e in map.entries() {
-        if !first { body = "$body," }
+        if !first { body.push_byte(44u8) }
         first = false
-        body = "$body${quote(e.0)}:${quote(e.1)}"
+        body.push_str(quote(e.0))
+        body.push_byte(58u8)
+        body.push_str(quote(e.1))
     }
-    body = "$body}"
+    body.push_byte(125u8)
+    let body = bytes_str(mut body)
     let _ = c.post("Network.setExtraHTTPHeaders", "{\"headers\":$body}")?
 }
 
