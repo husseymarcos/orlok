@@ -220,9 +220,18 @@ fn handle_script(mut c: Chrome, ask: Ask, dir: str) needs { World } fails { Fail
         code = try { std.sys.Fs.read_text(code)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => fail Fail { msg: "could not read $code" } }
     }
     all.push(move code)
-    let list = ""
-    for s in all { list = if list.is_empty() { quote(s) } else { "$list,${quote(s)}" } }
-    keep_note(dir, "scripts.json", "[$list]")?
+    let need = 2u64
+    for s in all { need = need + s.len() + 3 }
+    let list = std.bytes.Bytes.with_capacity(need)
+    list.push_byte(91u8)
+    let first = true
+    for s in all {
+        if !first { list.push_byte(44u8) }
+        first = false
+        list.push_str(quote(s))
+    }
+    list.push_byte(93u8)
+    keep_note(dir, "scripts.json", bytes_str(mut list))?
     changed(mut c, dir)?
     say("added script ${all.len()}; it runs from the next page load")
 }

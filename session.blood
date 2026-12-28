@@ -449,15 +449,20 @@ fn load_str_map(path: str) -> Map<str, str> needs { std.sys.Fs } {
 }
 
 fn save_str_map(path: str, map: Map<str, str>) needs { std.sys.Fs } fails { Fail } {
-    let body = "{"
+    let need = 2u64
+    for e in map.entries() { need = need + e.0.len() + e.1.len() + 6 }
+    let body = std.bytes.Bytes.with_capacity(need)
+    body.push_byte(123u8)
     let first = true
     for e in map.entries() {
-        if !first { body = "$body," }
+        if !first { body.push_byte(44u8) }
         first = false
-        body = "$body${quote(e.0)}:${quote(e.1)}"
+        body.push_str(quote(e.0))
+        body.push_byte(58u8)
+        body.push_str(quote(e.1))
     }
-    body = "$body}"
-    if !write_fast(path, body) { fail Fail { msg: "could not write $path" } }
+    body.push_byte(125u8)
+    if !write_fast(path, bytes_str(mut body)) { fail Fail { msg: "could not write $path" } }
 }
 fn note_of(dir: str, name: str) -> str needs { std.sys.Fs } {
     try { std.sys.Fs.read_text("$dir/$name")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }

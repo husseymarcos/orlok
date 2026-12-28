@@ -185,27 +185,27 @@ fn expect_shot(mut c: Chrome, ask: Ask, dim: str, file: str) needs { World } fai
     let last_count = 0u64
     let last_w = 0u64
     let last_h = 0u64
-    let last_diff: Vec<u8> = []
+    let last_rgba: Vec<u8> = []
     while true {
         let got_bytes = grab(mut c, false, ask.full, ask.scale, ask.el)?
         let same_bytes = got_bytes == want_bytes
         let count = 0u64
         let gw = want.w
         let gh = want.h
-        let diff: Vec<u8> = []
+        let cur_rgba: Vec<u8> = []
         if !same_bytes {
             let .Some(got) = png_decode(got_bytes.view_of()) else { fail Fail { msg: "Chrome sent a broken image" } }
-            let (dc, dd) = png_difference(want.w, want.h, want.rgba.view_of(), got.w, got.h, got.rgba.view_of())
-            count = dc
+            count = png_diff_count(want.w, want.h, want.rgba.view_of(), got.w, got.h, got.rgba.view_of())
             gw = got.w
             gh = got.h
-            diff = move dd
+            cur_rgba = move got.rgba
         }
         let positive = same_bytes || (count == 0 && want.w == gw && want.h == gh)
         if positive != ask.negate {
             if positive {
                 say("ok shot $file")
             } else {
+                let (_, diff) = png_difference(want.w, want.h, want.rgba.view_of(), gw, gh, cur_rgba.view_of())
                 write_diff(diff_file, gw, gh, diff.view_of())?
                 say("ok shot differs from $file (diff: $diff_file)")
             }
@@ -214,10 +214,11 @@ fn expect_shot(mut c: Chrome, ask: Ask, dim: str, file: str) needs { World } fai
         last_count = count
         last_w = gw
         last_h = gh
-        last_diff = move diff
+        if !same_bytes { last_rgba = move cur_rgba }
         if std.sys.Clock.now() >= until {
             if ask.negate { fail Fail { msg: "expected shot to differ from $file, found: identical" } }
-            write_diff(diff_file, last_w, last_h, last_diff.view_of())?
+            let (_, diff) = png_difference(want.w, want.h, want.rgba.view_of(), last_w, last_h, last_rgba.view_of())
+            write_diff(diff_file, last_w, last_h, diff.view_of())?
             if last_w == want.w && last_h == want.h {
                 let differ = if last_count == 1 { "1 match differs" } else { "$last_count matches differ" }
                 fail Fail { msg: "expected shot to match $file, found: $differ; diff: $diff_file" }
