@@ -654,18 +654,12 @@ fn finish_bodies(mut c: Chrome, only: i64) needs { Wire } {
     }
     let until = std.sys.Clock.now() + PATIENCE * 3
     while left.len() > 0 {
-        let msg = match try c.next(until) {
+        let msg = match try c.next_reply(until) {
             .Ok(.Some(m)) => m,
             .Ok(.None) => break,
             .Err(_) => break,
         }
-        if msg.get_view("id") is .None {
-            let _ = try c.note(msg)
-            continue
-        }
         let got = num_of(msg, "id").to_u64()
-        if got == c.wire.sync_id { c.wire.sync_id = 0 }
-        let _ = c.wire.input.remove(got)
         if !left.remove(got) { continue }
         if msg.get_view("error") is .Some(_) { continue }
         let slot = where.get(got) ?? 999999999u64
@@ -676,7 +670,6 @@ fn finish_bodies(mut c: Chrome, only: i64) needs { Wire } {
     }
 }
 
-/// Loads entries into a connection that has not seen them yet.
 fn load_my_entries(mut c: Chrome, dir: str) needs { std.sys.Fs } {
     if !c.state.net.entries_loaded {
         c.state.net.entries = load_entries(dir)

@@ -307,11 +307,8 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
         keep_options(ask, dir, started)?
         let _ = open_at(mut c, ask.words[1].clone(), ask.size, had, dir, ask.header, true)?
         handle_record(mut c, dir)
-        flush_logs(dir, c.state.console.logs)
-        flush_net_log(dir, c.state.net.net_log)
-        flush_sites(mut c, dir)
-        save_str_map("$dir/requests.json", c.state.net.requests)?
-        for n in c.state.console.notes { std.sys.Stdio.eprintln(n) }
+        flush_session(mut c, dir, false, false)?
+                for n in c.state.console.notes { std.sys.Stdio.eprintln(n) }
         if door(dir) is .Some(info) {
             let now = open_tab(dir)
             if now.len() == 2 { hand_over(dir, info.0, now[0], now[1]) }
@@ -337,13 +334,8 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
     let dim = open_new(mut c, arg, ask.size, had, dir, ask.header)?
     c.state.frame.part = ask.part.clone()
     if !ask.shot.is_empty() { capture(mut c, ask.shot, ask.full, ask.scale, dim, ask.el)? }
-    finish_bodies(mut c, -1)
-    flush_logs(dir, c.state.console.logs)
-    flush_net_log(dir, c.state.net.net_log)
-    c.state.net.entries = save_entries(dir, std.mem.take(mut c.state.net.entries))
-    flush_sites(mut c, dir)
-    save_str_map("$dir/requests.json", c.state.net.requests)?
-    if tracing { record_step(mut c, dir, std.text.join(ask.words, " "), true, "") }
+    flush_session(mut c, dir, true, true)?
+        if tracing { record_step(mut c, dir, std.text.join(ask.words, " "), true, "") }
     for n in c.state.console.notes { std.sys.Stdio.eprintln(n) }
     if door(dir) is .Some(info) {
         let now = open_tab(dir)
@@ -372,14 +364,37 @@ fn on_tab(move c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails { 
     c.state.page = open_tab(dir)[0].clone()
     load_my_entries(mut c, dir)
     act_attached(mut c, ask, dim, dir)?
-    finish_bodies(mut c, -1)
+    flush_session(mut c, dir, true, true)?
+        for dl in c.state.downloads { say("downloaded $dir/downloads/$dl") }
+    for n in c.state.console.notes { std.sys.Stdio.eprintln(n) }
+}
+
+/// Arms the page helpers every later command shares: the compiled kit and the
+/// stillness watcher, installable on new documents and evaluated now.
+/// The daemon and test sessions both start tabs this way.
+fn warm_tab(mut c: Chrome) needs { Wire } fails { Fail } {
+    let tools = kit()
+    let _ = c.post("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quote(tools)}}")?
+    // Drain the initial enable responses and install the pre-compiled V8 helper kit.
+    let _ = c.eval(tools)?
+    c.warm = true
+    let _ = c.post("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quote(STILL)}}")?
+    let _ = c.eval(STILL)?
+}
+
+/// The post-command flush every connection kind shares: optionally fetch
+/// response bodies, then logs, network log, entries, sites and the requests
+/// map to disk. Logs are cleared once written, so a long-lived connection
+/// never writes them twice. Callers emit downloads/notes themselves.
+fn flush_session(mut c: Chrome, dir: str, finish: bool, save: bool) needs { World } fails { Fail } {
+    if finish { finish_bodies(mut c, -1) }
     flush_logs(dir, c.state.console.logs)
+    c.state.console.logs = []
     flush_net_log(dir, c.state.net.net_log)
-    c.state.net.entries = save_entries(dir, std.mem.take(mut c.state.net.entries))
+    c.state.net.net_log = []
+    if save { c.state.net.entries = save_entries(dir, std.mem.take(mut c.state.net.entries)) }
     flush_sites(mut c, dir)
     save_str_map("$dir/requests.json", c.state.net.requests)?
-    for dl in c.state.downloads { say("downloaded $dir/downloads/$dl") }
-    for n in c.state.console.notes { std.sys.Stdio.eprintln(n) }
 }
 
 fn prep_active(mut c: Chrome, dir: str, one_shot_header: str) needs { World } fails { Fail } {
@@ -439,16 +454,29 @@ fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails {
         handle_record(mut c, dir)
         return
     }
-    if cmd == "console" { handle_console(ask, dir)?; return }
+    if cmd == "console" {
+        flush_logs(dir, c.state.console.logs)
+        c.state.console.logs = []
+        handle_console(ask, dir)?
+        return
+    }
     if cmd == "network" {
         load_my_entries(mut c, dir)
         finish_bodies(mut c, net_fetch_index(ask))
         c.state.net.entries = save_entries(dir, std.mem.take(mut c.state.net.entries))
+        flush_net_log(dir, c.state.net.net_log)
+        c.state.net.net_log = []
         handle_network(ask, dir)?
         return
     }
-    if cmd == "route" { handle_route(ask, dir)?; return }
-    if cmd == "dialog" { handle_dialog(ask, dir)?; return }
+    if cmd == "route" { handle_route(ask, dir)?; prepare(mut c, dir)?; return }
+    if cmd == "dialog" {
+        handle_dialog(ask, dir)?
+        c.state.dialog.dialog_mode = ""
+        c.state.dialog.dialog_text = ""
+        load_dialog_policy(mut c, dir)
+        return
+    }
     if cmd == "trace" { handle_trace(mut c, ask, dir)?; return }
     if cmd == "video" { handle_video(mut c, ask, dim, dir)?; return }
     if cmd == "cookies" { handle_cookies(mut c, ask)?; return }

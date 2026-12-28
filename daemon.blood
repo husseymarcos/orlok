@@ -204,15 +204,9 @@ fn serve(dir: str, port: u16, tid: str, dim: str) needs { World } fails { Fail }
     defer Chrome.hang_up(move c)
     c.state.page = tid.clone()
     prep_active(mut c, dir, "")?
-    let tools = kit()
-    let _ = c.post("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quote(tools)}}")?
-    // Drain the initial enable responses and install the pre-compiled V8 helper kit.
-    let _ = c.eval(tools)?
-    c.warm = true
-    let _ = c.post("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quote(STILL)}}")?
-    let _ = c.eval(STILL)?
+    warm_tab(mut c)?
 
-    let poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not open poller" } }
+        let poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not open poller" } }
     defer { let _ = try std.sys.Poll.close(mut poller) }
     try {
         std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
@@ -295,11 +289,8 @@ fn handle_client(mut c: Chrome, client: std.os.Fd, dim: str, dir: str, used: Opt
                     let _ = try std.sys.Fs.remove("$dir/console.log")
                     say("cleared console log")
                 } else {
-                    if !c.state.console.logs.is_empty() {
-                        flush_logs(dir, c.state.console.logs)
-                        c.state.console.logs = []
-                    }
-                    handle_console(ask, dir)?
+                    let _ = try flush_session(mut c, dir, false, false)
+                                        handle_console(ask, dir)?
                 }
             } else if cmd == "network" {
                 let _ = try drain_chrome(mut c)
@@ -312,28 +303,17 @@ fn handle_client(mut c: Chrome, client: std.os.Fd, dim: str, dir: str, used: Opt
                 } else {
                     load_my_entries(mut c, dir)
                     finish_bodies(mut c, net_fetch_index(ask))
-                    c.state.net.entries = save_entries(dir, std.mem.take(mut c.state.net.entries))
-                    if !c.state.net.net_log.is_empty() {
-                        flush_net_log(dir, c.state.net.net_log)
-                        c.state.net.net_log = []
-                    }
-                    handle_network(ask, dir)?
+                    let _ = try flush_session(mut c, dir, false, true)
+                                        handle_network(ask, dir)?
                     if ask.words.len() == 3 && ask.words[1] == "replay" {
                         c.state.net.routes = []
                         let _ = c.call("Fetch.disable", "{}")?
                         apply_routes(mut c, dir)?
                     }
                 }
-            } else if cmd == "route" {
-                handle_route(ask, dir)?
-                prepare(mut c, dir)?
-            } else if cmd == "dialog" {
-                handle_dialog(ask, dir)?
-                c.state.dialog.dialog_mode = ""
-                c.state.dialog.dialog_text = ""
-                load_dialog_policy(mut c, dir)
             } else {
                 act_attached(mut c, ask, dim, dir)?
+                let _ = try flush_session(mut c, dir, false, false)
             }
             for dl in c.state.downloads { say_download(dir, dl) }
             c.state.downloads = []

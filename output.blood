@@ -150,7 +150,20 @@ fn feed_captured(bytes: [u8]) needs { std.sys.Stdio.CaptureControl } {
     std.sys.Stdio.Capture.feed(bytes)
 }
 
-/// Runs one command under captured stdio — handlers are unchanged, so the daemon path
+/// Whether raw arguments ask for help as a flag (not a value, not after `--`).
+fn help_requested(args: Vec<str>) -> bool {
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--" { return false }
+        if a == "--help" || a == "-h" { return true }
+        if a.starts_with("--") && takes_value(a) { i = i + 2; continue }
+        i = i + 1
+    }
+    false
+}
+
+/// Runs `execute_cli` under captured stdio — handlers are unchanged, so the daemon path
 /// (forwarded packets) and the direct path land in the same buffers — then prints the
 /// envelope on the real stdout. `batch` reads stdin first and feeds it to the capture.
 fn main_json(raw: Vec<str>) -> u8 needs { World } {
@@ -173,38 +186,7 @@ fn main_json(raw: Vec<str>) -> u8 needs { World } {
     provide { std.sys.Stdio.Capture } {
         if !feed.is_empty() { feed_captured(feed.view_of()) }
         try {
-            let ask = parse(raw)?
-            if ask.version || (ask.words.len() == 1 && ask.words[0] == "version") {
-                command = "version"
-                say("orlok $VERSION")
-                code = 0
-            } else if ask.help || (!ask.words.is_empty() && ask.words[0] == "help") {
-                command = "help"
-                let target = if ask.help && !ask.words.is_empty() && ask.words[0] != "help" {
-                    ask.words[0].clone()
-                } else if !ask.words.is_empty() && ask.words[0] == "help" && ask.words.len() >= 2 {
-                    ask.words[1].clone()
-                } else {
-                    ""
-                }
-                if target.is_empty() {
-                    say(USAGE)
-                    code = 0
-                } else {
-                    match command_help(target) {
-                        .Some(h) => { say(h); code = 0 }
-                        .None => { code = 2; failure = "unknown command $target" }
-                    }
-                }
-            } else {
-                command = if ask.words.is_empty() { "" } else { ask.words[0].clone() }
-                if !valid_arity(command, ask.words.len()) {
-                    code = 2
-                    failure = USAGE
-                } else {
-                    code = run(ask, raw)?.to_u64()
-                }
-            }
+            code = execute_cli(raw)?.to_u64()
         } catch {
             Fail { msg } => {
                 code = 1
@@ -216,6 +198,7 @@ fn main_json(raw: Vec<str>) -> u8 needs { World } {
         err_text = move e
     }
     if command.is_empty() { command = first_word(raw) }
+    if command.is_empty() && help_requested(raw) { command = "help" }
     let shown: view str = if out_text.ends_with("\n") { out_text[0..out_text.len() - 1] } else { out_text }
     let (message, notes) = if code == 0 {
         ("", if err_text.is_empty() { [] } else { err_text.lines() })

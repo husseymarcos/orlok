@@ -292,8 +292,7 @@ fn test_step(mut c: Chrome, tokens: Vec<str>, dim: str, dir: str) needs { World 
 fn keep_artifacts(mut c: Chrome, dir: str, base: str, dim: str) needs { World } {
     let shot = "$base.png"
     let _ = try capture(mut c, shot.clone(), false, 0, dim, "")
-    flush_logs(dir, c.state.console.logs.clone())
-    flush_net_log(dir, c.state.net.net_log.clone())
+    let _ = try flush_session(mut c, dir, false, false)
     let _ = write_fast("$base.console.log", read_text_or("$dir/console.log", "(no console messages)\n"))
     let _ = write_fast("$base.network.log", read_text_or("$dir/network.log", "(no network activity)\n"))
 }
@@ -325,13 +324,7 @@ fn open_test_session(mut c: Chrome, dir: str) -> str needs { World } fails { Fai
     navigate_to(mut c, "about:blank", true)?
     // Install the page helper once, like the daemon does, so every step shares one compiled
     // helper instead of re-sending its source.
-    let tools = kit()
-    let _ = c.post("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quote(tools)}}")?
-    let _ = c.eval(tools)?
-    let _ = c.post("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quote(STILL)}}")?
-    let _ = c.eval(STILL)?
-    c.warm = true
-    // Kept in the step log the same way `open about:blank` prints it.
+    warm_tab(mut c)?
     say("about:blank  ")
     move dim
 }
@@ -388,14 +381,26 @@ fn test_attempt_direct(dir: str, setup_steps: Vec<Vec<str>>, steps: Vec<Vec<str>
     (ok, why)
 }
 
-/// Runs one file in a Chrome of its own, attempt after attempt, like `run_test_file`.
-fn run_test_file_direct(dir: str, setup_steps: Vec<Vec<str>>, steps: Vec<Vec<str>>, retries: u64, base: str) -> TestOutcome needs { World } {
+/// How one test file's attempts reach a browser.
+@derive(Copy, Eq)
+enum AttemptMode { Host, Direct, Worker }
+
+/// The shared retry loop: setup then steps, in a fresh session per attempt, up to `retries`
+/// extra tries after a failure. On a passing retry the earlier failure's artifacts are
+/// removed. `Direct` needs no shared host; `Worker` leaves the shared Chrome up.
+fn run_test_file_mode(dir: str, host: str, setup_steps: Vec<Vec<str>>, steps: Vec<Vec<str>>, retries: u64, base: str, mode: AttemptMode) -> TestOutcome needs { World } {
     let o = TestOutcome {}
     let tries = retries + 1
     let n = 0u64
     let msg = ""
     while n < tries {
-        let (ok, why) = test_attempt_direct(dir.clone(), setup_steps.clone(), steps.clone(), base.clone())
+        let (ok, why) = if mode == AttemptMode.Direct {
+            test_attempt_direct(dir.clone(), setup_steps.clone(), steps.clone(), base.clone())
+        } else if mode == AttemptMode.Worker {
+            test_attempt_worker(dir.clone(), host.clone(), setup_steps.clone(), steps.clone(), base.clone())
+        } else {
+            test_attempt(dir.clone(), host.clone(), setup_steps.clone(), steps.clone(), base.clone())
+        }
         o.attempts = n + 1
         if ok {
             o.ok = true
@@ -415,32 +420,14 @@ fn run_test_file_direct(dir: str, setup_steps: Vec<Vec<str>>, steps: Vec<Vec<str
     move o
 }
 
-/// Runs one file: setup then steps, in a fresh session per attempt, up to `retries` extra
-/// tries after a failure. On a passing retry the earlier failure's artifacts are removed.
+/// Runs one file in a Chrome of its own, attempt after attempt, like `run_test_file`.
+fn run_test_file_direct(dir: str, setup_steps: Vec<Vec<str>>, steps: Vec<Vec<str>>, retries: u64, base: str) -> TestOutcome needs { World } {
+    run_test_file_mode(dir, "", setup_steps, steps, retries, base, AttemptMode.Direct)
+}
+
+/// Runs one file in the shared Chrome at `host`. See `run_test_file_mode`.
 fn run_test_file(dir: str, host: str, setup_steps: Vec<Vec<str>>, steps: Vec<Vec<str>>, retries: u64, base: str) -> TestOutcome needs { World } {
-    let o = TestOutcome {}
-    let tries = retries + 1
-    let n = 0u64
-    let msg = ""
-    while n < tries {
-        let (ok, why) = test_attempt(dir.clone(), host.clone(), setup_steps.clone(), steps.clone(), base.clone())
-        o.attempts = n + 1
-        if ok {
-            o.ok = true
-            o.message = ""
-            for ext in [".png", ".console.log", ".network.log"] {
-                let _ = try std.sys.Fs.remove("$base$ext")
-            }
-            return move o
-        }
-        msg = move why
-        n = n + 1
-    }
-    o.message = move msg
-    o.shot = "$base.png"
-    o.console_file = "$base.console.log"
-    o.network_file = "$base.network.log"
-    move o
+    run_test_file_mode(dir, host, setup_steps, steps, retries, base, AttemptMode.Host)
 }
 
 /// Like `test_attempt`, but the shared Chrome stays up for the runner's next file.
@@ -459,33 +446,9 @@ fn test_attempt_worker(dir: str, host: str, setup_steps: Vec<Vec<str>>, steps: V
 /// The worker-side runner: same outcomes as `run_test_file`, leaving the shared Chrome up
 /// until the runner's own cleanup.
 fn run_test_file_worker(dir: str, host: str, setup_steps: Vec<Vec<str>>, steps: Vec<Vec<str>>, retries: u64, base: str) -> TestOutcome needs { World } {
-    let o = TestOutcome {}
-    let tries = retries + 1
-    let n = 0u64
-    let msg = ""
-    while n < tries {
-        let (ok, why) = test_attempt_worker(dir.clone(), host.clone(), setup_steps.clone(), steps.clone(), base.clone())
-        o.attempts = n + 1
-        if ok {
-            o.ok = true
-            o.message = ""
-            for ext in [".png", ".console.log", ".network.log"] {
-                let _ = try std.sys.Fs.remove("$base$ext")
-            }
-            return move o
-        }
-        msg = move why
-        n = n + 1
-    }
-    o.message = move msg
-    o.shot = "$base.png"
-    o.console_file = "$base.console.log"
-    o.network_file = "$base.network.log"
-    move o
+    run_test_file_mode(dir, host, setup_steps, steps, retries, base, AttemptMode.Worker)
 }
 
-/// The worker's verdict, as one log line the runner reads back:
-/// `orlok-test: {"ok":true,"attempts":1,"message":"","shot":"","console":"","network":""}`.
 fn result_line(o: TestOutcome) -> str {
     "orlok-test: {\"ok\":${o.ok},\"attempts\":${o.attempts},\"message\":${quote(o.message)},\"shot\":${quote(o.shot)},\"console\":${quote(o.console_file)},\"network\":${quote(o.network_file)}}"
 }
