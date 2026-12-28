@@ -180,7 +180,7 @@ fn read_origins(mut c: Chrome, dir: str) -> Vec<str> needs { World } fails { Fai
     let out: Vec<str> = []
     for site in load_sites(dir) {
         let got = try { if site == here { c.eval_top(READ_STORAGE)? } else { eval_at(mut b, site, READ_STORAGE)? } } catch {
-            Fail { msg } => { c.notes.push("could not save the storage of $site: $msg"); continue }
+            Fail { msg } => { c.state.console.notes.push("could not save the storage of $site: $msg"); continue }
         }
         let items = got.as_str() ?? "[]"
         if items != "[]" { out.push("{\"origin\":${quote(site)},\"localStorage\":$items}") }
@@ -202,7 +202,7 @@ fn write_origins(mut c: Chrome, origins: std.json.Value, dir: str) -> (u64, u64)
         let site = text_of(entry, "origin")
         let code = "(l=>{for(const i of l)localStorage.setItem(i.name,i.value);return l.length})(${dig(entry, "localStorage").encode()}||[])"
         let n = try { if site == here { c.eval_top(code)? } else { eval_at(mut b, site, code)? } } catch {
-            Fail { msg } => { c.notes.push("could not load the storage of $site: $msg"); continue }
+            Fail { msg } => { c.state.console.notes.push("could not load the storage of $site: $msg"); continue }
         }
         items = items + (n.as_f64() ?? 0.0).to_u64()
         sites = sites + 1

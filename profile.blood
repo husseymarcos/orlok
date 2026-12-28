@@ -101,13 +101,13 @@ fn ask_http(port: u16, path: str) -> std.json.Value needs { Wire } fails { Fail 
     c.send_raw(std.bytes.of_str("GET $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n"))?
     let until = std.sys.Clock.now() + PATIENCE
     while true {
-        if header_end(c.rx) is .Some(end) {
+        if header_end(c.wire.rx) is .Some(end) {
             let size = 0u64
-            for line in (try { std.text.from_utf8_slice(c.rx.view_of()[0..end])? } catch { std.Malformed { .. } => "" }).lines() {
+            for line in (try { std.text.from_utf8_slice(c.wire.rx.view_of()[0..end])? } catch { std.Malformed { .. } => "" }).lines() {
                 if line.starts_with("Content-Length:") { size = std.num.parse_u64(line.split(":")[1].trim()) ?? 0 }
             }
-            if c.rx.len() >= end + size {
-                return try { std.json.decode_value_bytes(c.rx.view_of()[end..end + size], 50)? } catch { std.json.Bad { .. } => fail Fail { msg: "not Chrome" } }
+            if c.wire.rx.len() >= end + size {
+                return try { std.json.decode_value_bytes(c.wire.rx.view_of()[end..end + size], 50)? } catch { std.json.Bad { .. } => fail Fail { msg: "not Chrome" } }
             }
         }
         if !c.fill(until)? { break }

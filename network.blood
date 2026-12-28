@@ -1,11 +1,11 @@
 namespace orlok
 
 struct RouteRule {
-    pattern: str,
-    abort: bool,
-    status: u64,
-    content_type: str,
-    body: str,
+    pattern: str = "",
+    abort: bool = false,
+    status: u64 = 0,
+    content_type: str = "",
+    body: str = "",
     /// Only requests with this method match; "" matches every method. Stored upper case.
     method: str = "",
     /// Response headers to set, as "Name: Value" lines.
@@ -387,7 +387,7 @@ fn handle_route(ask: Ask, dir: str) needs { World } fails { Fail } {
 
 fn apply_routes(mut c: Chrome, dir: str) needs { World } fails { Fail } {
     let rules = load_routes(dir)
-    let logins = !c.auth.is_empty() || (c.proxy.get("user") ?? "") != ""
+    let logins = !c.state.net.auth.is_empty() || (c.state.net.proxy.get("user") ?? "") != ""
     // Chrome only asks for a login on requests it pauses, so a login has to pause them all.
     let pats = if logins { "[{\"urlPattern\":\"*\"}" } else { "[" }
     let first = !logins
@@ -399,61 +399,36 @@ fn apply_routes(mut c: Chrome, dir: str) needs { World } fails { Fail } {
     }
     pats = "$pats]"
     let none = rules.is_empty()
-    c.routes = move rules
+    c.state.net.routes = move rules
     if none && !logins { return }
     let _ = c.post("Fetch.enable", "{\"patterns\":$pats,\"handleAuthRequests\":$logins}")?
 }
 
-fn handle_fetch_paused(mut c: Chrome, m: std.json.Value) needs { Wire } fails { Fail } {
+/// The call that answers a paused fetch: mock, abort, let through, or (for a
+/// through-route changing a real response) ask for its body first. Pure over
+/// the tab state; the transport sends the action, sleeping `delay_ms` first.
+fn fetch_paused_actions(mut s: TabState, m: std.json.Value) -> Vec<CdpAction> {
     let rid = text_of(m, "params.requestId")
     let url = text_of(m, "params.request.url")
     let method = text_of(m, "params.request.method")
     // Some Chromes leave `requestStage` empty; a response pause carries a status code.
     let at_response = if dig(m, "params.responseStatusCode") is std.json.Value.Null { text_of(m, "params.requestStage") == "Response" } else { true }
     let i = 0u64
-    while i < c.routes.len() {
-        let r = c.routes[i].clone()
+    while i < s.net.routes.len() {
+        let r = s.net.routes[i].clone()
         i = i + 1
         if !route_matches(r, url.clone(), method.clone()) { continue }
-        if r.delay_ms > 0 { std.sys.Clock.sleep(std.time.millis(r.delay_ms.to_i64())) }
         if r.abort {
-            let _ = c.post("Fetch.failRequest", "{\"requestId\":${quote(rid)},\"errorReason\":\"BlockedByClient\"}")?
-            return
+            return [CdpAction { method: "Fetch.failRequest", params: "{\"requestId\":${quote(rid)},\"errorReason\":\"BlockedByClient\"}", delay_ms: r.delay_ms }]
         }
         if r.through {
             if !at_response {
-                let _ = c.post("Fetch.continueRequest", "{\"requestId\":${quote(rid)}}")?
-                return
+                return [CdpAction { method: "Fetch.continueRequest", params: "{\"requestId\":${quote(rid)}}", delay_ms: r.delay_ms }]
             }
             if !changes_real(r) || !text_of(m, "params.responseErrorReason").is_empty() {
-                let _ = c.post("Fetch.continueResponse", "{\"requestId\":${quote(rid)}}")?
-                return
+                return [CdpAction { method: "Fetch.continueResponse", params: "{\"requestId\":${quote(rid)}}", delay_ms: r.delay_ms }]
             }
-            let got = c.call("Fetch.getResponseBody", "{\"requestId\":${quote(rid)}}")?
-            let wire = text_of(got, "body")
-            let was_b64 = dig(got, "base64Encoded").as_bool() ?? false
-            let (payload, payload_len) = if was_b64 {
-                let bs = try { std.enc.base64_decode_vec(std.bytes.of_str(wire.clone()), .Standard)? } catch { std.Malformed { .. } => Vec.filled(0u64, 0u8) }
-                let text = bytes_to_str(bs.clone())
-                if bs.is_empty() || text.is_empty() {
-                    (wire.clone(), bs.len())
-                } else {
-                    let changed = replaced_text(text, r.replace.clone())
-                    (std.enc.base64_str(std.bytes.of_str(changed.clone()), .Standard), str_len(changed))
-                }
-            } else {
-                let text = replaced_text(wire, r.replace.clone())
-                let n = str_len(text.clone())
-                (std.enc.base64_str(std.bytes.of_str(text), .Standard), n)
-            }
-            let hdrs = headers_from_list(dig(m, "params.responseHeaders"))
-            let hdrs = drop_header(hdrs, "content-length")
-            let hdrs = if r.content_type.is_empty() { hdrs.clone() } else { set_header(hdrs, "Content-Type: ${r.content_type}") }
-            for h in r.resp_headers { hdrs = set_header(hdrs, h.clone()) }
-            let hdrs = set_header(hdrs, "Content-Length: $payload_len")
-            let code = if r.status != 0 { r.status } else { num_of(m, "params.responseStatusCode").to_u64() }
-            let _ = c.post("Fetch.fulfillRequest", "{\"requestId\":${quote(rid)},\"responseCode\":$code,\"responseHeaders\":${headers_to_json(hdrs)},\"body\":${quote(payload)}}")?
-            return
+            return [CdpAction { method: "Fetch.getResponseBody", params: "{\"requestId\":${quote(rid)}}", delay_ms: r.delay_ms, rule: r, rid: rid.clone(), resp_headers: headers_from_list(dig(m, "params.responseHeaders")), resp_status: num_of(m, "params.responseStatusCode").to_u64(), resp_error: !text_of(m, "params.responseErrorReason").is_empty() }]
         }
         let hdrs: Vec<str> = []
         if !has_header(r.resp_headers, "content-type") { hdrs.push("Content-Type: ${r.content_type}") }
@@ -461,24 +436,72 @@ fn handle_fetch_paused(mut c: Chrome, m: std.json.Value) needs { Wire } fails { 
         if !has_header(hdrs, "access-control-allow-origin") { hdrs.push("Access-Control-Allow-Origin: *") }
         if !has_header(hdrs, "access-control-expose-headers") { hdrs.push("Access-Control-Expose-Headers: *") }
         let b64 = std.enc.base64_str(std.bytes.of_str(r.body), .Standard)
-        let _ = c.post("Fetch.fulfillRequest", "{\"requestId\":${quote(rid)},\"responseCode\":${r.status},\"responseHeaders\":${headers_to_json(hdrs)},\"body\":${quote(b64)}}")?
-        return
+        return [CdpAction { method: "Fetch.fulfillRequest", params: "{\"requestId\":${quote(rid)},\"responseCode\":${r.status},\"responseHeaders\":${headers_to_json(hdrs)},\"body\":${quote(b64)}}", delay_ms: r.delay_ms }]
     }
     // A preflight answered by method would miss its rule; answer it for the mock it precedes.
     if method == "OPTIONS" && !at_response {
         let j = 0u64
-        while j < c.routes.len() {
-            let r = c.routes[j].clone()
+        while j < s.net.routes.len() {
+            let r = s.net.routes[j].clone()
             j = j + 1
             if !r.abort && !r.through && glob_match(r.pattern, url.clone()) {
                 let hdrs: Vec<str> = ["Access-Control-Allow-Origin: *", "Access-Control-Allow-Methods: *", "Access-Control-Allow-Headers: *", "Access-Control-Expose-Headers: *"]
-                let _ = c.post("Fetch.fulfillRequest", "{\"requestId\":${quote(rid)},\"responseCode\":204,\"responseHeaders\":${headers_to_json(hdrs)},\"body\":\"\"}")?
-                return
+                return [CdpAction { method: "Fetch.fulfillRequest", params: "{\"requestId\":${quote(rid)},\"responseCode\":204,\"responseHeaders\":${headers_to_json(hdrs)},\"body\":\"\"}" }]
             }
         }
     }
     let verb = if at_response { "Fetch.continueResponse" } else { "Fetch.continueRequest" }
-    let _ = c.post(verb, "{\"requestId\":${quote(rid)}}")?
+    [CdpAction { method: verb, params: "{\"requestId\":${quote(rid)}}" }]
+}
+
+/// The fulfill call for a through-route, once its real body (`got`) has arrived.
+fn through_fulfill(a: CdpAction, got: std.json.Value) -> CdpAction {
+    let r = a.rule
+    let rid = a.rid
+    let wire = text_of(got, "body")
+    let was_b64 = dig(got, "base64Encoded").as_bool() ?? false
+    let (payload, payload_len) = if was_b64 {
+        let bs = try { std.enc.base64_decode_vec(std.bytes.of_str(wire.clone()), .Standard)? } catch { std.Malformed { .. } => Vec.filled(0u64, 0u8) }
+        let text = bytes_to_str(bs.clone())
+        if bs.is_empty() || text.is_empty() {
+            (wire.clone(), bs.len())
+        } else {
+            let changed = replaced_text(text, r.replace.clone())
+            (std.enc.base64_str(std.bytes.of_str(changed.clone()), .Standard), str_len(changed))
+        }
+    } else {
+        let text = replaced_text(wire, r.replace.clone())
+        let n = str_len(text.clone())
+        (std.enc.base64_str(std.bytes.of_str(text), .Standard), n)
+    }
+    let hdrs = drop_header(a.resp_headers.clone(), "content-length")
+    let hdrs = if r.content_type.is_empty() { hdrs.clone() } else { set_header(hdrs, "Content-Type: ${r.content_type}") }
+    for h in r.resp_headers { hdrs = set_header(hdrs, h.clone()) }
+    let hdrs = set_header(hdrs, "Content-Length: $payload_len")
+    let code = if r.status != 0 { r.status } else { a.resp_status }
+    CdpAction { method: "Fetch.fulfillRequest", params: "{\"requestId\":${quote(rid)},\"responseCode\":$code,\"responseHeaders\":${headers_to_json(hdrs)},\"body\":${quote(payload)}}" }
+}
+
+/// Answers a site or proxy that asks for a login, once per request: a wrong password would be asked for forever.
+fn auth_action(mut s: TabState, m: std.json.Value) -> CdpAction {
+    let rid = text_of(m, "params.requestId")
+    let source = text_of(m, "params.authChallenge.source")
+    let from_proxy = source == "Proxy"
+    let user = if from_proxy { s.net.proxy.get("user") ?? "" } else { s.net.auth.get("user") ?? "" }
+    let pass = if from_proxy { s.net.proxy.get("pass") ?? "" } else { s.net.auth.get("pass") ?? "" }
+    let only = if from_proxy { "" } else { s.net.auth.get("origin") ?? "" }
+    let ours = !user.is_empty() && (only.is_empty() || only == text_of(m, "params.authChallenge.origin"))
+    // Not ours: answer with empty credentials, once. Chrome fails the visit outright
+    // (net::ERR_INVALID_AUTH_CREDENTIALS) on Default or CancelAuth, cached wrong ones included,
+    // instead of showing the site's own 401 page as chrome-headless-shell does.
+    let reply = if !s.net.asked.insert("$source $rid") {
+        "\"response\":\"CancelAuth\""
+    } else if ours {
+        "\"response\":\"ProvideCredentials\",\"username\":${quote(user)},\"password\":${quote(pass)}"
+    } else {
+        "\"response\":\"ProvideCredentials\",\"username\":\"\",\"password\":\"\""
+    }
+    CdpAction { method: "Fetch.continueWithAuth", params: "{\"requestId\":${quote(rid)},\"authChallengeResponse\":{$reply}}" }
 }
 
 fn str_len(s: str) -> u64 {
@@ -655,28 +678,28 @@ fn finish_bodies(mut c: Chrome, only: i64) needs { Wire } {
     if only == -2 { return }
     if only >= 0 {
         let i = only.to_u64()
-        if i >= c.entries.len() { return }
-        if !c.entries[i].done || c.entries[i].failed || c.entries[i].body_fetched || c.entries[i].status == 0 || c.entries[i].encoded_len > BODY_CAP { return }
+        if i >= c.state.net.entries.len() { return }
+        if !c.state.net.entries[i].done || c.state.net.entries[i].failed || c.state.net.entries[i].body_fetched || c.state.net.entries[i].status == 0 || c.state.net.entries[i].encoded_len > BODY_CAP { return }
     } else {
         let any = false
-        for i in 0..c.entries.len() {
-            if c.entries[i].done && !c.entries[i].failed && !c.entries[i].body_fetched && c.entries[i].status > 0 && c.entries[i].encoded_len <= BODY_CAP { any = true; break }
+        for i in 0..c.state.net.entries.len() {
+            if c.state.net.entries[i].done && !c.state.net.entries[i].failed && !c.state.net.entries[i].body_fetched && c.state.net.entries[i].status > 0 && c.state.net.entries[i].encoded_len <= BODY_CAP { any = true; break }
         }
         if !any { return }
     }
-    let rids: Vec<str> = Vec.filled(c.entries.len(), "")
-    for kv in c.req_index.entries() {
+    let rids: Vec<str> = Vec.filled(c.state.net.entries.len(), "")
+    for kv in c.state.net.req_index.entries() {
         let at = kv.1
         if at < rids.len() { rids[at] = kv.0.clone() }
     }
     let ids: Vec<u64> = []
     let slots: Vec<u64> = []
-    for i in 0..c.entries.len() {
+    for i in 0..c.state.net.entries.len() {
         let want = only < 0 || i.to_i64() == only
         if !want { continue }
         if rids[i].is_empty() { continue }
-        if !c.entries[i].done || c.entries[i].failed || c.entries[i].body_fetched || c.entries[i].status == 0 { continue }
-        if c.entries[i].encoded_len > BODY_CAP { continue }
+        if !c.state.net.entries[i].done || c.state.net.entries[i].failed || c.state.net.entries[i].body_fetched || c.state.net.entries[i].status == 0 { continue }
+        if c.state.net.entries[i].encoded_len > BODY_CAP { continue }
         match try c.post("Network.getResponseBody", "{\"requestId\":${quote(rids[i].clone())}}") {
             .Ok(id) => {
                 ids.push(id)
@@ -704,23 +727,23 @@ fn finish_bodies(mut c: Chrome, only: i64) needs { Wire } {
             continue
         }
         let got = num_of(msg, "id").to_u64()
-        if got == c.sync_id { c.sync_id = 0 }
-        let _ = c.input.remove(got)
+        if got == c.wire.sync_id { c.wire.sync_id = 0 }
+        let _ = c.wire.input.remove(got)
         if !left.remove(got) { continue }
         if msg.get_view("error") is .Some(_) { continue }
         let slot = where.get(got) ?? 999999999u64
-        if slot >= c.entries.len() { continue }
-        c.entries[slot].resp_body = text_of(msg, "result.body")
-        c.entries[slot].resp_b64 = dig(msg, "result.base64Encoded").as_bool() ?? false
-        c.entries[slot].body_fetched = true
+        if slot >= c.state.net.entries.len() { continue }
+        c.state.net.entries[slot].resp_body = text_of(msg, "result.body")
+        c.state.net.entries[slot].resp_b64 = dig(msg, "result.base64Encoded").as_bool() ?? false
+        c.state.net.entries[slot].body_fetched = true
     }
 }
 
 /// Loads entries into a connection that has not seen them yet.
 fn load_my_entries(mut c: Chrome, dir: str) needs { std.sys.Fs } {
-    if !c.entries_loaded {
-        c.entries = load_entries(dir)
-        c.entries_loaded = true
+    if !c.state.net.entries_loaded {
+        c.state.net.entries = load_entries(dir)
+        c.state.net.entries_loaded = true
     }
 }
 
@@ -1145,9 +1168,9 @@ fn handle_dialog(ask: Ask, dir: str) needs { World } fails { Fail } {
 fn load_dialog_policy(mut c: Chrome, dir: str) needs { std.sys.Fs } {
     let map = load_str_map("$dir/dialog.json")
     let m = map.get("mode") ?? ""
-    if !m.is_empty() { c.dialog_mode = move m }
+    if !m.is_empty() { c.state.dialog.dialog_mode = move m }
     let t = map.get("text") ?? ""
-    if !t.is_empty() { c.dialog_text = move t }
+    if !t.is_empty() { c.state.dialog.dialog_text = move t }
 }
 
 /// Splits a batch line into shell-like tokens supporting single and double quotes.

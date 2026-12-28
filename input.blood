@@ -10,7 +10,7 @@ const DRAG_WATCH: str = "(()=>{const d=window.__orlok_drag={};addEventListener('
 
 fn drag_between(mut c: Chrome, src: std.json.Value, dst: std.json.Value) needs { Wire } fails { Fail } {
     let _ = c.eval(DRAG_WATCH)?
-    c.drag_data = ""
+    c.state.drag_data = ""
     let _ = c.call("Input.setInterceptDrags", "{\"enabled\":true}")?
     let done = try drag_mouse(mut c, src, dst)
     // Left on, it would swallow the drags of someone using a --headed window.
@@ -32,17 +32,17 @@ fn drag_mouse(mut c: Chrome, src: std.json.Value, dst: std.json.Value) needs { W
     // Once the page starts an HTML5 drag, Chrome ignores the mouse and wants drag events instead.
     if c.eval("(d=>!!d?.start&&!d.start.defaultPrevented)(window.__orlok_drag)")?.as_bool() ?? false {
         let until = std.sys.Clock.now() + PATIENCE / 5
-        while c.drag_data.is_empty() {
+        while c.state.drag_data.is_empty() {
             let .Some(m) = c.next(until)? else { break }
             if m.get_view("id") is .None { c.note(m)? }
         }
     }
-    if c.drag_data.is_empty() {
+    if c.state.drag_data.is_empty() {
         let _ = c.call("Input.dispatchMouseEvent", "{\"x\":$x2,\"y\":$y2,\"type\":\"mouseReleased\",\"button\":\"left\",\"clickCount\":1}")?
         return
     }
-    let data = c.drag_data.clone()
-    if !drop_data(mut c, data, x1, y1, x2, y2)? { c.notes.push("${text_of(dst, "name")} did not accept the drop") }
+    let data = c.state.drag_data.clone()
+    if !drop_data(mut c, data, x1, y1, x2, y2)? { c.state.console.notes.push("${text_of(dst, "name")} did not accept the drop") }
 }
 
 fn path_between(x1: f64, y1: f64, x2: f64, y2: f64) -> Vec<(f64, f64)> {
@@ -137,11 +137,11 @@ fn do_select(mut c: Chrome, field: str, option: str, nth: u64) needs { World } f
 }
 
 fn do_upload(mut c: Chrome, field: str, files_arg: str, nth: u64) needs { World } fails { Fail } {
-    let code = if c.warm && c.context_id == 0 {
-        "__orlok_kit.upload(${quote(field)},$nth,${quote(c.part)})"
+    let code = if c.warm && c.state.frame.context_id == 0 {
+        "__orlok_kit.upload(${quote(field)},$nth,${quote(c.state.frame.part)})"
     } else {
         let js = "(q,nth,part)=>{${EYES}${SEEK}const hits=seek(q,'file',part),el=nth?hits[nth-1]:hits[0];if(!el)return null;window.__orlok_up=el;return names(el)[0]||el.name||'file'}"
-        "($js)(${quote(field)},$nth,${quote(c.part)})"
+        "($js)(${quote(field)},$nth,${quote(c.state.frame.part)})"
     }
     let found = try { c.eval(code)? } catch { Fail { msg } => fail Fail { msg: stale_msg(msg, field) } }
     if found is std.json.Value.Null { fail Fail { msg: "can't find file input \"$field\"" } }
@@ -154,7 +154,7 @@ fn do_upload(mut c: Chrome, field: str, files_arg: str, nth: u64) needs { World 
         paths.push(move abs)
     }
     if paths.is_empty() { fail Fail { msg: "no files given to upload" } }
-    let ctx = if c.context_id > 0 { ",\"contextId\":${c.context_id}" } else { "" }
+    let ctx = if c.state.frame.context_id > 0 { ",\"contextId\":${c.state.frame.context_id}" } else { "" }
     let obj = c.call("Runtime.evaluate", "{\"expression\":\"window.__orlok_up\",\"returnByValue\":false$ctx}")?
     let oid = text_of(obj, "result.objectId")
     if oid.is_empty() { fail Fail { msg: "could not access file input \"$field\"" } }

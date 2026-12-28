@@ -340,8 +340,8 @@ fn test_step(mut c: Chrome, tokens: Vec<str>, dim: str, dir: str) needs { World 
 fn keep_artifacts(mut c: Chrome, dir: str, base: str, dim: str) needs { World } {
     let shot = "$base.png"
     let _ = try capture(mut c, shot.clone(), false, 0, dim, "")
-    flush_logs(dir, c.logs.clone())
-    flush_net_log(dir, c.net_log.clone())
+    flush_logs(dir, c.state.console.logs.clone())
+    flush_net_log(dir, c.state.net.net_log.clone())
     let _ = write_fast("$base.console.log", read_text_or("$dir/console.log", "(no console messages)\n"))
     let _ = write_fast("$base.network.log", read_text_or("$dir/network.log", "(no network activity)\n"))
 }
@@ -351,7 +351,7 @@ fn keep_artifacts(mut c: Chrome, dir: str, base: str, dim: str) needs { World } 
 /// folder, headers, emulation and saved page settings remain.
 fn prep_test_session(mut c: Chrome, dir: str) needs { World } fails { Fail } {
     if borrowed(dir) is .None {
-        let ctx = c.context.clone()
+        let ctx = c.state.context.clone()
         let in_ctx = if ctx.is_empty() { "" } else { "\"browserContextId\":${quote(ctx)}," }
         let _ = c.post("Browser.setDownloadBehavior", "{${in_ctx}\"behavior\":\"allow\",\"downloadPath\":${quote("$dir/downloads")},\"eventsEnabled\":true}")?
     }
@@ -511,7 +511,7 @@ fn leave_quiet(dir: str) needs { World } {
     stop_daemon(dir)
     if move live is .Some(c) {
         defer Chrome.hang_up(move c)
-        c.context = context.clone()
+        c.state.context = context.clone()
         let ctx = quote(context)
         let _ = try c.call("Target.disposeBrowserContext", "{\"browserContextId\":$ctx}")
     }

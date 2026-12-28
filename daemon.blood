@@ -312,7 +312,7 @@ fn serve(dir: str, port: u16, tid: str, dim: str) needs { World } fails { Fail }
     defer close_used(move used)
     let c = Chrome.dial(port, "/devtools/page/$tid")?
     defer Chrome.hang_up(move c)
-    c.page = tid.clone()
+    c.state.page = tid.clone()
     prep_active(mut c, dir, "")?
     let tools = kit()
     let _ = c.post("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quote(tools)}}")?
@@ -326,7 +326,7 @@ fn serve(dir: str, port: u16, tid: str, dim: str) needs { World } fails { Fail }
     defer { let _ = try std.sys.Poll.close(mut poller) }
     try {
         std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
-        std.sys.Poll.register_fd(mut poller, c.fd.borrow(), std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register_fd(mut poller, c.wire.fd.borrow(), std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
     } catch { std.sys.IoError { .. } => fail Fail { msg: "could not register poll fds" } }
 
     let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4)
@@ -355,8 +355,8 @@ fn serve(dir: str, port: u16, tid: str, dim: str) needs { World } fails { Fail }
         }
     }
     // The socket file stays: by now it can belong to the daemon that replaced this one.
-    if !c.logs.is_empty() { flush_logs(dir, c.logs) }
-    if !c.net_log.is_empty() { flush_net_log(dir, c.net_log) }
+    if !c.state.console.logs.is_empty() { flush_logs(dir, c.state.console.logs) }
+    if !c.state.net.net_log.is_empty() { flush_net_log(dir, c.state.net.net_log) }
 }
 
 /// Drains all currently readable CDP events from Chrome without blocking.
@@ -366,9 +366,9 @@ fn drain_chrome(mut c: Chrome) needs { Wire } fails { Fail } {
         // A complete frame already in `rx` needs no socket wait. Otherwise a zero-time poll is
         // enough to tell waiting bytes and a closed Chrome from an idle socket, and is one
         // syscall cheaper than calling `next`, which would probe readiness and poll as well.
-        if read_frame(c.rx.view_of(), c.at) is .None {
+        if read_frame(c.wire.rx.view_of(), c.wire.at) is .None {
             evs.clear()
-            let ready = try { std.sys.Poll.wait(mut c.poller, mut evs, .Some(0))? } catch { std.sys.IoError { .. } => fail Fail { msg: "Chrome closed the connection" } }
+            let ready = try { std.sys.Poll.wait(mut c.wire.poller, mut evs, .Some(0))? } catch { std.sys.IoError { .. } => fail Fail { msg: "Chrome closed the connection" } }
             if ready == 0 { break }
         }
         let now = std.sys.Clock.now()
@@ -389,8 +389,8 @@ fn handle_client(mut c: Chrome, client: std.os.Fd, dim: str, dir: str, used: Opt
     }
     // Tabs opened before this command are not its doing, and another process may have told about them.
     let _ = try drain_chrome(mut c)
-    if !c.opened.is_empty() { let _ = try to_front(mut c) }
-    c.opened = []
+    if !c.state.opened.is_empty() { let _ = try to_front(mut c) }
+    c.state.opened = []
     let code = 0u8
     let keep = true
     provide { SockStdio(client) } {
@@ -401,35 +401,35 @@ fn handle_client(mut c: Chrome, client: std.os.Fd, dim: str, dir: str, used: Opt
             if cmd == "console" {
                 let _ = try drain_chrome(mut c)
                 if ask.words.len() == 2 && ask.words[1] == "clear" {
-                    c.logs = []
+                    c.state.console.logs = []
                     let _ = try std.sys.Fs.remove("$dir/console.log")
                     say("cleared console log")
                 } else {
-                    if !c.logs.is_empty() {
-                        flush_logs(dir, c.logs)
-                        c.logs = []
+                    if !c.state.console.logs.is_empty() {
+                        flush_logs(dir, c.state.console.logs)
+                        c.state.console.logs = []
                     }
                     handle_console(ask, dir)?
                 }
             } else if cmd == "network" {
                 let _ = try drain_chrome(mut c)
                 if ask.words.len() == 2 && ask.words[1] == "clear" {
-                    c.net_log = []
-                    c.entries = []
+                    c.state.net.net_log = []
+                    c.state.net.entries = []
                     let _ = try std.sys.Fs.remove("$dir/network.log")
                     let _ = try std.sys.Fs.remove("$dir/network.json")
                     say("cleared network log")
                 } else {
                     load_my_entries(mut c, dir)
                     finish_bodies(mut c, net_fetch_index(ask))
-                    c.entries = save_entries(dir, std.mem.take(mut c.entries))
-                    if !c.net_log.is_empty() {
-                        flush_net_log(dir, c.net_log)
-                        c.net_log = []
+                    c.state.net.entries = save_entries(dir, std.mem.take(mut c.state.net.entries))
+                    if !c.state.net.net_log.is_empty() {
+                        flush_net_log(dir, c.state.net.net_log)
+                        c.state.net.net_log = []
                     }
                     handle_network(ask, dir)?
                     if ask.words.len() == 3 && ask.words[1] == "replay" {
-                        c.routes = []
+                        c.state.net.routes = []
                         let _ = c.call("Fetch.disable", "{}")?
                         apply_routes(mut c, dir)?
                     }
@@ -439,20 +439,20 @@ fn handle_client(mut c: Chrome, client: std.os.Fd, dim: str, dir: str, used: Opt
                 prepare(mut c, dir)?
             } else if cmd == "dialog" {
                 handle_dialog(ask, dir)?
-                c.dialog_mode = ""
-                c.dialog_text = ""
+                c.state.dialog.dialog_mode = ""
+                c.state.dialog.dialog_text = ""
                 load_dialog_policy(mut c, dir)
             } else {
                 act_attached(mut c, ask, dim, dir)?
             }
-            for dl in c.downloads { say_download(dir, dl) }
-            c.downloads = []
-            for n in c.notes { std.sys.Stdio.eprintln(n) }
-            c.notes = []
+            for dl in c.state.downloads { say_download(dir, dl) }
+            c.state.downloads = []
+            for n in c.state.console.notes { std.sys.Stdio.eprintln(n) }
+            c.state.console.notes = []
         } catch {
             Fail { msg } => {
-                for n in c.notes { std.sys.Stdio.eprintln(n) }
-                c.notes = []
+                for n in c.state.console.notes { std.sys.Stdio.eprintln(n) }
+                c.state.console.notes = []
                 std.sys.Stdio.eprintln("orlok: $msg")
                 code = 1u8
                 if msg.contains("closed the connection") { keep = false }

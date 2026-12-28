@@ -251,40 +251,44 @@ test "signs are not mistaken for the arrow or editing keys that share their char
 
 fn event(s: str) -> std.json.Value fails { std.json.Bad } { std.json.decode_value_bytes(std.bytes.of_str(s), 20)? }
 
-fn sent(mut loading: Set<str>, id: str, kind: str) fails { std.json.Bad } {
-    track(mut loading, "Network.requestWillBeSent", event("{\"params\":{\"requestId\":\"$id\",\"type\":\"$kind\"}}")?)
+fn noted(mut s: TabState, method: str, m: std.json.Value) -> Vec<CdpAction> {
+    s.apply_event(method, m, 0, 0)
+}
+
+fn sent(mut s: TabState, id: str, kind: str) fails { std.json.Bad } {
+    let _ = noted(mut s, "Network.requestWillBeSent", event("{\"params\":{\"requestId\":\"$id\",\"type\":\"$kind\"}}")?)
 }
 
 test "requests are loading until they end" {
-    let loading: Set<str> = Set.new<str>()
-    sent(mut loading, "a", "Fetch")?
-    sent(mut loading, "b", "Image")?
-    sent(mut loading, "c", "EventSource")?
-    assert loading.len() == 2
-    track(mut loading, "Network.loadingFinished", event("{\"params\":{\"requestId\":\"a\"}}")?)
-    track(mut loading, "Network.loadingFailed", event("{\"params\":{\"requestId\":\"b\"}}")?)
-    assert loading.len() == 0
+    let s = TabState {}
+    sent(mut s, "a", "Fetch")?
+    sent(mut s, "b", "Image")?
+    sent(mut s, "c", "EventSource")?
+    assert s.nav.loading.len() == 2
+    let _ = noted(mut s, "Network.loadingFinished", event("{\"params\":{\"requestId\":\"a\"}}")?)
+    let _ = noted(mut s, "Network.loadingFailed", event("{\"params\":{\"requestId\":\"b\"}}")?)
+    assert s.nav.loading.len() == 0
 }
 
 test "an event stream read with fetch is not waited for" {
-    let loading: Set<str> = Set.new<str>()
-    sent(mut loading, "a", "Fetch")?
-    sent(mut loading, "b", "Fetch")?
-    track(mut loading, "Network.responseReceived", event("{\"params\":{\"requestId\":\"a\",\"response\":{\"mimeType\":\"text/event-stream\"}}}")?)
-    track(mut loading, "Network.responseReceived", event("{\"params\":{\"requestId\":\"b\",\"response\":{\"mimeType\":\"text/html\"}}}")?)
-    assert !loading.contains("a")
-    assert loading.contains("b")
+    let s = TabState {}
+    sent(mut s, "a", "Fetch")?
+    sent(mut s, "b", "Fetch")?
+    let _ = noted(mut s, "Network.responseReceived", event("{\"params\":{\"requestId\":\"a\",\"response\":{\"mimeType\":\"text/event-stream\"}}}")?)
+    let _ = noted(mut s, "Network.responseReceived", event("{\"params\":{\"requestId\":\"b\",\"response\":{\"mimeType\":\"text/html\"}}}")?)
+    assert !s.nav.loading.contains("a")
+    assert s.nav.loading.contains("b")
 }
 
 test "a new page forgets the requests of the last one, a frame does not" {
-    let loading: Set<str> = Set.new<str>()
-    sent(mut loading, "old", "Fetch")?
-    sent(mut loading, "page", "Document")?
-    track(mut loading, "Page.frameNavigated", event("{\"params\":{\"frame\":{\"parentId\":\"top\",\"loaderId\":\"frame\"}}}")?)
-    assert loading.len() == 2
-    track(mut loading, "Page.frameNavigated", event("{\"params\":{\"frame\":{\"loaderId\":\"page\"}}}")?)
-    assert loading.len() == 1
-    assert loading.contains("page")
+    let s = TabState {}
+    sent(mut s, "old", "Fetch")?
+    sent(mut s, "page", "Document")?
+    let _ = noted(mut s, "Page.frameNavigated", event("{\"params\":{\"frame\":{\"parentId\":\"top\",\"loaderId\":\"frame\"}}}")?)
+    assert s.nav.loading.len() == 2
+    let _ = noted(mut s, "Page.frameNavigated", event("{\"params\":{\"frame\":{\"loaderId\":\"page\"}}}")?)
+    assert s.nav.loading.len() == 1
+    assert s.nav.loading.contains("page")
 }
 
 test "a browser that quits at once is reported right away" {
@@ -355,11 +359,11 @@ fn look_at(bin: str, dir: str, html: str, steps: Vec<Vec<str>>, code: str) -> (s
         for s in steps { act_attached(mut c, parse(s)?, "1280x800", dir)? }
     }
     let said = try c.eval(code)
-    let notes = c.notes.len()
+    let notes = c.state.console.notes.len()
     let _ = try c.call("Browser.close", "{}")
     opened?
     acted?
-    if notes > 0 { fail Fail { msg: c.notes[0].clone() } }
+    if notes > 0 { fail Fail { msg: c.state.console.notes[0].clone() } }
     (said?.as_str() ?? "", took)
 }
 
@@ -484,7 +488,7 @@ fn json_steps(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
     let go_err = ""
     provide { std.sys.Stdio.Capture } {
         act_attached(mut c, parse(["click", "Go", "--json"])?, "1280x800", dir)?
-        for n in std.mem.replace(mut c.notes, []) { std.sys.Stdio.eprintln(n) }
+        for n in std.mem.replace(mut c.state.console.notes, []) { std.sys.Stdio.eprintln(n) }
         let (_, e) = captured()
         go_err = move e
     }
@@ -778,17 +782,17 @@ test "browser: a watcher leaves a browser that is not its own" {
 }
 
 test "a followed link counts as loading until its request starts" {
-    let loading: Set<str> = Set.new<str>()
-    track(mut loading, "Page.frameRequestedNavigation", event("{\"params\":{\"frameId\":\"f\",\"disposition\":\"newTab\"}}")?)
-    assert loading.len() == 0
-    track(mut loading, "Page.frameRequestedNavigation", event("{\"params\":{\"frameId\":\"f\",\"disposition\":\"currentTab\"}}")?)
-    assert loading.len() == 1
-    track(mut loading, "Network.requestWillBeSent", event("{\"params\":{\"requestId\":\"r\",\"type\":\"Document\",\"frameId\":\"f\"}}")?)
-    assert loading.len() == 1
-    assert loading.contains("r")
-    track(mut loading, "Page.frameRequestedNavigation", event("{\"params\":{\"frameId\":\"f\",\"disposition\":\"currentTab\"}}")?)
-    track(mut loading, "Page.frameStoppedLoading", event("{\"params\":{\"frameId\":\"f\"}}")?)
-    assert loading.len() == 1
+    let s = TabState {}
+    let _ = noted(mut s, "Page.frameRequestedNavigation", event("{\"params\":{\"frameId\":\"f\",\"disposition\":\"newTab\"}}")?)
+    assert s.nav.loading.len() == 0
+    let _ = noted(mut s, "Page.frameRequestedNavigation", event("{\"params\":{\"frameId\":\"f\",\"disposition\":\"currentTab\"}}")?)
+    assert s.nav.loading.len() == 1
+    let _ = noted(mut s, "Network.requestWillBeSent", event("{\"params\":{\"requestId\":\"r\",\"type\":\"Document\",\"frameId\":\"f\"}}")?)
+    assert s.nav.loading.len() == 1
+    assert s.nav.loading.contains("r")
+    let _ = noted(mut s, "Page.frameRequestedNavigation", event("{\"params\":{\"frameId\":\"f\",\"disposition\":\"currentTab\"}}")?)
+    let _ = noted(mut s, "Page.frameStoppedLoading", event("{\"params\":{\"frameId\":\"f\"}}")?)
+    assert s.nav.loading.len() == 1
 }
 
 test "only events nobody reads are skipped" {
@@ -814,7 +818,7 @@ fn missed_links(bin: str, dir: str) -> u64 needs { World } fails { Fail } {
         let hit = find(mut c, "Next", false, "", 0, false)?
         press_at_async(mut c, hit)?
         c.settle_fast()?
-        if c.page_title != "next" { missed = missed + 1 }
+        if c.state.nav.page_title != "next" { missed = missed + 1 }
     }
     let _ = try c.call("Browser.close", "{}")
     missed
@@ -848,19 +852,19 @@ fn click_away(bin: str, dir: str, rel: str) -> (u64, u64, str, str) needs { Worl
     } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
     let _ = open(mut c, "$dir/one.html", "900x700", [], dir)?
     for p in page_targets(mut c)? {
-        if p.1.ends_with("/one.html") { c.page = p.0.clone() }
+        if p.1.ends_with("/one.html") { c.state.page = p.0.clone() }
     }
     let seen: Vec<u64> = []
     for name in ["Stay", "Terms"] {
         let hit = find(mut c, name, false, "", 0, false)?
         press_at_async(mut c, hit)?
         c.settle_fast()?
-        seen.push(c.opened.len())
+        seen.push(c.state.opened.len())
     }
-    let opened = c.opened.clone()
+    let opened = c.state.opened.clone()
     tell_opened(mut c, false)?
-    let told = if c.notes.is_empty() { "" } else { c.notes[0].clone() }
-    c.opened = move opened
+    let told = if c.state.console.notes.is_empty() { "" } else { c.state.console.notes[0].clone() }
+    c.state.opened = move opened
     follow_opened(mut c, "900x700", dir, false)?
     let now = c.eval("document.title+' '+innerWidth+'x'+innerHeight")?.as_str() ?? ""
     let _ = try c.call("Browser.close", "{}")
@@ -967,7 +971,7 @@ test "browser: preferences, locale and permissions add up until reset" {
 
 fn follow_steps(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
     try { std.sys.write_text("$dir/two.html", "<title>Two</title>")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
-    c.page = open_tab(dir)[0].clone()
+    c.state.page = open_tab(dir)[0].clone()
     act_attached(mut c, parse(["open", "$dir/page.html", "--device", "iPhone 15"])?, "", dir)?
     act_attached(mut c, parse(["hover", "Terms"])?, "", dir)?
     act_attached(mut c, parse(["click", "Terms", "--follow"])?, "", dir)?
@@ -1046,7 +1050,7 @@ fn carry_in(mut c: Chrome, dir: str, state: std.json.Value) -> (str, u64, u64, s
     let titles = ""
     for url in ["http://one.test/", "http://two.test:81/", "http://new.test/"] {
         navigate(mut c, url, false)?
-        titles = "$titles${c.page_title};"
+        titles = "$titles${c.state.nav.page_title};"
     }
     navigate(mut c, "about:blank", false)?
     (titles, items, sites, std.text.join(read_origins(mut c, dir)?, "\n"))
@@ -1203,7 +1207,7 @@ fn failures(bin: str, dir: str) -> (str, str) needs { World } fails { Fail } {
     opened?
     again?
     let _ = said?
-    (std.text.join(c.logs, "\n"), std.text.join(c.net_log, "\n"))
+    (std.text.join(c.state.console.logs, "\n"), std.text.join(c.state.net.net_log, "\n"))
 }
 
 /// Serves `body` for every `/api` request, up to `want` of them, on a task of its own.
@@ -1300,25 +1304,25 @@ fn net_in(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
     finish_bodies(mut c, -1)
     let api_at = 999999999u64
     let i = 0u64
-    while i < c.entries.len() {
-        if c.entries[i].method == "POST" && c.entries[i].url.contains("/api") { api_at = i }
+    while i < c.state.net.entries.len() {
+        if c.state.net.entries[i].method == "POST" && c.state.net.entries[i].url.contains("/api") { api_at = i }
         i = i + 1
     }
-    let e = c.entries[api_at].clone()
+    let e = c.state.net.entries[api_at].clone()
     let notes = "${e.method}|${e.status}|${e.req_body}|${e.resp_body}|${has_header(e.req_headers.clone(), "x-req")}|${has_header(e.resp_headers.clone(), "x-mock")}|${detail_text(e.clone()).contains("response body")}"
-    let doc = try { std.json.decode_value_bytes(std.bytes.of_str(har_text(c.entries.clone())), 50)? } catch { std.json.Bad { .. } => fail Fail { msg: "HAR of the session does not parse" } }
+    let doc = try { std.json.decode_value_bytes(std.bytes.of_str(har_text(c.state.net.entries.clone())), 50)? } catch { std.json.Bad { .. } => fail Fail { msg: "HAR of the session does not parse" } }
     let rules = routes_from_har(doc)
     save_routes(dir, rules)?
-    c.routes = []
+    c.state.net.routes = []
     let _ = c.call("Fetch.disable", "{}")?
     apply_routes(mut c, dir)?
     let hit2 = find(mut c, "css=#p", false, "", 0, false)?
     press_at_async(mut c, hit2)?
     c.settle_fast()?
     let out = c.eval("new Promise(r=>setTimeout(()=>r(parts.join(';')),100))")?.as_str() ?? ""
-    c.entries = []
-    c.req_index = Map.new<str, u64>()
-    c.entries = save_entries(dir, std.mem.take(mut c.entries))
+    c.state.net.entries = []
+    c.state.net.req_index = Map.new<str, u64>()
+    c.state.net.entries = save_entries(dir, std.mem.take(mut c.state.net.entries))
     let began = std.sys.Clock.now()
     let hit3 = find(mut c, "css=#s", false, "", 0, false)?
     press_at_async(mut c, hit3)?
@@ -1855,7 +1859,7 @@ test "browser: a self-signed certificate is refused until --insecure" {
 /// What a followed tab sees of a script, the clock and the settings behind them once it loads again.
 fn kept_steps(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
     keep_note(dir, "two.html", "<title>Two</title><script>var first=(window.mock||'none')+' '+new Date().toISOString()</script>")?
-    c.page = open_tab(dir)[0].clone()
+    c.state.page = open_tab(dir)[0].clone()
     act_attached(mut c, parse(["script", "add", "window.mock='mine'"])?, "", dir)?
     act_attached(mut c, parse(["clock", "freeze", "2030-01-01T00:00:00Z"])?, "", dir)?
     act_attached(mut c, parse(["click", "Terms", "--follow"])?, "", dir)?
@@ -1890,11 +1894,11 @@ fn seek_all(mut c: Chrome, dir: str, cases: Vec<Vec<str>>) -> Vec<str> needs { W
     let out: Vec<str> = []
     for words in cases {
         let _ = c.eval_top("log=[];mail.value=bill.value='';document.querySelectorAll('[type=file]').forEach(e=>e.value='');0")?
-        c.notes = []
+        c.state.console.notes = []
         try {
             act_attached(mut c, parse(words)?, "1280x800", dir)?
             let did = c.eval_top("[...log,mail.value&&'mail',bill.value&&'bill',[...document.querySelectorAll('[type=file]')].map(e=>e.files[0]?.name).join('')].filter(Boolean).join()")?.as_str() ?? ""
-            out.push(if c.notes.is_empty() { move did } else { "$did +" })
+            out.push(if c.state.console.notes.is_empty() { move did } else { "$did +" })
         } catch { Fail { msg } => out.push(move msg) }
     }
     move out
@@ -2193,7 +2197,7 @@ fn refs_walk(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
         ["click", ref_for_nth(look, "[button] Pay", 1)],
     ]
     for words in steps {
-        c.notes = []
+        c.state.console.notes = []
         try {
             act_attached(mut c, parse(words)?, "1280x800", dir)?
         } catch { Fail { msg } => out.push(move msg) }
@@ -2449,7 +2453,7 @@ fn expect_all(mut c: Chrome, dir: str, cases: Vec<Vec<str>>) -> Vec<str> needs {
     let _ = open(mut c, "$dir/page.html", "", [], dir)?
     let out: Vec<str> = []
     for words in cases {
-        c.notes = []
+        c.state.console.notes = []
         try {
             act_attached(mut c, parse(words)?, "1280x800", dir)?
             out.push("ok")
@@ -2931,7 +2935,7 @@ fn spa_walk(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
     // Verify nearby note on missing element
     let miss_note = ""
     let _ = try act_attached(mut c, parse(["click", "NoSuchButton"])?, "1280x800", dir)
-    for n in std.mem.replace(mut c.notes, []) {
+    for n in std.mem.replace(mut c.state.console.notes, []) {
         if n.starts_with("nearby:") { miss_note = move n }
     }
     let clicked = c.eval("window.__clicked || ''")?.as_str() ?? ""

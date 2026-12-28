@@ -5,93 +5,151 @@ pub struct Fail { msg: str }
 
 bundle Wire = { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll }
 
-/// One WebSocket to Chrome, attached to one tab.
-linear struct Chrome {
+/// Raw WebSocket/CDP transport: framing, masking and request-reply multiplexing.
+/// Nothing here knows about pages; `TabState` is the page, `Chrome` joins the two.
+linear struct CdpWire {
     fd: std.os.Fd,
     poller: std.sys.Poller,
     rx: std.bytes.Bytes,
     at: u64,
     id: u64,
-    tab: str,
-    /// Browser context of a session that shares its Chrome, or empty.
-    context: str,
-    /// Requests still loading. Streams that never end are left out.
-    loading: Set<str>,
-    loaded: bool,
     /// Clicks and keys sent whose handlers have not run yet.
     input: Set<u64>,
-    /// Size of the blank tab Chrome started with, until a page is opened in it.
-    blank: str,
-    status: i64,
-    /// True when running inside the persistent Unix-socket daemon (domains already enabled).
-    warm: bool,
     /// Ignore replayed errors and console messages until Runtime.enable's response arrives.
     sync_id: u64,
-    /// Cached active iframe selector inside the daemon (avoids stat/read of $dir/frame).
-    frame_sel: str,
-    frame_known: bool,
-    /// Optional execution context ID for targeting an iframe.
-    context_id: u64,
-    /// Frame viewport offset (for mouse events inside an iframe).
-    frame_x: f64,
-    frame_y: f64,
-    /// Keys, buttons and pointer that outlive the command; kept in `$dir/held`.
-    held: Held,
-    /// Last URL and title returned by `SETTLED`.
-    page_url: str,
-    page_title: str,
-    /// Captured console messages (for `console` / diagnostics).
-    logs: Vec<str>,
-    /// Captured network log lines, and open requests ("GET URL") by requestId.
-    net_log: Vec<str>,
-    requests: Map<str, str>,
-    /// True while a `video` screencast is running; its frames wait in `frames` for `flush_frames`.
-    video_on: bool,
-    frames: Vec<(u64, Vec<u8>)>,
-    /// Detailed captured requests, and their index here by requestId on this connection.
-    entries: Vec<NetEntry>,
-    req_index: Map<str, u64>,
-    entries_loaded: bool,
-    /// Active Fetch interception routes.
-    routes: Vec<RouteRule>,
-    /// Settings `prepare` last sent, the scripts it added, and the logins for sites and the proxy.
-    prepared: str,
-    scripts: Vec<str>,
-    auth: Map<str, str>,
-    proxy: Map<str, str>,
-    /// Login requests already answered once.
-    asked: Set<str>,
-    /// Dialog policy: "dismiss" (default) or "accept", plus optional prompt text.
-    dialog_mode: str,
-    dialog_text: str,
-    /// Active downloads waiting to finish, and completed download filenames.
-    downloading: Set<str>,
-    downloads: Vec<str>,
-    /// Sites seen in any tab, until `flush_sites` writes them down.
-    sites: Set<str>,
-    /// Target ID of the page this connection drives.
-    page: str,
-    /// Tabs this page opened during the command: target ID and requested address.
-    opened: Vec<(str, str)>,
-    /// Address in the last `Page.windowOpen`; the new tab's own event has none yet.
-    asked_url: str,
-    /// What the page put in the HTML5 drag it last started, as JSON.
-    drag_data: str,
-    /// Page errors and dismissed dialogs, to print after the command.
-    notes: Vec<str>,
-    /// TEXT of the part of the page that searches stay in (`--in`), or empty for all of it.
-    part: str = "",
-    /// Client-frame masking PRNG state (nonzero once seeded) and the cached `sessionId` tail of a message.
-    mask: u64,
+    /// Page sessionId this socket is attached to, "" for the browser socket, and its JSON tail.
+    tab: str,
     tab_json: str,
+    /// Client-frame masking PRNG state (nonzero once seeded).
+    mask: u64,
     /// Scratch space for poll waits.
     ready: Vec<std.sys.PollEvent>,
-    /// Cached Browser.getVersion answer: -1 unknown, 0 headless shell, 1 windowed Chrome.
-    windowed_state: i8,
-    /// True once `$dir/video.json` was looked at on this connection.
-    video_looked: bool,
+}
+
+/// Navigation and loading tracking for one tab.
+struct NavState {
+    /// Requests still loading. Streams that never end are left out.
+    loading: Set<str> = Set.new<str>(),
+    loaded: bool = true,
+    status: i64 = 0,
+    /// Size of the blank tab Chrome started with, until a page is opened in it.
+    blank: str = "",
+    /// Last URL and title returned by `SETTLED`.
+    page_url: str = "",
+    page_title: str = "",
     /// When the page last settled (ns), or 0 if it never did on this connection.
-    settled_at: u64,
+    settled_at: u64 = 0,
+    /// Active downloads waiting to finish.
+    downloading: Set<str> = Set.new<str>(),
+}
+
+/// Iframe targeting for one tab.
+struct FrameState {
+    /// Cached active iframe selector inside the daemon (avoids stat/read of $dir/frame).
+    frame_sel: str = "",
+    frame_known: bool = false,
+    /// Optional execution context ID for targeting an iframe.
+    context_id: u64 = 0,
+    /// Frame viewport offset (for mouse events inside an iframe).
+    frame_x: f64 = 0.0,
+    frame_y: f64 = 0.0,
+    /// TEXT of the part of the page that searches stay in (`--in`), or empty for all of it.
+    part: str = "",
+}
+
+/// Console messages and page errors to print after the command.
+struct ConsoleState {
+    logs: Vec<str> = [],
+    notes: Vec<str> = [],
+}
+
+/// Network capture for one tab: log lines, detailed entries and Fetch routes.
+struct NetState {
+    net_log: Vec<str> = [],
+    /// Open requests ("GET URL") by requestId.
+    requests: Map<str, str> = Map.new<str, str>(),
+    /// Detailed captured requests, and their index here by requestId on this connection.
+    entries: Vec<NetEntry> = [],
+    req_index: Map<str, u64> = Map.new<str, u64>(),
+    entries_loaded: bool = false,
+    /// Active Fetch interception routes.
+    routes: Vec<RouteRule> = [],
+    /// Settings `prepare` last sent.
+    prepared: str = "",
+    /// Identifiers of scripts `prepare` added to every new document.
+    scripts: Vec<str> = [],
+    /// Logins for sites and for the proxy, and requests already answered once.
+    auth: Map<str, str> = Map.new<str, str>(),
+    proxy: Map<str, str> = Map.new<str, str>(),
+    asked: Set<str> = Set.new<str>(),
+}
+
+/// Dialog policy: "dismiss" (default) or "accept", plus optional prompt text.
+struct DialogState {
+    dialog_mode: str = "",
+    dialog_text: str = "",
+}
+
+/// Screencast recording for one tab.
+struct VideoState {
+    /// True while a `video` screencast is running; its frames wait in `frames` for `flush_frames`.
+    video_on: bool = false,
+    frames: Vec<(u64, Vec<u8>)> = [],
+    /// True once `$dir/video.json` was looked at on this connection.
+    video_looked: bool = false,
+}
+
+/// Everything one tab remembers, with no socket in it: events fold into this
+/// through `TabState.apply_event`, which gives back the CDP calls to send.
+struct TabState {
+    nav: NavState = NavState {},
+    frame: FrameState = FrameState {},
+    /// Keys, buttons and pointer that outlive the command; kept in `$dir/held`.
+    held: Held = Held {},
+    console: ConsoleState = ConsoleState {},
+    net: NetState = NetState {},
+    dialog: DialogState = DialogState {},
+    video: VideoState = VideoState {},
+    /// Sites seen in any tab, until `flush_sites` writes them down.
+    sites: Set<str> = Set.new<str>(),
+    /// Completed download filenames.
+    downloads: Vec<str> = [],
+    /// Target ID of the page this connection drives.
+    page: str = "",
+    /// Browser context of a session that shares its Chrome, or empty.
+    context: str = "",
+    /// Tabs this page opened during the command: target ID and requested address.
+    opened: Vec<(str, str)> = [],
+    /// Address in the last `Page.windowOpen`; the new tab's own event has none yet.
+    asked_url: str = "",
+    /// What the page put in the HTML5 drag it last started, as JSON.
+    drag_data: str = "",
+    /// Cached Browser.getVersion answer: -1 unknown, 0 headless shell, 1 windowed Chrome.
+    windowed_state: i8 = -1i8,
+}
+
+/// One CDP call the transport sends for an event. For `Fetch.getResponseBody`
+/// (a through-route changing a real response) `rule` is that route, and the
+/// transport answers with `finish_through` once the body arrives.
+struct CdpAction {
+    method: str = "",
+    params: str = "",
+    /// Sleep this many milliseconds before sending, for a delayed route.
+    delay_ms: u64 = 0,
+    /// For a through-route: the route, the paused request and its response head.
+    rule: RouteRule = RouteRule {},
+    rid: str = "",
+    resp_headers: Vec<str> = [],
+    resp_status: u64 = 0,
+    resp_error: bool = false,
+}
+
+/// One WebSocket to Chrome, attached to one tab: transport plus tab state.
+linear struct Chrome {
+    wire: CdpWire,
+    /// True when running inside the persistent Unix-socket daemon (domains already enabled).
+    warm: bool = false,
+    state: TabState = TabState {},
 }
 
 const MS: u64 = 1000000
@@ -106,9 +164,9 @@ fn Chrome.over(move fd: std.os.Fd) -> Chrome needs { std.sys.Net, std.sys.Poll }
         std.sys.Net.close_quiet(move fd)
         fail Fail { msg: "Chrome is not answering" }
     } }
-    let c = Chrome { fd: move fd, poller: move poller, rx: std.bytes.Bytes.new(), at: 0, id: 0, tab: "", context: "", loading: Set.new<str>(), loaded: true, input: Set.new<u64>(), blank: "", status: 0, warm: false, sync_id: 0, frame_sel: "", frame_known: false, context_id: 0, frame_x: 0.0, frame_y: 0.0, page_url: "", page_title: "", logs: [], net_log: [], requests: Map.new<str, str>(), entries: [], req_index: Map.new<str, u64>(), entries_loaded: false, video_on: false, frames: [], routes: [], prepared: "", scripts: [], auth: Map.new<str, str>(), proxy: Map.new<str, str>(), asked: Set.new<str>(), dialog_mode: "", dialog_text: "", downloading: Set.new<str>(), downloads: [], sites: Set.new<str>(), page: "", opened: [], asked_url: "", drag_data: "", held: Held {}, notes: [], mask: 0, tab_json: "", ready: Vec.with_capacity<std.sys.PollEvent>(1), windowed_state: -1i8, video_looked: false, settled_at: 0 }
+    let c = Chrome { wire: CdpWire { fd: move fd, poller: move poller, rx: std.bytes.Bytes.new(), at: 0, id: 0, input: Set.new<u64>(), sync_id: 0, tab: "", tab_json: "", mask: 0, ready: Vec.with_capacity<std.sys.PollEvent>(1) }, warm: false, state: TabState {} }
     errdefer Chrome.hang_up(move c)
-    try { std.sys.Poll.register_fd(mut c.poller, c.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))? } catch { std.sys.IoError { .. } => fail Fail { msg: "Chrome is not answering" } }
+    try { std.sys.Poll.register_fd(mut c.wire.poller, c.wire.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))? } catch { std.sys.IoError { .. } => fail Fail { msg: "Chrome is not answering" } }
     move c
 }
 
@@ -125,11 +183,11 @@ fn Chrome.dial(port: u16, path: str) -> Chrome needs { Wire } fails { Fail } {
     c.send_raw(std.bytes.of_str(hello))?
     let until = std.sys.Clock.now() + PATIENCE
     while true {
-        if header_end(c.rx) is .Some(end) {
-            if !(try { std.text.from_utf8_slice(c.rx.view_of()[0..end])? } catch { std.Malformed { .. } => "" }).starts_with("HTTP/1.1 101") {
+        if header_end(c.wire.rx) is .Some(end) {
+            if !(try { std.text.from_utf8_slice(c.wire.rx.view_of()[0..end])? } catch { std.Malformed { .. } => "" }).starts_with("HTTP/1.1 101") {
                 fail Fail { msg: "Chrome refused the connection" }
             }
-            c.at = end
+            c.wire.at = end
             break
         }
         if !c.fill(until)? { fail Fail { msg: "Chrome is not answering" } }
@@ -138,7 +196,8 @@ fn Chrome.dial(port: u16, path: str) -> Chrome needs { Wire } fails { Fail } {
 }
 
 fn Chrome.hang_up(move c: Chrome) needs { std.sys.Net, std.sys.Poll } {
-    let Chrome { fd, poller, .. } = move c
+    let Chrome { wire, .. } = move c
+    let CdpWire { fd, poller, .. } = move wire
     let _ = try std.sys.Poll.close(mut poller)
     std.sys.Net.close_quiet(move fd)
 }
@@ -157,17 +216,17 @@ fn header_end(b: [u8]) -> Option<u64> {
 }
 
 fn Chrome.send_raw(c: Chrome, b: [u8]) needs { std.sys.Net } fails { Fail } {
-    try { std.sys.Net.send(c.fd, b)? } catch { std.sys.IoError { .. } => fail Fail { msg: "Chrome closed the connection" } }
+    try { std.sys.Net.send(c.wire.fd, b)? } catch { std.sys.IoError { .. } => fail Fail { msg: "Chrome closed the connection" } }
 }
 
 /// Reads whatever has arrived, waiting until `until` for the first byte. False means time ran out.
 fn Chrome.fill(mut c: Chrome, until: u64) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Fail } {
     try {
-        c.ready.clear()
+        c.wire.ready.clear()
         let now = std.sys.Clock.now()
         let timeout = if now < until { until - now } else { 0 }
-        if std.sys.Poll.wait(mut c.poller, mut c.ready, .Some(timeout))? == 0 { return false }
-        if std.sys.Net.recv_upto(c.fd, mut c.rx, 262144u64)? == 0 { fail Fail { msg: "Chrome closed the connection" } }
+        if std.sys.Poll.wait(mut c.wire.poller, mut c.wire.ready, .Some(timeout))? == 0 { return false }
+        if std.sys.Net.recv_upto(c.wire.fd, mut c.wire.rx, 262144u64)? == 0 { fail Fail { msg: "Chrome closed the connection" } }
         true
     } catch {
         std.sys.IoError { .. } => fail Fail { msg: "Chrome closed the connection" }
@@ -272,72 +331,38 @@ fn is_noise(b: [u8]) -> bool {
     true
 }
 
-/// The next whole message, or none once `until` passes.
-fn Chrome.next(mut c: Chrome, until: u64) -> Option<std.json.Value> needs { Wire } fails { Fail } {
+/// The next whole non-noise message as raw JSON bytes, without decoding it, or none once `until` passes.
+fn Chrome.next_bytes(mut c: Chrome, until: u64) -> Option<std.bytes.Bytes> needs { Wire } fails { Fail } {
     let msg = std.bytes.Bytes.new()
     while true {
-        let .Some(f) = read_frame(c.rx, c.at) else {
-            if c.at >= c.rx.len() {
-                c.rx.clear()
-                c.at = 0
-            } else if c.at > 0 {
-                let rest = std.bytes.Bytes.with_capacity(c.rx.len() - c.at)
-                rest.push_bytes(c.rx.view_of()[c.at..c.rx.len()])
-                c.rx = move rest
-                c.at = 0
+        let .Some(f) = read_frame(c.wire.rx, c.wire.at) else {
+            if c.wire.at >= c.wire.rx.len() {
+                c.wire.rx.clear()
+                c.wire.at = 0
+            } else if c.wire.at > 0 {
+                let rest = std.bytes.Bytes.with_capacity(c.wire.rx.len() - c.wire.at)
+                rest.push_bytes(c.wire.rx.view_of()[c.wire.at..c.wire.rx.len()])
+                c.wire.rx = move rest
+                c.wire.at = 0
             }
             if !c.fill(until)? { return .None }
             continue
         }
-        c.at = f.to
+        c.wire.at = f.to
         if f.op == 8 { fail Fail { msg: "Chrome closed the connection" } }
         if f.op == 9 {
-            let pong = write_frame(10u8, c.rx.view_of()[f.from..f.to], c.next_mask())
+            let pong = write_frame(10u8, c.wire.rx.view_of()[f.from..f.to], c.next_mask())
             c.send_raw(pong)?
         }
         if f.op <= 2 {
             if msg.is_empty() && f.last {
-                let body = c.rx.view_of()[f.from..f.to]
+                let body = c.wire.rx.view_of()[f.from..f.to]
                 if is_noise(body) { continue }
-                let v = try { std.json.decode_value_bytes(body, 200)? } catch { std.json.Bad { .. } => fail Fail { msg: "Chrome sent something unreadable" } }
-                return .Some(move v)
+                let copy = std.bytes.Bytes.new()
+                copy.push_bytes(body)
+                return .Some(move copy)
             }
-            msg.push_bytes(c.rx.view_of()[f.from..f.to])
-            if f.last {
-                if !is_noise(msg.view_of()) { break }
-                msg.clear()
-            }
-        }
-    }
-    let v = try { std.json.decode_value_bytes(msg, 200)? } catch { std.json.Bad { .. } => fail Fail { msg: "Chrome sent something unreadable" } }
-    .Some(move v)
-}
-
-/// The next whole non-noise message as raw JSON bytes, without decoding it.
-fn Chrome.next_raw(mut c: Chrome, until: u64) -> Option<std.bytes.Bytes> needs { Wire } fails { Fail } {
-    let msg = std.bytes.Bytes.new()
-    while true {
-        let .Some(f) = read_frame(c.rx, c.at) else {
-            if c.at >= c.rx.len() {
-                c.rx.clear()
-                c.at = 0
-            } else if c.at > 0 {
-                let rest = std.bytes.Bytes.with_capacity(c.rx.len() - c.at)
-                rest.push_bytes(c.rx.view_of()[c.at..c.rx.len()])
-                c.rx = move rest
-                c.at = 0
-            }
-            if !c.fill(until)? { return .None }
-            continue
-        }
-        c.at = f.to
-        if f.op == 8 { fail Fail { msg: "Chrome closed the connection" } }
-        if f.op == 9 {
-            let pong = write_frame(10u8, c.rx.view_of()[f.from..f.to], c.next_mask())
-            c.send_raw(pong)?
-        }
-        if f.op <= 2 {
-            msg.push_bytes(c.rx.view_of()[f.from..f.to])
+            msg.push_bytes(c.wire.rx.view_of()[f.from..f.to])
             if f.last {
                 if is_noise(msg.view_of()) {
                     msg.clear()
@@ -348,6 +373,50 @@ fn Chrome.next_raw(mut c: Chrome, until: u64) -> Option<std.bytes.Bytes> needs {
         }
     }
     .None
+}
+
+/// The next whole message, decoded, or none once `until` passes.
+fn Chrome.next(mut c: Chrome, until: u64) -> Option<std.json.Value> needs { Wire } fails { Fail } {
+    let .Some(raw) = c.next_bytes(until)? else { return .None }
+    let v = try { std.json.decode_value_bytes(raw.view_of(), 200)? } catch { std.json.Bad { .. } => fail Fail { msg: "Chrome sent something unreadable" } }
+    .Some(move v)
+}
+
+/// The next whole non-noise message as raw JSON bytes, without decoding it.
+fn Chrome.next_raw(mut c: Chrome, until: u64) -> Option<std.bytes.Bytes> needs { Wire } fails { Fail } {
+    c.next_bytes(until)?
+}
+
+/// The next reply to some call, events noted on the way, or none once `until` passes.
+/// The one place that clears `sync_id`/`input`, so no caller re-implements the reply loop.
+fn Chrome.next_reply(mut c: Chrome, until: u64) -> Option<std.json.Value> needs { Wire } fails { Fail } {
+    while true {
+        let .Some(m) = c.next(until)? else { return .None }
+        let .Some(idv) = m.get_view("id") else {
+            c.note(m)?
+            continue
+        }
+        let got = (idv.as_f64() ?? 0.0).to_u64()
+        if got == c.wire.sync_id { c.wire.sync_id = 0 }
+        let _ = c.wire.input.remove(got)
+        return .Some(move m)
+    }
+    .None
+}
+
+/// Collects the replies to `ids`, in arrival order. Errors reply too; callers judge them.
+fn Chrome.finish_replies(mut c: Chrome, ids: Vec<u64>) -> Vec<std.json.Value> needs { Wire } fails { Fail } {
+    let left: Set<u64> = Set.new<u64>()
+    for id in ids { let _ = left.insert(id) }
+    let out: Vec<std.json.Value> = []
+    let until = std.sys.Clock.now() + PATIENCE * 3
+    while left.len() > 0 {
+        let .Some(m) = c.next_reply(until)? else { fail Fail { msg: "Chrome took too long to answer" } }
+        let got = num_of(m, "id").to_u64()
+        if !left.remove(got) { continue }
+        out.push(move m)
+    }
+    move out
 }
 
 /// Calls a CDP method whose result holds base64 `result.data`, extracting and decoding the
@@ -366,8 +435,8 @@ fn Chrome.call_base64(mut c: Chrome, method: str, params: str) -> Option<Vec<u8>
         let cur = std.json.Cursor.new(body)
         let idc = try { cur.field("id")? } catch { std.json.Bad { .. } => fail Fail { msg: "Chrome sent something unreadable" } }
         let got = try { idc.as_u64()? } catch { std.json.Bad { .. } => fail Fail { msg: "Chrome sent something unreadable" } }
-        if got == c.sync_id { c.sync_id = 0 }
-        let _ = c.input.remove(got)
+        if got == c.wire.sync_id { c.wire.sync_id = 0 }
+        let _ = c.wire.input.remove(got)
         if got != id { continue }
         let err = try { cur.get_field("error")? } catch { std.json.Bad { .. } => fail Fail { msg: "Chrome sent something unreadable" } }
         if err is .Some(_) {
@@ -450,26 +519,26 @@ fn quote(s: str) -> str {
 
 /// Seeded xorshift64* masking key: unpredictable after the first frame, without a syscall per frame.
 fn Chrome.next_mask(mut c: Chrome) -> [u8; 4] needs { std.sys.Random } {
-    if c.mask == 0 {
+    if c.wire.mask == 0 {
         let r = random(8)
         let v = (r[0].to_u64() << 56) | (r[1].to_u64() << 48) | (r[2].to_u64() << 40) | (r[3].to_u64() << 32) | (r[4].to_u64() << 24) | (r[5].to_u64() << 16) | (r[6].to_u64() << 8) | r[7].to_u64()
-        c.mask = if v == 0 { 88172645463325252u64 } else { v }
+        c.wire.mask = if v == 0 { 88172645463325252u64 } else { v }
     }
-    let x = c.mask
-    c.mask = x ^ (x << 13)
-    let x2 = c.mask
-    c.mask = x2 ^ (x2 >> 7)
-    let x3 = c.mask
-    c.mask = x3 ^ (x3 << 17)
-    let k = c.mask
+    let x = c.wire.mask
+    c.wire.mask = x ^ (x << 13)
+    let x2 = c.wire.mask
+    c.wire.mask = x2 ^ (x2 >> 7)
+    let x3 = c.wire.mask
+    c.wire.mask = x3 ^ (x3 << 17)
+    let k = c.wire.mask
     let m: [u8; 4] = [(k & 255u64).to_u8(), ((k >> 8) & 255u64).to_u8(), ((k >> 16) & 255u64).to_u8(), ((k >> 24) & 255u64).to_u8()]
     m
 }
 
 fn Chrome.post_into(mut c: Chrome, mut out: std.bytes.Bytes, method: str, params: str) -> u64 needs { std.sys.Random } {
-    c.id = c.id + 1
-    let id = c.id
-    let body = "{\"id\":$id,\"method\":\"$method\",\"params\":$params${c.tab_json}}"
+    c.wire.id = c.wire.id + 1
+    let id = c.wire.id
+    let body = "{\"id\":$id,\"method\":\"$method\",\"params\":$params${c.wire.tab_json}}"
     append_frame_str(mut out, 1u8, body, c.next_mask())
     id
 }
@@ -484,7 +553,7 @@ fn Chrome.post(mut c: Chrome, method: str, params: str) -> u64 needs { std.sys.N
 /// Queues an input event into `out`; its answer will be waited for by `land`.
 fn Chrome.act_into(mut c: Chrome, mut out: std.bytes.Bytes, method: str, params: str) needs { std.sys.Random } {
     let id = c.post_into(mut out, method, params)
-    let _ = c.input.insert(id)
+    let _ = c.wire.input.insert(id)
 }
 
 fn Chrome.send_out(c: Chrome, out: std.bytes.Bytes) needs { std.sys.Net } fails { Fail } {
@@ -499,7 +568,7 @@ fn Chrome.act(mut c: Chrome, method: str, params: str) needs { std.sys.Net, std.
 }
 
 /// Updates the requests still loading after one event from Chrome.
-fn track(mut loading: Set<str>, method: str, m: std.json.Value) {
+fn track_nav(mut loading: Set<str>, method: str, m: std.json.Value) {
     if method == "Network.requestWillBeSent" {
         let kind = text_of(m, "params.type")
         if kind != "EventSource" && kind != "Ping" { let _ = loading.insert(text_of(m, "params.requestId")) }
@@ -522,159 +591,181 @@ fn track(mut loading: Set<str>, method: str, m: std.json.Value) {
     }
 }
 
-/// Keeps track of loading, errors and dialogs while waiting for something else.
-fn Chrome.note(mut c: Chrome, m: std.json.Value) needs { Wire } fails { Fail } {
-    // Events from another session on this socket (a tab left behind, an attach that was
-    // replaced) are not this page's: noting them would flip `loaded` or strand loaders
-    // in `loading` until the stuck timeout rescues the settle seconds later.
-    let sid = text_of(m, "sessionId")
-    if !sid.is_empty() && !c.tab.is_empty() && sid != c.tab { return }
-    let method = text_of(m, "method")
-    track(mut c.loading, method, m)
+/// Captures a console message. Its later lines are indented, so `[level]` always starts a message.
+fn TabState.log_line(mut s: TabState, level: str, said: str) {
+    s.console.logs.push("[$level] ${said.replace("\n", "\n  ")}")
+}
+
+/// Folds one Chrome event into this tab's state, giving back the CDP calls the
+/// transport must send for it (dialog answers, fetch replies, screencast acks).
+/// Pure: no socket, no clock (`now_ms` is the screencast stamp, `sync_id` the
+/// wire's replay guard). Events from another session are filtered by the caller.
+fn TabState.apply_event(mut s: TabState, method: str, m: std.json.Value, sync_id: u64, now_ms: u64) -> Vec<CdpAction> {
+    let out: Vec<CdpAction> = []
+    track_nav(mut s.nav.loading, method, m)
     if method == "Page.loadEventFired" {
-        c.loaded = true
+        s.nav.loaded = true
     } else if method == "Page.frameNavigated" {
-        c.saw(text_of(m, "params.frame.url"))
+        s.saw(text_of(m, "params.frame.url"))
         // Pages restored by going back do not load again.
-        if text_of(m, "params.frame.parentId").is_empty() && text_of(m, "params.type") != "BackForwardCacheRestore" { c.loaded = false }
+        if text_of(m, "params.frame.parentId").is_empty() && text_of(m, "params.type") != "BackForwardCacheRestore" { s.nav.loaded = false }
     } else if method == "Network.loadingFinished" {
         let rid = text_of(m, "params.requestId")
-        let _ = c.requests.remove(rid.clone())
-        let idx = c.req_index.get(rid) ?? 999999999u64
-        if idx < c.entries.len() {
-            c.entries[idx].done = true
-            c.entries[idx].ended_ts = num_of(m, "params.timestamp")
-            c.entries[idx].encoded_len = num_of(m, "params.encodedDataLength").to_u64()
+        let _ = s.net.requests.remove(rid.clone())
+        let idx = s.net.req_index.get(rid) ?? 999999999u64
+        if idx < s.net.entries.len() {
+            s.net.entries[idx].done = true
+            s.net.entries[idx].ended_ts = num_of(m, "params.timestamp")
+            s.net.entries[idx].encoded_len = num_of(m, "params.encodedDataLength").to_u64()
         }
     } else if method == "Network.requestWillBeSent" {
         let rid = text_of(m, "params.requestId")
         let meth = text_of(m, "params.request.method")
         let url = text_of(m, "params.request.url")
         if !rid.is_empty() && !meth.is_empty() {
-            let _ = c.requests.insert(rid.clone(), "$meth ${short_url(url.clone())}")
+            let _ = s.net.requests.insert(rid.clone(), "$meth ${short_url(url.clone())}")
             if !url.starts_with("data:") {
-                let idx = c.req_index.get(rid.clone()) ?? 999999999u64
-                let at = if idx < c.entries.len() { idx } else {
-                    c.entries.push(NetEntry {})
-                    let fresh = c.entries.len() - 1
-                    let _ = c.req_index.insert(rid.clone(), fresh)
+                let idx = s.net.req_index.get(rid.clone()) ?? 999999999u64
+                let at = if idx < s.net.entries.len() { idx } else {
+                    s.net.entries.push(NetEntry {})
+                    let fresh = s.net.entries.len() - 1
+                    let _ = s.net.req_index.insert(rid.clone(), fresh)
                     fresh
                 }
-                c.entries[at].method = meth.clone()
-                c.entries[at].url = url.clone()
-                c.entries[at].status = 0
-                c.entries[at].failed = false
-                c.entries[at].done = false
-                c.entries[at].error = ""
-                c.entries[at].req_headers = headers_from_obj(dig(m, "params.request.headers"))
-                c.entries[at].resp_headers = []
-                c.entries[at].req_body = text_of(m, "params.request.postData")
-                c.entries[at].resp_body = ""
-                c.entries[at].resp_b64 = false
-                c.entries[at].body_fetched = false
-                c.entries[at].mime = ""
-                c.entries[at].started_wall = num_of(m, "params.wallTime")
-                c.entries[at].started_ts = num_of(m, "params.timestamp")
-                c.entries[at].ended_ts = 0.0
-                c.entries[at].encoded_len = 0
+                s.net.entries[at].method = meth.clone()
+                s.net.entries[at].url = url.clone()
+                s.net.entries[at].status = 0
+                s.net.entries[at].failed = false
+                s.net.entries[at].done = false
+                s.net.entries[at].error = ""
+                s.net.entries[at].req_headers = headers_from_obj(dig(m, "params.request.headers"))
+                s.net.entries[at].resp_headers = []
+                s.net.entries[at].req_body = text_of(m, "params.request.postData")
+                s.net.entries[at].resp_body = ""
+                s.net.entries[at].resp_b64 = false
+                s.net.entries[at].body_fetched = false
+                s.net.entries[at].mime = ""
+                s.net.entries[at].started_wall = num_of(m, "params.wallTime")
+                s.net.entries[at].started_ts = num_of(m, "params.timestamp")
+                s.net.entries[at].ended_ts = 0.0
+                s.net.entries[at].encoded_len = 0
             }
         }
     } else if method == "Network.responseReceived" {
         let st = num_of(m, "params.response.status").to_i64()
-        if text_of(m, "params.type") == "Document" { c.status = st }
+        if text_of(m, "params.type") == "Document" { s.nav.status = st }
         let rid = text_of(m, "params.requestId")
-        let meth = (c.requests.get(rid.clone()) ?? "GET").split(" ")[0].clone()
+        let meth = (s.net.requests.get(rid.clone()) ?? "GET").split(" ")[0].clone()
         let url = text_of(m, "params.response.url")
-        if !url.starts_with("data:") { c.net_log.push("$meth $st $url") }
-        let idx = c.req_index.get(rid) ?? 999999999u64
-        if idx < c.entries.len() {
-            c.entries[idx].status = st.to_u64()
-            c.entries[idx].resp_headers = headers_from_obj(dig(m, "params.response.headers"))
-            c.entries[idx].mime = text_of(m, "params.response.mimeType")
-            if !url.is_empty() { c.entries[idx].url = url.clone() }
+        if !url.starts_with("data:") { s.net.net_log.push("$meth $st $url") }
+        let idx = s.net.req_index.get(rid) ?? 999999999u64
+        if idx < s.net.entries.len() {
+            s.net.entries[idx].status = st.to_u64()
+            s.net.entries[idx].resp_headers = headers_from_obj(dig(m, "params.response.headers"))
+            s.net.entries[idx].mime = text_of(m, "params.response.mimeType")
+            if !url.is_empty() { s.net.entries[idx].url = url.clone() }
         }
     } else if method == "Network.loadingFailed" {
         let rid = text_of(m, "params.requestId")
-        let asked = (c.requests.get(rid.clone()) ?? "GET").split(" ")
-        let _ = c.requests.remove(rid.clone())
+        let asked = (s.net.requests.get(rid.clone()) ?? "GET").split(" ")
+        let _ = s.net.requests.remove(rid.clone())
         let err = text_of(m, "params.errorText")
         let url = if asked.len() > 1 { " ${asked[1]}" } else { "" }
-        c.net_log.push("${asked[0]} FAILED ($err)$url")
-        let idx = c.req_index.get(rid) ?? 999999999u64
-        if idx < c.entries.len() {
-            c.entries[idx].done = true
-            c.entries[idx].failed = true
-            c.entries[idx].error = err.clone()
-            c.entries[idx].ended_ts = num_of(m, "params.timestamp")
+        s.net.net_log.push("${asked[0]} FAILED ($err)$url")
+        let idx = s.net.req_index.get(rid) ?? 999999999u64
+        if idx < s.net.entries.len() {
+            s.net.entries[idx].done = true
+            s.net.entries[idx].failed = true
+            s.net.entries[idx].error = err.clone()
+            s.net.entries[idx].ended_ts = num_of(m, "params.timestamp")
         }
     } else if method == "Fetch.requestPaused" {
-        handle_fetch_paused(mut c, m)?
+        return fetch_paused_actions(mut s, m)
     } else if method == "Fetch.authRequired" {
-        handle_auth_required(mut c, m)?
+        out.push(auth_action(mut s, m))
     } else if method == "Runtime.exceptionThrown" {
-        if c.sync_id != 0 { return }
+        if sync_id != 0 { return out }
         let long = text_of(m, "params.exceptionDetails.exception.description")
         let said = if long.is_empty() { text_of(m, "params.exceptionDetails.text") } else { long.split("\n")[0].clone() }
-        c.notes.push("page error: $said")
-        c.log("error", said)
+        s.console.notes.push("page error: $said")
+        s.log_line("error", said)
     } else if method == "Page.javascriptDialogOpening" {
         let said = text_of(m, "params.message")
         let kind = text_of(m, "params.type")
-        let accept = kind == "beforeunload" || c.dialog_mode == "accept"
-        let pt = if accept && !c.dialog_text.is_empty() { ",\"promptText\":${quote(c.dialog_text)}" } else { "" }
-        let _ = c.post("Page.handleJavaScriptDialog", "{\"accept\":$accept$pt}")?
+        let accept = kind == "beforeunload" || s.dialog.dialog_mode == "accept"
+        let pt = if accept && !s.dialog.dialog_text.is_empty() { ",\"promptText\":${quote(s.dialog.dialog_text)}" } else { "" }
+        out.push(CdpAction { method: "Page.handleJavaScriptDialog", params: "{\"accept\":$accept$pt}" })
         if kind != "beforeunload" {
             let verb = if accept { "accepted" } else { "dismissed" }
-            c.notes.push("$verb a dialog: $said")
+            s.console.notes.push("$verb a dialog: $said")
         }
     } else if method == "Browser.downloadWillBegin" || method == "Page.downloadWillBegin" {
         let guid = text_of(m, "params.guid")
         let fname = text_of(m, "params.suggestedFilename")
-        if !guid.is_empty() { let _ = c.downloading.insert(guid) }
-        if !fname.is_empty() { c.downloads.push(fname) }
+        if !guid.is_empty() { let _ = s.nav.downloading.insert(guid) }
+        if !fname.is_empty() { s.downloads.push(fname) }
     } else if method == "Browser.downloadProgress" || method == "Page.downloadProgress" {
         let st = text_of(m, "params.state")
         if st == "completed" || st == "canceled" {
-            let _ = c.downloading.remove(text_of(m, "params.guid"))
+            let _ = s.nav.downloading.remove(text_of(m, "params.guid"))
         }
     } else if method == "Page.windowOpen" {
-        c.asked_url = text_of(m, "params.url")
+        s.asked_url = text_of(m, "params.url")
     } else if method == "Target.targetCreated" || method == "Target.targetInfoChanged" {
-        if !c.context.is_empty() && text_of(m, "params.targetInfo.browserContextId") != c.context { return }
-        if text_of(m, "params.targetInfo.type") == "page" { c.saw(text_of(m, "params.targetInfo.url")) }
-        if method == "Target.targetInfoChanged" { return }
+        if !s.context.is_empty() && text_of(m, "params.targetInfo.browserContextId") != s.context { return out }
+        if text_of(m, "params.targetInfo.type") == "page" { s.saw(text_of(m, "params.targetInfo.url")) }
+        if method == "Target.targetInfoChanged" { return out }
         // Tabs that were already open are replayed before Runtime.enable's response.
-        if c.sync_id != 0 || c.page.is_empty() { return }
-        if text_of(m, "params.targetInfo.openerId") == c.page {
-            c.opened.push((text_of(m, "params.targetInfo.targetId"), c.asked_url.clone()))
+        if sync_id != 0 || s.page.is_empty() { return out }
+        if text_of(m, "params.targetInfo.openerId") == s.page {
+            s.opened.push((text_of(m, "params.targetInfo.targetId"), s.asked_url.clone()))
         }
     } else if method == "Page.screencastFrame" {
         let sid = num_of(m, "params.sessionId").to_u64()
-        let _ = c.post("Page.screencastFrameAck", "{\"sessionId\":$sid}")?
-        if c.video_on {
+        out.push(CdpAction { method: "Page.screencastFrameAck", params: "{\"sessionId\":$sid}" })
+        if s.video.video_on {
             let bytes = try { std.enc.base64_decode_vec(std.bytes.of_str(text_of(m, "params.data")), .Standard)? } catch { std.Malformed { .. } => Vec.new<u8>() }
-            if !bytes.is_empty() { c.frames.push((std.sys.Clock.now() / 1000000, move bytes)) }
+            if !bytes.is_empty() { s.video.frames.push((now_ms, move bytes)) }
         }
     } else if method == "Runtime.consoleAPICalled" {
-        if c.sync_id != 0 { return }
+        if sync_id != 0 { return out }
         let kind = text_of(m, "params.type")
         let args = dig(m, "params.args")
         let msg = format_console_args(args)
-        if !msg.is_empty() { c.log(kind, msg) }
+        if !msg.is_empty() { s.log_line(kind, msg) }
     } else if method == "Log.entryAdded" {
-        if c.sync_id != 0 { return }
+        if sync_id != 0 { return out }
         let entry = dig(m, "params.entry")
         let said = text_of(entry, "text")
         let url = short_url(text_of(entry, "url"))
-        c.log(text_of(entry, "level"), if url.is_empty() || said.contains(url) { move said } else { "$said $url" })
+        s.log_line(text_of(entry, "level"), if url.is_empty() || said.contains(url) { move said } else { "$said $url" })
     } else if method == "Input.dragIntercepted" {
-        c.drag_data = dig(m, "params.data").encode()
+        s.drag_data = dig(m, "params.data").encode()
     }
+    move out
 }
 
-/// Captures a console message. Its later lines are indented, so `[level]` always starts a message.
-fn Chrome.log(mut c: Chrome, level: str, said: str) {
-    c.logs.push("[$level] ${said.replace("\n", "\n  ")}")
+/// Keeps track of loading, errors and dialogs while waiting for something else:
+/// folds the event into the tab state and sends the calls it asks for.
+fn Chrome.note(mut c: Chrome, m: std.json.Value) needs { Wire } fails { Fail } {
+    // Events from another session on this socket (a tab left behind, an attach that was
+    // replaced) are not this page's: noting them would flip `loaded` or strand loaders
+    // in `loading` until the stuck timeout rescues the settle seconds later.
+    let sid = text_of(m, "sessionId")
+    if !sid.is_empty() && !c.wire.tab.is_empty() && sid != c.wire.tab { return }
+    let method = text_of(m, "method")
+    let now_ms = std.sys.Clock.now() / 1000000
+    let actions = c.state.apply_event(method, m, c.wire.sync_id, now_ms)
+    for a in actions {
+        if a.delay_ms > 0 { std.sys.Clock.sleep(std.time.millis(a.delay_ms.to_i64())) }
+        if a.method == "Fetch.getResponseBody" {
+            let got = c.call(a.method, a.params)?
+            let done = through_fulfill(a, got)
+            let _ = c.post(done.method, done.params)?
+        } else {
+            let _ = c.post(a.method, a.params)?
+        }
+    }
 }
 
 /// An address to print; `data:` ones lose their content, which can be megabytes.
@@ -708,15 +799,8 @@ fn format_console_args(args: std.json.Value) -> str {
 
 fn Chrome.wait_reply(mut c: Chrome, id: u64, until: u64, method: str) -> std.json.Value needs { Wire } fails { Fail } {
     while true {
-        let .Some(m) = c.next(until)? else { fail Fail { msg: "Chrome took too long to answer $method" } }
-        let .Some(idv) = m.get_view("id") else {
-            c.note(m)?
-            continue
-        }
-        let got = (idv.as_f64() ?? 0.0).to_u64()
-        if got == c.sync_id { c.sync_id = 0 }
-        let _ = c.input.remove(got)
-        if got != id { continue }
+        let .Some(m) = c.next_reply(until)? else { fail Fail { msg: "Chrome took too long to answer $method" } }
+        if num_of(m, "id").to_u64() != id { continue }
         return m
     }
     std.json.Value.Null
@@ -735,19 +819,7 @@ fn Chrome.call(mut c: Chrome, method: str, params: str) -> std.json.Value needs 
 
 /// Waits for a batch of pipelined `post` calls to complete.
 fn Chrome.finish(mut c: Chrome, ids: Vec<u64>) needs { Wire } fails { Fail } {
-    let left: Set<u64> = Set.new<u64>()
-    for id in ids { let _ = left.insert(id) }
-    let until = std.sys.Clock.now() + PATIENCE * 3
-    while left.len() > 0 {
-        let .Some(m) = c.next(until)? else { fail Fail { msg: "Chrome took too long to answer" } }
-        let .Some(idv) = m.get_view("id") else {
-            c.note(m)?
-            continue
-        }
-        let got = (idv.as_f64() ?? 0.0).to_u64()
-        if got == c.sync_id { c.sync_id = 0 }
-        let _ = c.input.remove(got)
-        if !left.remove(got) { continue }
+    for m in c.finish_replies(ids)? {
         if m.get_view("error") is .Some(_) {
             let why = text_of(m, "error.message")
             fail Fail { msg: "Chrome: $why" }
@@ -757,7 +829,7 @@ fn Chrome.finish(mut c: Chrome, ids: Vec<u64>) needs { Wire } fails { Fail } {
 
 /// Runs JavaScript in the page (or active iframe) and returns its value, waiting for promises.
 fn Chrome.eval(mut c: Chrome, code: str) -> std.json.Value needs { Wire } fails { Fail } {
-    let ctx = if c.context_id > 0 { ",\"contextId\":${c.context_id}" } else { "" }
+    let ctx = if c.state.frame.context_id > 0 { ",\"contextId\":${c.state.frame.context_id}" } else { "" }
     let id = c.post("Runtime.evaluate", "{\"returnByValue\":true,\"awaitPromise\":true,\"userGesture\":true,\"expression\":${quote(code)}$ctx}")?
     let until = std.sys.Clock.now() + PATIENCE * 3
     let m = c.wait_reply(id, until, "Runtime.evaluate")?
@@ -775,14 +847,14 @@ fn Chrome.eval(mut c: Chrome, code: str) -> std.json.Value needs { Wire } fails 
 
 /// Runs JavaScript in the top-level document even when an iframe is selected.
 fn Chrome.eval_top(mut c: Chrome, code: str) -> std.json.Value needs { Wire } fails { Fail } {
-    if c.context_id == 0 {
+    if c.state.frame.context_id == 0 {
         let v = c.eval(code)?
         return v
     }
-    let saved = c.context_id
-    c.context_id = 0
+    let saved = c.state.frame.context_id
+    c.state.frame.context_id = 0
     let res = try c.eval(code)
-    c.context_id = saved
+    c.state.frame.context_id = saved
     res?
 }
 
@@ -800,38 +872,37 @@ fn Chrome.settle_fast(mut c: Chrome) needs { Wire } fails { Fail } {
 /// Waits until the page has handled every click and key sent with `act`.
 fn Chrome.land(mut c: Chrome) needs { Wire } fails { Fail } {
     let until = std.sys.Clock.now() + STUCK
-    while c.input.len() > 0 {
-        let .Some(m) = c.next(until)? else {
-            c.input = Set.new<u64>()
-            return
-        }
-        match m.get_view("id") {
-            .Some(idv) => { let _ = c.input.remove((idv.as_f64() ?? 0.0).to_u64()) }
-            .None => c.note(m)?,
+    while c.wire.input.len() > 0 {
+        match c.next_reply(until)? {
+            .Some(_) => {}
+            .None => {
+                c.wire.input = Set.new<u64>()
+                return
+            }
         }
     }
 }
 
 fn Chrome.settle_mode(mut c: Chrome, paint: bool) needs { Wire } fails { Fail } {
     let until = std.sys.Clock.now() + PATIENCE
-    let check_js = if c.warm && c.context_id == 0 {
+    let check_js = if c.warm && c.state.frame.context_id == 0 {
         if paint { "__orlok_kit.settle()" } else { "__orlok_kit.settleFast()" }
     } else if paint { SETTLED } else { SETTLED_FAST }
     while std.sys.Clock.now() < until {
-        if !c.loaded || c.loading.len() > 0 || c.downloading.len() > 0 {
+        if !c.state.nav.loaded || c.state.nav.loading.len() > 0 || c.state.nav.downloading.len() > 0 {
             let stuck = std.sys.Clock.now() + STUCK
-            while !c.loaded || c.loading.len() > 0 || c.downloading.len() > 0 {
+            while !c.state.nav.loaded || c.state.nav.loading.len() > 0 || c.state.nav.downloading.len() > 0 {
                 let now = std.sys.Clock.now()
                 if now >= until { break }
-                let before = c.loading.len() + c.downloading.len()
+                let before = c.state.nav.loading.len() + c.state.nav.downloading.len()
                 let wait_to = if stuck < until { stuck } else { until }
                 if c.next(wait_to)? is .Some(m) { c.note(m)? }
-                if c.loading.len() + c.downloading.len() != before { stuck = std.sys.Clock.now() + STUCK }
+                if c.state.nav.loading.len() + c.state.nav.downloading.len() != before { stuck = std.sys.Clock.now() + STUCK }
                 if std.sys.Clock.now() >= stuck {
                     let ready = try { c.eval_top("document.readyState==='complete'")? } catch { Fail { .. } => std.json.Value.Null }
                     if ready.as_bool() ?? false {
-                        c.loading = Set.new<str>()
-                        c.loaded = true
+                        c.state.nav.loading = Set.new<str>()
+                        c.state.nav.loaded = true
                     }
                     stuck = std.sys.Clock.now() + STUCK
                 }
@@ -839,22 +910,22 @@ fn Chrome.settle_mode(mut c: Chrome, paint: bool) needs { Wire } fails { Fail } 
         }
         // The page can answer the check before it handles a click sent earlier, even when Chrome reports
         // the click first. So the check is only sent once the click has landed.
-        if c.input.len() > 0 {
+        if c.wire.input.len() > 0 {
             c.land()?
             continue
         }
         let info = try { c.eval_top(check_js)? } catch { Fail { .. } => std.json.Value.Null }
         let s = info.as_str() ?? ""
-        if !s.is_empty() && c.loaded && c.loading.len() == 0 && c.downloading.len() == 0 {
+        if !s.is_empty() && c.state.nav.loaded && c.state.nav.loading.len() == 0 && c.state.nav.downloading.len() == 0 {
             let parts = s.split("\n")
-            c.page_url = if parts.len() > 0 { parts[0].clone() } else { "" }
-            c.page_title = if parts.len() > 1 { parts[1].clone() } else { "" }
-            c.settled_at = std.sys.Clock.now()
+            c.state.nav.page_url = if parts.len() > 0 { parts[0].clone() } else { "" }
+            c.state.nav.page_title = if parts.len() > 1 { parts[1].clone() } else { "" }
+            c.state.nav.settled_at = std.sys.Clock.now()
             return
         }
-        if s.is_empty() && c.loaded && c.loading.len() == 0 {
+        if s.is_empty() && c.state.nav.loaded && c.state.nav.loading.len() == 0 {
             std.sys.Clock.sleep(std.time.millis(10))
         }
     }
-    c.notes.push("the page was still loading after 10 seconds")
+    c.state.console.notes.push("the page was still loading after 10 seconds")
 }

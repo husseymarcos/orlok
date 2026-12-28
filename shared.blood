@@ -78,8 +78,8 @@ fn join(dir: str, host: str) -> Chrome needs { World } fails { Fail } {
     let live = dial_host(host)?
     let c = if move live is .Some(c) { move c } else { start_browser(find_browser()?, host, false, "1280x800", "", "")? }
     errdefer Chrome.hang_up(move c)
-    c.context = context_of(dir)
-    if !c.context.is_empty() && contexts(mut c)?.contains(c.context) { return move c }
+    c.state.context = context_of(dir)
+    if !c.state.context.is_empty() && contexts(mut c)?.contains(c.state.context) { return move c }
     try { enroll(mut c, dir, host)? } catch {
         Fail { msg } => {
             let _ = try drop_context(mut c, dir, host)
@@ -91,12 +91,12 @@ fn join(dir: str, host: str) -> Chrome needs { World } fails { Fail } {
 
 /// Makes a context and an empty folder for session `dir`.
 fn enroll(mut c: Chrome, dir: str, host: str) needs { World } fails { Fail } {
-    c.context = text_of(c.call("Target.createBrowserContext", "{}")?, "browserContextId")
+    c.state.context = text_of(c.call("Target.createBrowserContext", "{}")?, "browserContextId")
     try {
         if there(dir) { std.sys.Fs.remove_tree(dir)? }
         std.sys.Fs.create_dir_mode(dir, 448u32)?
         std.sys.Fs.make_dir_all("$dir/downloads")?
-        std.sys.write_text("$dir/shared", "$host\n${c.context}\n")?
+        std.sys.write_text("$dir/shared", "$host\n${c.state.context}\n")?
     } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write in $dir" } }
 }
 
@@ -111,7 +111,7 @@ fn leave(dir: str, keep_downloads: bool) needs { World } fails { Fail } {
     stop_daemon(dir)
     if move live is .Some(c) {
         defer Chrome.hang_up(move c)
-        c.context = context.clone()
+        c.state.context = context.clone()
         drop_context(mut c, dir, host)?
     } else {
         // It crashed, and nobody else can start it again before the lock is closed.
@@ -123,7 +123,7 @@ fn leave(dir: str, keep_downloads: bool) needs { World } fails { Fail } {
 
 /// Deletes the context of `c` and quits Chrome unless a session other than `dir` still has one. Needs the lock.
 fn drop_context(mut c: Chrome, dir: str, host: str) needs { World } fails { Fail } {
-    let _ = try c.call("Target.disposeBrowserContext", "{\"browserContextId\":${quote(c.context)}}")
+    let _ = try c.call("Target.disposeBrowserContext", "{\"browserContextId\":${quote(c.state.context)}}")
     let open = contexts(mut c)?
     let root = std.path.parent(host) ?? host
     // A context alone proves nothing: a command killed halfway can leave one that no session knows of.
