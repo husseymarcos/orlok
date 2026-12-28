@@ -237,33 +237,6 @@ fn handle_header(mut c: Chrome, ask: Ask, dir: str) needs { World } fails { Fail
     fail Fail { msg: "usage: orlok header [NAME VALUE|clear]" }
 }
 
-fn load_str_map(path: str) -> Map<str, str> needs { std.sys.Fs } {
-    let out: Map<str, str> = Map.new<str, str>()
-    let raw = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return move out }
-    let doc = try { std.json.decode_value_bytes(std.bytes.of_str(raw), 50)? } catch { std.json.Bad { .. } => return move out }
-    match doc {
-        std.json.Value.Object { keys, values } => {
-            for i in 0..keys.len() {
-                if values[i].as_str() is .Some(v) { let _ = out.insert(keys[i].clone(), move v) }
-            }
-        }
-        _ => {}
-    }
-    move out
-}
-
-fn save_str_map(path: str, map: Map<str, str>) needs { std.sys.Fs } fails { Fail } {
-    let body = "{"
-    let first = true
-    for e in map.entries() {
-        if !first { body = "$body," }
-        first = false
-        body = "$body${quote(e.0)}:${quote(e.1)}"
-    }
-    body = "$body}"
-    if !write_fast(path, body) { fail Fail { msg: "could not write $path" } }
-}
-
 fn apply_headers(mut c: Chrome, dir: str, one_shot: str) needs { World } fails { Fail } {
     let map = load_str_map("$dir/headers.json")
     if !one_shot.is_empty() {

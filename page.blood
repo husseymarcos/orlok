@@ -7,9 +7,6 @@ fn home(name: str) -> str needs { std.sys.Env } fails { Fail } {
     "$h/.cache/orlok/$name"
 }
 
-fn there(path: str) -> bool needs { std.sys.Fs } {
-    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
-}
 
 fn find_browser() -> str needs { std.sys.Fs, std.sys.Env } fails { Fail } {
     if std.sys.Env.var("ORLOK_CHROME") is .Some(p) {
@@ -163,8 +160,9 @@ fn say_download(dir: str, file: str) needs { std.sys.Fs, std.sys.Stdio } {
 /// except finished downloads when `keep_downloads`.
 /// Quits its browser only if Orlok started it, and leaves a --profile folder alone.
 fn shut(dir: str, keep_downloads: bool) needs { World } fails { Fail } {
-    if joined(dir) is .Some(_) { return leave(dir, keep_downloads)? }
-    let d: Option<(u16, str)> = if borrowed(dir) is .Some(_) { .None } else { own_door(dir) }
+    let mode = mode_of(dir)
+    if mode == SessionMode.Shared { return leave(dir, keep_downloads, true)? }
+    let d: Option<(u16, str)> = if mode == SessionMode.Attached { .None } else { own_door(dir) }
     stop_daemon(dir)
     if d is .Some(info) {
         if (try Chrome.dial(info.0, info.1)) is .Ok(c) {
@@ -290,7 +288,10 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
     } }
     let started = false
     let c = if move live is .Some(c) { move c } else {
-        if borrowed(dir) is .Some(b) { fail Fail { msg: "the Chrome on port ${b.0} is gone; end this session with: orlok close" } }
+        if mode_of(dir) == SessionMode.Attached {
+            let gone = borrowed(dir) ?? (0u16, "")
+            fail Fail { msg: "the Chrome on port ${gone.0} is gone; end this session with: orlok close" }
+        }
         if cmd != "open" && cmd != "record" { fail Fail { msg: NOTHING_OPEN } }
         let proxy = if ask.proxy.is_empty() { "" } else { split_proxy(ask.proxy).unwrap_or(Map.new<str, str>()).get("server") ?? "" }
         let fresh = start_browser(find_browser()?, dir, ask.headed || cmd == "record", if ask.size.is_empty() || !ask.device.is_empty() { "1280x800" } else { ask.size.clone() }, ask.profile, proxy)?
@@ -397,7 +398,7 @@ fn prep_active(mut c: Chrome, dir: str, one_shot_header: str) needs { World } fa
     enable_async(mut c)?
     c.state.context = context_of(dir)
     // That setting is for the whole browser, so one that someone else uses keeps its own.
-    if borrowed(dir) is .None { let _ = c.post("Browser.setDownloadBehavior", "{${in_context(c)}\"behavior\":\"allow\",\"downloadPath\":${quote("$dir/downloads")},\"eventsEnabled\":true}")? }
+    if mode_of(dir) != SessionMode.Attached { let _ = c.post("Browser.setDownloadBehavior", "{${in_context(c)}\"behavior\":\"allow\",\"downloadPath\":${quote("$dir/downloads")},\"eventsEnabled\":true}")? }
     apply_headers(mut c, dir, one_shot_header)?
     apply_emulation(mut c, dir)?
     prepare(mut c, dir)?
@@ -748,8 +749,8 @@ fn new_tab(mut c: Chrome, size: str, had: Vec<str>, dir: str) -> str needs { Wor
     if id.is_empty() { id = create_tab(mut c, w, h)? }
     if old && borrowed(dir) is .None { let _ = try c.call("Target.closeTarget", "{\"targetId\":${quote(had[0])}}") }
     save_size(dir, id, want)?
-    // A new tab starts with nothing held.
-    let _ = try std.sys.Fs.remove("$dir/held")
+    // A new tab starts with nothing held and no iframe selection.
+    invalidate_tab_switch(dir)
     load_dialog_policy(mut c, dir)
     // Reusing the tab this connection is already attached to keeps its session: a second
     // attach (and a second round of domain enables) on the same target makes Chrome drop

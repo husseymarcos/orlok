@@ -35,8 +35,7 @@ fn save_tab(dir: str, id: str, dim: str) needs { std.sys.Fs } fails { Fail } {
     let d = if dim.is_empty() { "1280x800" } else { dim.clone() }
     save_size(dir, id, d)?
     // Switching tabs clears any saved iframe selection, and what was held.
-    let _ = try std.sys.Fs.remove("$dir/frame")
-    let _ = try std.sys.Fs.remove("$dir/held")
+    invalidate_tab_switch(dir)
 }
 
 /// Prints the tabs the page opened, numbered as in `tabs`. Commands whose output is data say it on stderr.

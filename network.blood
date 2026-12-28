@@ -509,38 +509,6 @@ fn str_len(s: str) -> u64 {
     b.len()
 }
 
-/// Opens `path` for a non-durable stream write, creating it as 0600 like `write_text` does.
-fn open_write(path: str, how: std.sys.OpenHow) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, 384u32)?
-}
-
-/// Appends `text` to `path`, creating it when missing; I/O errors are ignored like `write_text`.
-fn append_text(path: str, text: str) needs { std.sys.Fs } {
-    if text.is_empty() { return }
-    try {
-        let fd = open_write(path, .Append)?
-        defer std.sys.Fs.close_quiet(move fd)
-        let b: [u8] = text
-        std.sys.Fs.write_all(fd, b)?
-    } catch { std.sys.IoError { .. } => {} }
-}
-
-/// Replaces `path` with `text` without the fsync/rename of `write_text`, for session state
-/// that is rewritten on every command. False on an I/O error.
-fn write_fast(path: str, text: str) -> bool needs { std.sys.Fs } {
-    let b: [u8] = text
-    write_bytes_fast(path, b)
-}
-
-fn write_bytes_fast(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
-    try {
-        let fd = open_write(path, .Truncate)?
-        defer std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.write_all(fd, bytes)?
-        true
-    } catch { std.sys.IoError { .. } => false }
-}
-
 /// Appends captured network log lines to `$dir/network.log`.
 fn flush_net_log(dir: str, lines: Vec<str>) needs { std.sys.Fs } {
     if lines.is_empty() { return }

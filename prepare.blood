@@ -32,15 +32,6 @@ if(op==="freeze"){at=time}else if(op==="set"){at=null;shift=time-real}else if(op
 const all=w=>{try{clock(w,at,shift,by)}catch{return}for(let i=0;i<w.length;i++)all(w[i])};all(window);
 return JSON.stringify({at,shift,had,now:new Date().toISOString()})}"##
 
-/// A file of `dir`, or "" when it was never written.
-fn note_of(dir: str, name: str) -> str needs { std.sys.Fs } {
-    try { std.sys.Fs.read_text("$dir/$name")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
-}
-
-fn keep_note(dir: str, name: str, text: str) needs { std.sys.Fs } fails { Fail } {
-    try { std.sys.write_text("$dir/$name", text)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write in $dir" } }
-}
-
 fn json_of(s: str) -> std.json.Value {
     try { std.json.decode_value_bytes(s, 50)? } catch { std.json.Bad { .. } => std.json.Value.Null }
 }

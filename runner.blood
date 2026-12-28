@@ -140,10 +140,6 @@ fn is_dir(path: str) -> bool needs { std.sys.Fs } {
     (try std.sys.Fs.list(path)).is_ok()
 }
 
-fn read_text_or(path: str, fallback: str) -> str needs { std.sys.Fs } {
-    try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => fallback }
-}
-
 /// Every `*.test` file under `root`, innermost folders included, sorted by path so that
 /// shards agree on every machine.
 fn find_test_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { Fail } {
@@ -414,7 +410,7 @@ fn test_attempt(dir: str, host: str, setup_steps: Vec<Vec<str>>, steps: Vec<Vec<
     }
     let (ok, why) = run_in_session(mut c, dir, setup_steps, steps, base)
     Chrome.hang_up(move c)
-    let _ = try leave(dir, false)
+    let _ = try leave(dir, false, true)
     (ok, why)
 }
 
@@ -491,34 +487,7 @@ fn run_test_file(dir: str, host: str, setup_steps: Vec<Vec<str>>, steps: Vec<Vec
     move o
 }
 
-/// Ends the session of `dir` like `leave`, but leaves the shared Chrome running for the
-/// runner's next file. The runner shuts the shared Chrome down itself after its last file.
-fn leave_quiet(dir: str) needs { World } {
-    let .Some((host, context)) = joined(dir) else { return }
-    let lock = match try lock_host(host.clone()) {
-        .Ok(l) => l,
-        .Err(_) => return,
-    }
-    defer std.sys.Fs.close_quiet(move lock)
-    if context_of(dir) != context { return }
-    let live = match try dial_host(host.clone()) {
-        .Ok(c) => c,
-        .Err(_) => {
-            let _ = try clear(dir, false)
-            return
-        },
-    }
-    stop_daemon(dir)
-    if move live is .Some(c) {
-        defer Chrome.hang_up(move c)
-        c.state.context = context.clone()
-        let ctx = quote(context)
-        let _ = try c.call("Target.disposeBrowserContext", "{\"browserContextId\":$ctx}")
-    }
-    let _ = try clear(dir, false)
-}
-
-/// Like `test_attempt`, but with `leave_quiet` cleanup for a runner worker.
+/// Like `test_attempt`, but the shared Chrome stays up for the runner's next file.
 fn test_attempt_worker(dir: str, host: str, setup_steps: Vec<Vec<str>>, steps: Vec<Vec<str>>, base: str) -> (bool, str) needs { World } {
     if there(dir) { let _ = try shut(dir, false) }
     let c = match try join(dir, host) {
@@ -527,7 +496,7 @@ fn test_attempt_worker(dir: str, host: str, setup_steps: Vec<Vec<str>>, steps: V
     }
     let (ok, why) = run_in_session(mut c, dir, setup_steps, steps, base)
     Chrome.hang_up(move c)
-    leave_quiet(dir)
+    let _ = try leave(dir, false, false)
     (ok, why)
 }
 
@@ -656,9 +625,6 @@ fn outcome_of(log: str, code: u64, rel: str, name: str) -> TestOutcome needs { s
     move out
 }
 
-fn write_or(p: str, text: str) -> bool needs { std.sys.Fs } {
-    write_fast(p, text)
-}
 
 /// A worker in flight: which file, when it started, and where its output goes.
 struct RunMeta {
@@ -804,8 +770,8 @@ fn handle_test(ask: Ask) -> u8 needs { World } fails { Fail } {
         got.rel = f.rel.clone()
         got.name = f.name.clone()
         let line = result_line(got.clone())
-        let _ = write_or(log.clone(), "$cap_out$line\n")
-        let _ = write_or("$log.err", cap_err)
+        let _ = write_fast(log.clone(), "$cap_out$line\n")
+        let _ = write_fast("$log.err", cap_err)
         if got.ok { say("ok ${got.rel} (${secs_str(got.ms)}s)") } else { say("FAIL ${got.rel}: ${got.message}") }
         outcomes[idx] = move got
     }
@@ -906,7 +872,7 @@ fn handle_test(ask: Ask) -> u8 needs { World } fails { Fail } {
     let total_ms = (std.sys.Clock.now() - began) / 1000000
     let report_dir = std.path.parent(report.clone()) ?? out.clone()
     try { std.sys.Fs.make_dir_all(report_dir)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not create $report_dir" } }
-    if !write_or(report.clone(), junit_report(given.clone(), outcomes.clone())) {
+    if !write_fast(report.clone(), junit_report(given.clone(), outcomes.clone())) {
         fail Fail { msg: "could not write the report to $report" }
     }
     let failures = 0u64
