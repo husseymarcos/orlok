@@ -336,8 +336,11 @@ fn apply_emulation(mut c: Chrome, dir: str) needs { World } fails { Fail } {
     if !media.is_empty() || !feats.is_empty() {
         let _ = c.post("Emulation.setEmulatedMedia", "{\"media\":${quote(media)},\"features\":[${std.text.join(feats, ",")}]}")?
     }
-    if (map.get("offline") ?? "") == "1" {
+    let off = map.get("offline") ?? ""
+    if off == "1" {
         let _ = c.post("Network.emulateNetworkConditions", "{\"offline\":true,\"latency\":0,\"downloadThroughput\":0,\"uploadThroughput\":0}")?
+    } else if off == "0" {
+        let _ = c.post("Network.emulateNetworkConditions", "{\"offline\":false,\"latency\":0,\"downloadThroughput\":-1,\"uploadThroughput\":-1}")?
     }
     let g = map.get("geo") ?? ""
     if !g.is_empty() {
