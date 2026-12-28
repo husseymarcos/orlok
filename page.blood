@@ -339,8 +339,6 @@ fn on_tab(move c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails { 
     load_my_entries(mut c, dir)
     act_attached(mut c, ask, dim, dir)?
     flush_session(mut c, dir, true, true)?
-        for dl in c.state.downloads { say("downloaded $dir/downloads/$dl") }
-    for n in c.state.console.notes { std.sys.Stdio.eprintln(n) }
 }
 
 fn warm_tab(mut c: Chrome) needs { Wire } fails { Fail } {
@@ -384,20 +382,78 @@ fn prep_active(mut c: Chrome, dir: str, one_shot_header: str) needs { World } fa
     if (try resume_video(mut c, dir)).is_ok() { c.state.video.video_looked = true }
 }
 
+fn apply_prep(kind: PrepKind, mut c: Chrome, dir: str, header: str) needs { World } fails { Fail } {
+    match kind {
+        .None => {}
+        .EmulateOnly => if !c.warm && has_emulation(dir) { apply_emulation(mut c, dir)? },
+        .Full => prep_active(mut c, dir, header)?,
+        .FullPlain => prep_active(mut c, dir, "")?,
+    }
+}
+
 fn act_attached(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails { Fail } {
+    let _ = try drain_chrome(mut c)
+    if !c.state.opened.is_empty() { let _ = try to_front(mut c) }
+    c.state.opened = []
     let cmd = ask.words[0].clone()
     let rec = trace_on(dir) && cmd != "trace" && cmd != "video" && cmd != "batch"
-    let got = try act_body(mut c, ask, dim, dir)
+    let got = try dispatch_command(mut c, ask, dim, dir)
     if rec {
         let (ok, why): (bool, str) = match got {
             .Ok(_) => (true, ""),
-            .Err(e) => (false, e.msg),
+            .Err(e) => (false, e.msg.clone()),
         }
         record_step(mut c, dir, std.text.join(ask.words, " "), ok, why)
-        if ok { return }
-        fail Fail { msg: why }
     }
-    got?
+    match got {
+        .Ok(_) => {}
+        .Err(e) => {
+            OutputSink.payload(OutPayload { kind: "error", message: e.msg.clone(), notes: c.state.console.notes.clone() })
+            for n in c.state.console.notes { std.sys.Stdio.eprintln(n) }
+            c.state.console.notes = []
+            fail Fail { msg: e.msg }
+        }
+    }
+    for dl in c.state.downloads { say_download(dir, dl) }
+    c.state.downloads = []
+    for n in c.state.console.notes { std.sys.Stdio.eprintln(n) }
+    c.state.console.notes = []
+}
+
+fn dispatch_command(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails { Fail } {
+    let cmd = ask.words[0].clone()
+    if cmd == "console" {
+        if ask.words.len() == 2 && ask.words[1] == "clear" {
+            c.state.console.logs = []
+            let _ = try std.sys.Fs.remove("$dir/console.log")
+            say("cleared console log")
+        } else {
+            let _ = try flush_session(mut c, dir, false, false)
+            handle_console(ask, dir)?
+        }
+        return
+    }
+    if cmd == "network" {
+        if ask.words.len() == 2 && ask.words[1] == "clear" {
+            c.state.net.net_log = []
+            c.state.net.entries = []
+            let _ = try std.sys.Fs.remove("$dir/network.log")
+            let _ = try std.sys.Fs.remove("$dir/network.json")
+            say("cleared network log")
+        } else {
+            load_my_entries(mut c, dir)
+            finish_bodies(mut c, net_fetch_index(ask))
+            let _ = try flush_session(mut c, dir, false, true)
+            handle_network(ask, dir)?
+            if ask.words.len() == 3 && ask.words[1] == "replay" {
+                c.state.net.routes = []
+                let _ = c.call("Fetch.disable", "{}")?
+                apply_routes(mut c, dir)?
+            }
+        }
+        return
+    }
+    act_body(mut c, ask, dim, dir)?
 }
 
 fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails { Fail } {
@@ -412,24 +468,9 @@ fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails {
         return
     }
     if cmd == "record" {
-        prep_active(mut c, dir, ask.header)?
+        apply_prep(cmd_prep(cmd), mut c, dir, ask.header)?
         if ask.words.len() == 2 { let _ = navigate_to(mut c, arg, false)? }
         handle_record(mut c, dir)
-        return
-    }
-    if cmd == "console" {
-        flush_logs(dir, c.state.console.logs)
-        c.state.console.logs = []
-        handle_console(ask, dir)?
-        return
-    }
-    if cmd == "network" {
-        load_my_entries(mut c, dir)
-        finish_bodies(mut c, net_fetch_index(ask))
-        c.state.net.entries = save_entries(dir, std.mem.take(mut c.state.net.entries))
-        flush_net_log(dir, c.state.net.net_log)
-        c.state.net.net_log = []
-        handle_network(ask, dir)?
         return
     }
     if cmd == "route" { handle_route(ask, dir)?; prepare(mut c, dir)?; return }
@@ -451,7 +492,7 @@ fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails {
     if cmd == "clock" { handle_clock(mut c, ask, dir)?; return }
     if cmd == "auth" { handle_auth(mut c, ask, dir)?; return }
     if cmd == "resize" {
-        prep_active(mut c, dir, "")?
+        apply_prep(cmd_prep(cmd), mut c, dir, ask.header)?
         resize(mut c, dir, arg)?
         c.settle()?
         say("resized to $arg")
@@ -500,100 +541,81 @@ fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails {
         c.state.held = load_held(dir)
         before = c.state.held.text()
     }
+    if cmd == "open" { keep_options(ask, dir, false)? }
+    apply_prep(cmd_prep(cmd), mut c, dir, ask.header)?
     if cmd == "open" {
-        keep_options(ask, dir, false)?
-        prep_active(mut c, dir, ask.header)?
         set_saved_frame(dir, "top")?
         if !ask.device.is_empty() { use_device(mut c, dir, ask.device, ask.size)? } else if !ask.size.is_empty() { resize(mut c, dir, ask.size)? }
         navigate(mut c, arg, false)?
     } else if cmd == "back" {
-        prep_active(mut c, dir, ask.header)?
         set_saved_frame(dir, "top")?
         history_step(mut c, -1i64)?
     } else if cmd == "forward" {
-        prep_active(mut c, dir, ask.header)?
         set_saved_frame(dir, "top")?
         history_step(mut c, 1i64)?
     } else if cmd == "reload" {
-        prep_active(mut c, dir, ask.header)?
         c.state.nav.loaded = false
         c.state.nav.loading = Set.new<str>()
         let _ = c.call("Page.reload", "{}")?
         c.settle()?
         say(if !c.state.nav.page_url.is_empty() { "${c.state.nav.page_url}  ${c.state.nav.page_title}" } else { "reloaded" })
     } else if cmd == "click" {
-        prep_active(mut c, dir, ask.header)?
         let hit = find(mut c, arg, false, "", ask.nth, false)?
         press_at_async(mut c, hit)?
         if need_paint { c.settle()? } else { c.settle_fast()? }
         report(mut c, "clicked", hit)?
     } else if cmd == "dblclick" {
-        prep_active(mut c, dir, ask.header)?
         let hit = find(mut c, arg, false, "", ask.nth, false)?
         c.clicks(hit, "left", 2)?
         if need_paint { c.settle()? } else { c.settle_fast()? }
         report(mut c, "double-clicked", hit)?
     } else if cmd == "rightclick" {
-        prep_active(mut c, dir, ask.header)?
         let hit = find(mut c, arg, false, "", ask.nth, false)?
         c.clicks(hit, "right", 1)?
         if need_paint { c.settle()? } else { c.settle_fast()? }
         report(mut c, "right-clicked", hit)?
     } else if cmd == "hover" {
-        prep_active(mut c, dir, ask.header)?
         let hit = find(mut c, arg, false, "", ask.nth, false)?
         hover_at_async(mut c, hit)?
         if need_paint { c.settle()? } else { c.settle_fast()? }
         report(mut c, "hovered", hit)?
     } else if cmd == "drag" {
-        prep_active(mut c, dir, ask.header)?
         let src = find(mut c, arg, false, "", ask.nth, false)?
         let dst = find(mut c, ask.words[2], false, "", 0, false)?
         drag_between(mut c, src, dst)?
         if need_paint { c.settle()? } else { c.settle_fast()? }
         say("dragged ${text_of(src, "name")} -> ${text_of(dst, "name")}")
     } else if cmd == "drop" {
-        prep_active(mut c, dir, ask.header)?
         do_drop(mut c, arg, ask.paths, ask.data, ask.nth)?
     } else if cmd == "scroll" {
         do_scroll(mut c, arg)?
     } else if cmd == "check" {
-        prep_active(mut c, dir, ask.header)?
         do_check(mut c, arg, true, ask.nth)?
     } else if cmd == "uncheck" {
-        prep_active(mut c, dir, ask.header)?
         do_check(mut c, arg, false, ask.nth)?
     } else if cmd == "type" && ask.words.len() == 2 {
-        prep_active(mut c, dir, ask.header)?
         type_keys(mut c, arg)?
         if need_paint { c.settle()? } else { c.settle_fast()? }
         say("typed into the focused element")
     } else if cmd == "type" {
-        prep_active(mut c, dir, ask.header)?
         fill(mut c, arg, ask.words[2], ask.nth, ask.append, need_paint)?
     } else if cmd == "select" {
-        prep_active(mut c, dir, ask.header)?
         do_select(mut c, arg, ask.words[2], ask.nth)?
     } else if cmd == "upload" {
-        prep_active(mut c, dir, ask.header)?
         do_upload(mut c, arg, ask.words[2], ask.nth)?
     } else if cmd == "press" {
-        prep_active(mut c, dir, ask.header)?
         press_key_async(mut c, arg)?
         if need_paint { c.settle()? } else { c.settle_fast()? }
         say("pressed $arg")
     } else if cmd == "keydown" || cmd == "keyup" {
-        prep_active(mut c, dir, ask.header)?
         hold_key(mut c, cmd == "keydown", arg)?
         if need_paint { c.settle()? } else { c.settle_fast()? }
         say(if cmd == "keydown" { "holding $arg" } else { "released $arg" })
     } else if cmd == "mousemove" || cmd == "mousedown" || cmd == "mouseup" || cmd == "mousewheel" {
-        prep_active(mut c, dir, ask.header)?
         let did = mouse_command(mut c, ask.words)?
         if need_paint { c.settle()? } else { c.settle_fast()? }
         say(did)
     } else if cmd == "wait" {
-        prep_active(mut c, dir, ask.header)?
         if !ask.response_pattern.is_empty() {
             if ask.words.len() != 1 { fail Fail { msg: "usage: orlok wait --response PATTERN [--timeout MS]" } }
             let line = wait_for_response(mut c, ask.response_pattern.clone(), ask.timeout_ms)?
@@ -605,10 +627,8 @@ fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails {
             say(if ask.gone { "gone $arg" } else if ask.url_wait { "url matched $arg" } else { "found $arg" })
         }
     } else if cmd == "expect" {
-        prep_active(mut c, dir, ask.header)?
         handle_expect(mut c, ask, dim)?
     } else if cmd == "see" {
-        if !c.warm && has_emulation(dir) { apply_emulation(mut c, dir)? }
         let code = js_look(c, ask.find, ask.interactive, ask.changes)
         let out = c.eval(code)?.as_str() ?? ""
         say(out.clone())
@@ -622,16 +642,13 @@ fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails {
     } else if cmd == "html" {
         read_dom(mut c, arg, true)?
     } else if cmd == "pdf" {
-        if !c.warm && has_emulation(dir) { apply_emulation(mut c, dir)? }
         save_pdf(mut c, arg)?
     } else if cmd == "eval" {
-        if !c.warm && has_emulation(dir) { apply_emulation(mut c, dir)? }
         let v = c.eval(arg)?
         say(v.as_str() ?? v.encode())
     } else if cmd == "locator" {
         handle_locator(mut c, ask)?
     } else {
-        if !c.warm && has_emulation(dir) { apply_emulation(mut c, dir)? }
         shot = move arg
     }
     if ask.follow {

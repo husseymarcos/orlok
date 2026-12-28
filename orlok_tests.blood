@@ -452,6 +452,16 @@ fn visit_after(bin: str, html: str, steps: Vec<Vec<str>>, code: str) -> (str, u6
     got?
 }
 
+fn act_steps_captured(mut c: Chrome, steps: Vec<Vec<str>>, dir: str) -> str needs { World } fails { Fail } {
+    let notes = ""
+    provide { std.sys.Stdio.Capture, StdoutOutSink } {
+        for s in steps { act_attached(mut c, parse(s)?, "1280x800", dir)? }
+        let (_, e) = captured()
+        notes = e
+    }
+    move notes
+}
+
 fn look_at(bin: str, dir: str, html: str, steps: Vec<Vec<str>>, code: str) -> (str, u64) needs { World } fails { Fail } {
     let c = start(bin, dir)?
     defer Chrome.hang_up(move c)
@@ -459,15 +469,12 @@ fn look_at(bin: str, dir: str, html: str, steps: Vec<Vec<str>>, code: str) -> (s
     let began = std.sys.Clock.now()
     let opened = try open(mut c, "$dir/page.html", "", .None, dir)
     let took = std.sys.Clock.now() - began
-    let acted = try {
-        for s in steps { act_attached(mut c, parse(s)?, "1280x800", dir)? }
-    }
+    let steps_result = try act_steps_captured(mut c, steps, dir)
     let said = try c.eval(code)
-    let notes = c.state.console.notes.len()
     let _ = try c.call("Browser.close", "{}")
     opened?
-    acted?
-    if notes > 0 { fail Fail { msg: c.state.console.notes[0].clone() } }
+    let step_notes = steps_result?
+    if !step_notes.is_empty() { fail Fail { msg: step_notes.lines()[0].clone() } }
     (said?.as_str() ?? "", took)
 }
 
@@ -1993,10 +2000,15 @@ fn seek_all(mut c: Chrome, dir: str, cases: Vec<Vec<str>>) -> Vec<str> needs { W
     for words in cases {
         let _ = c.eval_top("log=[];mail.value=bill.value='';document.querySelectorAll('[type=file]').forEach(e=>e.value='');0")?
         c.state.console.notes = []
+        let noted = ""
         try {
-            act_attached(mut c, parse(words)?, "1280x800", dir)?
+            provide { std.sys.Stdio.Capture, StdoutOutSink } {
+                act_attached(mut c, parse(words)?, "1280x800", dir)?
+                let (_, e) = captured()
+                noted = if e.is_empty() { "" } else { "n" }
+            }
             let did = c.eval_top("[...log,mail.value&&'mail',bill.value&&'bill',[...document.querySelectorAll('[type=file]')].map(e=>e.files[0]?.name).join('')].filter(Boolean).join()")?.as_str() ?? ""
-            out.push(if c.state.console.notes.is_empty() { move did } else { "$did +" })
+            out.push(if noted.is_empty() { move did } else { "$did +" })
         } catch { Fail { msg } => out.push(move msg) }
     }
     move out
@@ -3109,9 +3121,12 @@ fn spa_walk(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
         changes_out = move o2
     }
     let miss_note = ""
-    let _ = try act_attached(mut c, parse(["click", "NoSuchButton"])?, "1280x800", dir)
-    for n in std.mem.replace(mut c.state.console.notes, []) {
-        if n.starts_with("nearby:") { miss_note = move n }
+    provide { std.sys.Stdio.Capture, StdoutOutSink } {
+        let _ = try act_attached(mut c, parse(["click", "NoSuchButton"])?, "1280x800", dir)
+        let (_, e) = captured()
+        for n in e.lines() {
+            if n.starts_with("nearby:") { miss_note = n.clone() }
+        }
     }
     let clicked = c.eval("window.__clicked || ''")?.as_str() ?? ""
     "$out\n---CHANGES---\n$changes_out\n---CLICKED---\n$clicked\n---NOTE---\n$miss_note"

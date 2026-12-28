@@ -280,57 +280,16 @@ fn handle_client(mut c: Chrome, client: std.os.Fd, dim: str, dir: str, used: Opt
         let _ = try send_pkt(client, 88u8, [0u8])
         return false
     }
-    let _ = try drain_chrome(mut c)
-    if !c.state.opened.is_empty() { let _ = try to_front(mut c) }
-    c.state.opened = []
     let code = 0u8
     let keep = true
     provide { SockStdio(client), SockOutSink(client) } {
         try {
             let ask = parse(args)?
             if used is .Some(fd) { touch_fd(fd, ask.timeout_ms) } else { touch(dir, ask.timeout_ms) }
-            let cmd = if ask.words.is_empty() { "" } else { ask.words[0].clone() }
-            if cmd == "console" {
-                let _ = try drain_chrome(mut c)
-                if ask.words.len() == 2 && ask.words[1] == "clear" {
-                    c.state.console.logs = []
-                    let _ = try std.sys.Fs.remove("$dir/console.log")
-                    say("cleared console log")
-                } else {
-                    let _ = try flush_session(mut c, dir, false, false)
-                                        handle_console(ask, dir)?
-                }
-            } else if cmd == "network" {
-                let _ = try drain_chrome(mut c)
-                if ask.words.len() == 2 && ask.words[1] == "clear" {
-                    c.state.net.net_log = []
-                    c.state.net.entries = []
-                    let _ = try std.sys.Fs.remove("$dir/network.log")
-                    let _ = try std.sys.Fs.remove("$dir/network.json")
-                    say("cleared network log")
-                } else {
-                    load_my_entries(mut c, dir)
-                    finish_bodies(mut c, net_fetch_index(ask))
-                    let _ = try flush_session(mut c, dir, false, true)
-                                        handle_network(ask, dir)?
-                    if ask.words.len() == 3 && ask.words[1] == "replay" {
-                        c.state.net.routes = []
-                        let _ = c.call("Fetch.disable", "{}")?
-                        apply_routes(mut c, dir)?
-                    }
-                }
-            } else {
-                act_attached(mut c, ask, dim, dir)?
-                let _ = try flush_session(mut c, dir, false, false)
-            }
-            for dl in c.state.downloads { say_download(dir, dl) }
-            c.state.downloads = []
-            for n in c.state.console.notes { std.sys.Stdio.eprintln(n) }
-            c.state.console.notes = []
+            act_attached(mut c, ask, dim, dir)?
+            let _ = try flush_session(mut c, dir, false, false)
         } catch {
             Fail { msg } => {
-                for n in c.state.console.notes { std.sys.Stdio.eprintln(n) }
-                c.state.console.notes = []
                 std.sys.Stdio.eprintln("orlok: $msg")
                 code = 1u8
                 if msg.contains("closed the connection") { keep = false }
