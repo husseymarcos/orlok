@@ -885,9 +885,7 @@ fn Chrome.land(mut c: Chrome) needs { Wire } fails { Fail } {
 
 fn Chrome.settle_mode(mut c: Chrome, paint: bool) needs { Wire } fails { Fail } {
     let until = std.sys.Clock.now() + PATIENCE
-    let check_js = if c.warm && c.state.frame.context_id == 0 {
-        if paint { "__orlok_kit.settle()" } else { "__orlok_kit.settleFast()" }
-    } else if paint { SETTLED } else { SETTLED_FAST }
+    let check_js = js_settle(c, paint)
     while std.sys.Clock.now() < until {
         if !c.state.nav.loaded || c.state.nav.loading.len() > 0 || c.state.nav.downloading.len() > 0 {
             let stuck = std.sys.Clock.now() + STUCK

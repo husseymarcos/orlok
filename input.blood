@@ -137,12 +137,7 @@ fn do_select(mut c: Chrome, field: str, option: str, nth: u64) needs { World } f
 }
 
 fn do_upload(mut c: Chrome, field: str, files_arg: str, nth: u64) needs { World } fails { Fail } {
-    let code = if c.warm && c.state.frame.context_id == 0 {
-        "__orlok_kit.upload(${quote(field)},$nth,${quote(c.state.frame.part)})"
-    } else {
-        let js = "(q,nth,part)=>{${EYES}${SEEK}const hits=seek(q,'file',part),el=nth?hits[nth-1]:hits[0];if(!el)return null;window.__orlok_up=el;return names(el)[0]||el.name||'file'}"
-        "($js)(${quote(field)},$nth,${quote(c.state.frame.part)})"
-    }
+    let code = js_upload(c, field, nth)
     let found = try { c.eval(code)? } catch { Fail { msg } => fail Fail { msg: stale_msg(msg, field) } }
     if found is std.json.Value.Null { fail Fail { msg: "can't find file input \"$field\"" } }
     let name = found.as_str() ?? "file"

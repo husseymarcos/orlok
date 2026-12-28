@@ -1,8 +1,5 @@
 namespace orlok
 
-/// Judges a URL or title pattern in the page, where `/pattern/flags` and globs (`*`) both work.
-/// Returns `{pass, found}`, or `{error}` for a pattern the page cannot compile.
-const PAGE_PROBE: str = r##"((mode,want)=>{try{const flat=s=>(s||"").replace(/\s+/g," ").trim();const s=mode==="url"?location.href:document.title;const m=/^\/(.+)\/([a-z]*)$/s.exec(want);if(m)return{pass:new RegExp(m[1],m[2].replace(/[gy]/g,"")).test(s),found:s};if(mode==="url"&&want.includes("*")){const g="^"+want.split("*").map(p=>p.replace(/[.+?^$()|[\]\\]/g,"\\$&").replace(/\{/g,"\\{").replace(/\}/g,"\\}")).join(".*")+"$";return{pass:new RegExp(g).test(s),found:s}}return{pass:flat(s).toLowerCase().includes(flat(want).toLowerCase()),found:s}}catch(e){return{error:e.message}}})"##
 
 fn expect_budget(timeout_ms: u64) -> u64 {
     if timeout_ms > 0 { timeout_ms * MS } else { PATIENCE }
@@ -32,21 +29,13 @@ fn count_of(s: str) -> Option<u64> {
 /// Asks the page what matches `q` in `c.state.frame.part`: every best match, visible or not, with
 /// its name, visibility, disabled and checked state, and (for text/value) the verdict.
 fn probe_element(mut c: Chrome, q: str, mode: str, want: str, nth: u64) -> std.json.Value needs { World } fails { Fail } {
-    let code = if c.warm && c.state.frame.context_id == 0 {
-        "__orlok_kit.expect(${quote(q)},${quote(c.state.frame.part)},$nth,${quote(mode)},${quote(want)})"
-    } else {
-        "((q,part,nth,mode,want)=>{${EYES}${SEEK}${EXPECT}return probe(q,part,nth,mode,want)})(${quote(q)},${quote(c.state.frame.part)},$nth,${quote(mode)},${quote(want)})"
-    }
+    let code = js_expect(c, q, mode, want, nth)
     let r = try { c.eval(code)? } catch { Fail { msg } => if torn_down(msg) { std.json.Value.Null } else { fail Fail { msg } } }
     move r
 }
 
 fn probe_page(mut c: Chrome, mode: str, want: str) -> (bool, str) needs { World } fails { Fail } {
-    let code = if c.warm && c.state.frame.context_id == 0 {
-        "__orlok_kit.page(${quote(mode)},${quote(want)})"
-    } else {
-        "${PAGE_PROBE}(${quote(mode)},${quote(want)})"
-    }
+    let code = js_page_probe(c, mode, want)
     let r = c.eval(code)?
     let err = text_of(r, "error")
     if !err.is_empty() { fail Fail { msg: "invalid pattern \"$want\" ($err)" } }

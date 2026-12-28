@@ -624,11 +624,7 @@ fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails {
         handle_expect(mut c, ask, dim)?
     } else if cmd == "see" {
         if !c.warm && there("$dir/emulate.json") { apply_emulation(mut c, dir)? }
-        let code = if c.warm && c.state.frame.context_id == 0 {
-            "__orlok_kit.look(${quote(ask.find)},${ask.interactive},${quote(ask.part)},${ask.changes})"
-        } else {
-            "((find,interactive,part,changes)=>{$EYES$SEEK const body=(()=>{$LOOK})();return (find||changes)?body:location.href+\"\\n\"+document.title+\"\\n\"+body})(${quote(ask.find)},${ask.interactive},${quote(ask.part)},${ask.changes})"
-        }
+        let code = js_look(c, ask.find, ask.interactive, ask.changes)
         let out = c.eval(code)?.as_str() ?? ""
         say(out)
     } else if cmd == "url" {
@@ -679,25 +675,12 @@ fn history_step(mut c: Chrome, delta: i64) needs { World } fails { Fail } {
 }
 
 fn read_dom(mut c: Chrome, target: str, want_html: bool) needs { World } fails { Fail } {
-    if c.warm && c.state.frame.context_id == 0 {
-        if target.is_empty() {
-            say(c.eval("__orlok_kit.read(\"\",\"\",$want_html)")?.as_str() ?? "")
-            return
-        }
-        let js = "__orlok_kit.read(${quote(target)},${quote(c.state.frame.part)},$want_html)"
-        let v = try { c.eval(js)? } catch { Fail { msg } => fail Fail { msg: stale_msg(msg, target) } }
-        if v is std.json.Value.Null { fail Fail { msg: "can't find ${c.named(target)} on the page" } }
-        say(v.as_str() ?? "")
-        return
-    }
-    let get = if want_html { "el.outerHTML" } else { "words(el)" }
+    let code = js_read(c, target, want_html)
     if target.is_empty() {
-        let code = if want_html { "document.documentElement.outerHTML" } else { "(()=>{${EYES}return words(document.body)||''})()" }
         say(c.eval(code)?.as_str() ?? "")
         return
     }
-    let js = "(()=>{${EYES}${SEEK}const el=seek(${quote(target)},'read',${quote(c.state.frame.part)})[0];return el?$get:null})()"
-    let v = try { c.eval(js)? } catch { Fail { msg } => fail Fail { msg: stale_msg(msg, target) } }
+    let v = try { c.eval(code)? } catch { Fail { msg } => fail Fail { msg: stale_msg(msg, target) } }
     if v is std.json.Value.Null { fail Fail { msg: "can't find ${c.named(target)} on the page" } }
     say(v.as_str() ?? "")
 }
@@ -800,11 +783,7 @@ fn eval_find(mut c: Chrome, code: str, q: str) -> std.json.Value needs { Wire } 
 }
 
 fn find(mut c: Chrome, q: str, typing: bool, val: str, nth: u64, append: bool) -> std.json.Value needs { World } fails { Fail } {
-    let code = if c.warm && c.state.frame.context_id == 0 {
-        "__orlok_kit.find(${quote(q)},$typing,${quote(val)},$nth,$append,${quote(c.state.frame.part)})"
-    } else {
-        "(async(q,typing,val,nth,append,part)=>{$EYES$SEEK$STILL$FIND})(${quote(q)},$typing,${quote(val)},$nth,$append,${quote(c.state.frame.part)})"
-    }
+    let code = js_find(c, q, typing, val, nth, append)
     // On a page that settled a while ago and has nothing loading, a missing element is missing:
     // retrying for PATIENCE/2 would only delay the failure. A fresh page keeps the full wait, so
     // elements a script renders right after loading, or after a delayed navigation, are still found.
@@ -899,11 +878,7 @@ fn wait_for(mut c: Chrome, text: str, gone: bool, url_wait: bool, timeout_ms: u6
     }
     // Plain text can run across elements, so it is looked up in the text of the page or of the part.
     // A reference from `see` is looked up as itself.
-    let code = if c.warm && c.state.frame.context_id == 0 {
-        "__orlok_kit.wait(${quote(text)},${quote(c.state.frame.part)})"
-    } else {
-        "((q,part)=>{${EYES}${SEEK}if(/^e\\d+$/.test(q)||/^(css|role|testid|label|placeholder|text)=/.test(q))return!!seek(q,'wait',part).length;return(part?parts(part):[document.body]).some(e=>low(words(e)).includes(low(q)))})(${quote(text)},${quote(c.state.frame.part)})"
-    }
+    let code = js_wait(c, text)
     let nap = 5u64
     while true {
         let present = false
@@ -927,30 +902,6 @@ fn ascii_lower(s: str) -> str {
     }
     let low = std.text.from_utf8_slice(out.view_of()) ?? s.clone()
     low
-}
-
-/// The entry lines of `see` output matching `find` (case-insensitive), each with the line before and
-/// after it; the URL and title lines go. `(no matches)` when nothing matches.
-fn filter_see(out: str, find: str) -> str {
-    let lines = out.split("\n")
-    if lines.len() <= 2 { return "(no matches)" }
-    let want = ascii_lower(find)
-    let keep: Set<u64> = Set.new<u64>()
-    for i in 2..lines.len() {
-        if lines[i].contains(find) || ascii_lower(lines[i]).contains(want) {
-            let _ = keep.insert(i)
-            if i > 2 { let _ = keep.insert(i - 1) }
-            if i + 1 < lines.len() { let _ = keep.insert(i + 1) }
-        }
-    }
-    let shown = ""
-    for i in 2..lines.len() {
-        if keep.contains(i) {
-            if !shown.is_empty() { shown = "$shown\n" }
-            shown = "$shown${lines[i]}"
-        }
-    }
-    if shown.is_empty() { "(no matches)" } else { move shown }
 }
 
 /// Width and height in pixels, read from the header of a PNG or JPEG.

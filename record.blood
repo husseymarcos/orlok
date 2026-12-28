@@ -576,7 +576,7 @@ fn rec_line(ev: std.json.Value) -> str {
 
 /// Listens in the top page for what a person does there, and outlines each element as it is taken down.
 fn record_install(mut c: Chrome) needs { Wire } fails { Fail } {
-    let _ = c.eval_top("(()=>{${EYES}${SEEK}${BEST}${HIGHLIGHT}${RECORDER}})()")?
+    let _ = c.eval_top(js_recorder())?
 }
 
 fn record_uninstall(mut c: Chrome) needs { Wire } fails { Fail } {
@@ -598,7 +598,7 @@ fn record_drain(mut c: Chrome) -> Vec<std.json.Value> needs { Wire } fails { Fai
 
 /// The best TEXT for the element `q` finds, which match it is, and an outline left on the page.
 fn best_locator(mut c: Chrome, q: str, nth: u64) -> (str, u64) needs { World } fails { Fail } {
-    let code = "(()=>{${EYES}${SEEK}${BEST}${HIGHLIGHT}const hits=seek(${quote(q)},'press',${quote(c.state.frame.part)});const el=${nth}?hits[${nth}-1]:hits[0];if(!el)return{found:0};window.__orlok_hl(el,0);const r=loc_try(el,'press');return r?{found:1,loc:r.loc,nth:r.nth}:{found:1,loc:first(el)||el.tagName.toLowerCase(),nth:0}})()"
+    let code = js_locator(q, nth, c.state.frame.part)
     let r = c.eval(code)?
     if num_of(r, "found") == 0.0 { fail Fail { msg: "can't find ${c.named(q)} on the page; run: orlok see" } }
     (text_of(r, "loc"), num_of(r, "nth").to_u64())

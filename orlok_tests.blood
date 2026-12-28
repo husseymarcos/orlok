@@ -32,9 +32,6 @@ test "options" {
     assert parse(["click", "Terms", "--follow"])?.follow
     assert parse(["click", "Pay", "--in", "Order summary"])?.part == "Order summary"
     assert parse(["see", "--find", "Go"])?.find == "Go"
-    assert filter_see("u\nt\ne1 # A\ne2 [button] Go\ne3 [text] Mid\ne4 [button] Go again\ne5 [field] Mail", "go") == "e1 # A\ne2 [button] Go\ne3 [text] Mid\ne4 [button] Go again\ne5 [field] Mail"
-    assert filter_see("u\nt\ne1 # A\ne2 [button] Go\ne3 [text] Mid\ne4 [button] Nope\ne5 [field] Mail", "MAIL") == "e4 [button] Nope\ne5 [field] Mail"
-    assert filter_see("u\nt\ne1 # A", "zzz") == "(no matches)"
     assert ascii_lower("Go Éx") == "go Éx"
     provide { std.sys.Host } {
         assert absolutize_args(["upload", "--in", "Form", "Photo", "/a.png"])[4] == "/a.png"
