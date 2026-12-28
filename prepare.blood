@@ -382,3 +382,34 @@ fn keep_options(ask: Ask, dir: str, started: bool) needs { std.sys.Fs } fails { 
     }
     save_str_map("$dir/proxy.json", map)?
 }
+
+/// Persisted dialog policy (`accept`, `dismiss`, or `prompt TEXT`).
+fn handle_dialog(ask: Ask, dir: str) needs { World } fails { Fail } {
+    if ask.words.len() < 2 { fail Fail { msg: "usage: orlok dialog accept|dismiss|prompt TEXT|reset" } }
+    let sub = ask.words[1].clone()
+    if sub == "reset" {
+        let _ = try std.sys.Fs.remove("$dir/dialog.json")
+        say("dialog reset (dismiss)")
+        return
+    }
+    let map: Map<str, str> = Map.new<str, str>()
+    if sub == "accept" || sub == "dismiss" {
+        let _ = map.insert("mode", sub.clone())
+    } else if sub == "prompt" {
+        if ask.words.len() != 3 { fail Fail { msg: "usage: orlok dialog prompt TEXT" } }
+        let _ = map.insert("mode", "accept")
+        let _ = map.insert("text", ask.words[2].clone())
+    } else {
+        fail Fail { msg: "usage: orlok dialog accept|dismiss|prompt TEXT|reset" }
+    }
+    save_str_map("$dir/dialog.json", map)?
+    say("dialog $sub")
+}
+
+fn load_dialog_policy(mut c: Chrome, dir: str) needs { std.sys.Fs } {
+    let map = load_str_map("$dir/dialog.json")
+    let m = map.get("mode") ?? ""
+    if !m.is_empty() { c.state.dialog.dialog_mode = move m }
+    let t = map.get("text") ?? ""
+    if !t.is_empty() { c.state.dialog.dialog_text = move t }
+}

@@ -522,8 +522,7 @@ fn flush_net_log(dir: str, lines: Vec<str>) needs { std.sys.Fs } {
 
 const NETWORK_USAGE: str = "usage: orlok network [N|clear|save FILE.har|replay FILE.har]"
 
-/// Fast path: decode the wire shape directly into entries. Malformed or oddly typed files fall
-/// back to the tolerant reader below, which defaults bad fields like the old reader did.
+/// Decodes the wire shape directly into entries; a malformed file reads as no entries.
 fn load_entries(dir: str) -> Vec<NetEntry> needs { std.sys.Fs } {
     let raw = try { std.sys.Fs.read_text("$dir/network.json")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return [] }
     let parsed: Result<Vec<NetEntry>, std.json.Bad> = try std.json.decode<Vec<NetEntry>>(raw)
@@ -531,37 +530,7 @@ fn load_entries(dir: str) -> Vec<NetEntry> needs { std.sys.Fs } {
         .Ok(v) => return move v,
         .Err(_) => {}
     }
-    load_entries_legacy(raw)
-}
-
-fn load_entries_legacy(raw: str) -> Vec<NetEntry> needs { std.sys.Fs } {
-    let out: Vec<NetEntry> = []
-    let doc = try { std.json.decode_value_bytes(std.bytes.of_str(raw), 50)? } catch { std.json.Bad { .. } => return move out }
-    let i = 0u64
-    while true {
-        let .Some(item) = at_index(doc, i) else { break }
-        out.push(NetEntry {
-            method: text_of(item, "method"),
-            url: text_of(item, "url"),
-            status: num_of(item, "status").to_u64(),
-            failed: dig(item, "failed").as_bool() ?? false,
-            done: dig(item, "done").as_bool() ?? false,
-            error: text_of(item, "error"),
-            req_headers: strs_from_json(dig(item, "reqHeaders")),
-            resp_headers: strs_from_json(dig(item, "respHeaders")),
-            req_body: text_of(item, "reqBody"),
-            resp_body: text_of(item, "respBody"),
-            resp_b64: dig(item, "respB64").as_bool() ?? false,
-            body_fetched: dig(item, "fetched").as_bool() ?? false,
-            mime: text_of(item, "mime"),
-            started_wall: num_of(item, "wall"),
-            started_ts: num_of(item, "ts"),
-            ended_ts: num_of(item, "endTs"),
-            encoded_len: num_of(item, "encLen").to_u64(),
-        })
-        i = i + 1
-    }
-    move out
+    []
 }
 
 fn push_str_array_json(mut out: std.bytes.Bytes, items: Vec<str>) {
@@ -1108,91 +1077,4 @@ fn handle_network_list(dir: str) needs { World } {
         out.push_str(l)
     }
     say(bytes_str(mut out))
-}
-
-/// Persisted dialog policy (`accept`, `dismiss`, or `prompt TEXT`).
-fn handle_dialog(ask: Ask, dir: str) needs { World } fails { Fail } {
-    if ask.words.len() < 2 { fail Fail { msg: "usage: orlok dialog accept|dismiss|prompt TEXT|reset" } }
-    let sub = ask.words[1].clone()
-    if sub == "reset" {
-        let _ = try std.sys.Fs.remove("$dir/dialog.json")
-        say("dialog reset (dismiss)")
-        return
-    }
-    let map: Map<str, str> = Map.new<str, str>()
-    if sub == "accept" || sub == "dismiss" {
-        let _ = map.insert("mode", sub.clone())
-    } else if sub == "prompt" {
-        if ask.words.len() != 3 { fail Fail { msg: "usage: orlok dialog prompt TEXT" } }
-        let _ = map.insert("mode", "accept")
-        let _ = map.insert("text", ask.words[2].clone())
-    } else {
-        fail Fail { msg: "usage: orlok dialog accept|dismiss|prompt TEXT|reset" }
-    }
-    save_str_map("$dir/dialog.json", map)?
-    say("dialog $sub")
-}
-
-fn load_dialog_policy(mut c: Chrome, dir: str) needs { std.sys.Fs } {
-    let map = load_str_map("$dir/dialog.json")
-    let m = map.get("mode") ?? ""
-    if !m.is_empty() { c.state.dialog.dialog_mode = move m }
-    let t = map.get("text") ?? ""
-    if !t.is_empty() { c.state.dialog.dialog_text = move t }
-}
-
-/// Splits a batch line into shell-like tokens supporting single and double quotes.
-fn split_line(line: str) -> Vec<str> {
-    let out: Vec<str> = []
-    let b: [u8] = line
-    let i = 0u64
-    let n = b.len()
-    while i < n {
-        while i < n && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 13u8) { i = i + 1 }
-        if i >= n || b[i] == 35u8 { break }
-        let tok = std.bytes.Bytes.new()
-        let quote_ch = 0u8
-        while i < n {
-            let ch = b[i]
-            if quote_ch != 0u8 {
-                if ch == quote_ch {
-                    quote_ch = 0u8
-                } else if ch == 92u8 && quote_ch == 34u8 && i + 1 < n {
-                    i = i + 1
-                    tok.push_byte(b[i])
-                } else {
-                    tok.push_byte(ch)
-                }
-            } else if ch == 34u8 || ch == 39u8 {
-                quote_ch = ch
-            } else if ch == 32u8 || ch == 9u8 || ch == 13u8 {
-                break
-            } else {
-                tok.push_byte(ch)
-            }
-            i = i + 1
-        }
-        let s = try { std.text.from_utf8_slice(tok.view_of())? } catch { std.Malformed { .. } => "" }
-        out.push(move s)
-    }
-    move out
-}
-
-/// Runs multiple commands from stdin sequentially over one persistent Chrome connection.
-fn handle_batch(mut c: Chrome, dim: str, dir: str) needs { World } fails { Fail } {
-    let buf = std.bytes.Bytes.new()
-    try {
-        while std.sys.Stdio.read_in(mut buf)? > 0 {}
-    } catch { std.sys.IoError { .. } => fail Fail { msg: "could not read stdin" } }
-    let text = try { std.text.from_utf8_slice(buf.view_of())? } catch { std.Malformed { .. } => fail Fail { msg: "stdin is not valid UTF-8" } }
-    for line in text.lines() {
-        let tokens = split_line(line)
-        if tokens.is_empty() { continue }
-        let sub = parse(tokens)?
-        let cmd = if sub.words.is_empty() { "" } else { sub.words[0].clone() }
-        if !valid_arity(cmd, sub.words.len()) { fail Fail { msg: "invalid batch command: $cmd" } }
-        if cmd == "record" { fail Fail { msg: "record can't run in batch; run it on its own" } }
-        touch(dir, sub.timeout_ms)
-        act_attached(mut c, sub, dim, dir)?
-    }
 }

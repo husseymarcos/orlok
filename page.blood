@@ -963,3 +963,59 @@ fn save(file: str, data: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError }
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.write_all(fd, data)?
 }
+
+/// Splits a batch line into shell-like tokens supporting single and double quotes.
+fn split_line(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = line
+    let i = 0u64
+    let n = b.len()
+    while i < n {
+        while i < n && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 13u8) { i = i + 1 }
+        if i >= n || b[i] == 35u8 { break }
+        let tok = std.bytes.Bytes.new()
+        let quote_ch = 0u8
+        while i < n {
+            let ch = b[i]
+            if quote_ch != 0u8 {
+                if ch == quote_ch {
+                    quote_ch = 0u8
+                } else if ch == 92u8 && quote_ch == 34u8 && i + 1 < n {
+                    i = i + 1
+                    tok.push_byte(b[i])
+                } else {
+                    tok.push_byte(ch)
+                }
+            } else if ch == 34u8 || ch == 39u8 {
+                quote_ch = ch
+            } else if ch == 32u8 || ch == 9u8 || ch == 13u8 {
+                break
+            } else {
+                tok.push_byte(ch)
+            }
+            i = i + 1
+        }
+        let s = try { std.text.from_utf8_slice(tok.view_of())? } catch { std.Malformed { .. } => "" }
+        out.push(move s)
+    }
+    move out
+}
+
+/// Runs multiple commands from stdin sequentially over one persistent Chrome connection.
+fn handle_batch(mut c: Chrome, dim: str, dir: str) needs { World } fails { Fail } {
+    let buf = std.bytes.Bytes.new()
+    try {
+        while std.sys.Stdio.read_in(mut buf)? > 0 {}
+    } catch { std.sys.IoError { .. } => fail Fail { msg: "could not read stdin" } }
+    let text = try { std.text.from_utf8_slice(buf.view_of())? } catch { std.Malformed { .. } => fail Fail { msg: "stdin is not valid UTF-8" } }
+    for line in text.lines() {
+        let tokens = split_line(line)
+        if tokens.is_empty() { continue }
+        let sub = parse(tokens)?
+        let cmd = if sub.words.is_empty() { "" } else { sub.words[0].clone() }
+        if !valid_arity(cmd, sub.words.len()) { fail Fail { msg: "invalid batch command: $cmd" } }
+        if cmd == "record" { fail Fail { msg: "record can't run in batch; run it on its own" } }
+        touch(dir, sub.timeout_ms)
+        act_attached(mut c, sub, dim, dir)?
+    }
+}
