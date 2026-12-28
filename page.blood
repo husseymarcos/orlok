@@ -127,13 +127,13 @@ fn enable_async(mut c: Chrome) needs { std.sys.Net, std.sys.Random } fails { Fai
     let _ = c.post("Target.setDiscoverTargets", "{\"discover\":true,\"filter\":[{\"type\":\"page\"}]}")?
     let _ = c.post("Log.enable", "{}")?
     let sync = c.post("Runtime.enable", "{}")?
-    c.wire.sync = .Waiting { id: sync }
+    c.wait_sync(sync)
     c.state.console.notes = []
 }
 
 fn attach(mut c: Chrome, target: str) needs { Wire } fails { Fail } {
     let r = c.call("Target.attachToTarget", "{\"flatten\":true,\"targetId\":${quote(target)}}")?
-    c.wire.tab = text_of(r, "sessionId")
+    c.use_session(text_of(r, "sessionId"))
     c.state.net.prepared = PreparedCache {}
     c.state.net.scripts = []
     enable_async(mut c)?
@@ -717,7 +717,7 @@ fn new_tab(mut c: Chrome, size: str, had: Option<OpenTab>, dir: str) -> str need
     save_size(dir, id, want)?
     invalidate_tab_switch(dir)
     load_dialog_policy(mut c, dir)
-    let same = !c.wire.tab.is_empty() && id == c.state.page
+    let same = !c.session_id().is_empty() && id == c.state.page
     c.state.page = id.clone()
     if !same { attach(mut c, id)? }
     move want

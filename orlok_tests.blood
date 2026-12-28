@@ -3284,3 +3284,115 @@ test "script helpers choose warm kit or cold source in one place" {
     assert js_frame("css=iframe").contains("__orlok_f")
 }
 
+test "a scripted Chrome answers calls and records what was sent" {
+    provide { std.sys.Host } {
+        let c = Chrome.scripted()?
+        errdefer Chrome.hang_up(move c)
+        c.on("Runtime.evaluate", "{\"result\":{\"type\":\"string\",\"value\":\"hi\"}}")
+        let v = c.eval("1+1")?
+        assert v.as_str() == .Some("hi")
+        let sent = c.sent_bodies()
+        assert sent.len() == 1
+        assert sent[0].contains("\"method\":\"Runtime.evaluate\"")
+        assert sent[0].contains("\"id\":1")
+        c.on_error("Page.navigate", "no such page")
+        assert (try c.call("Page.navigate", "{}")).is_err()
+        Chrome.hang_up(move c)
+    }
+}
+
+test "settle through a scripted Chrome reads the page address, and notes events on the way" {
+    provide { std.sys.Host } {
+        let c = Chrome.scripted()?
+        errdefer Chrome.hang_up(move c)
+        c.queue("{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"type\":\"log\",\"args\":[{\"value\":\"hello\"}]}}")
+        c.on("Runtime.evaluate", "{\"result\":{\"type\":\"string\",\"value\":\"https://x.test/\\nMy Title\"}}")
+        c.settle()?
+        assert c.state.nav.page_url == "https://x.test/"
+        assert c.state.nav.page_title == "My Title"
+        assert c.state.console.logs.len() == 1
+        assert c.state.console.logs[0] == "[log] hello"
+        Chrome.hang_up(move c)
+    }
+}
+
+fn fast_find_budget(mut c: Chrome) {
+    c.state.nav.settled_at = 1
+}
+
+test "find through a scripted Chrome retries, survives a stale context, and reports covered" {
+    provide { std.sys.Host } {
+        let c = Chrome.scripted()?
+        errdefer Chrome.hang_up(move c)
+        fast_find_budget(mut c)
+        c.on("Runtime.evaluate", "{\"result\":{\"type\":\"object\",\"value\":{\"found\":1,\"coords\":{\"point\":{\"x\":0,\"y\":0}}}}}")
+        c.on("Runtime.evaluate", "{\"result\":{\"type\":\"object\",\"value\":{\"found\":1,\"coords\":{\"point\":{\"x\":10,\"y\":20}},\"name\":\"Save\"}}}")
+        let hit = find(mut c, "Save", false, "", 0, false)?
+        assert num_of(hit, "coords.point.x") == 10.0
+        c.on_error("Runtime.evaluate", "Execution context was destroyed")
+        c.on("Runtime.evaluate", "{\"result\":{\"type\":\"object\",\"value\":{\"found\":1,\"coords\":{\"point\":{\"x\":30,\"y\":40}},\"name\":\"Save\"}}}")
+        let hit2 = find(mut c, "Save", false, "", 0, false)?
+        assert num_of(hit2, "coords.point.x") == 30.0
+        for _ in 0..40 {
+            c.on("Runtime.evaluate", "{\"result\":{\"type\":\"object\",\"value\":{\"found\":1,\"covered\":\"Dialog\",\"coords\":{\"point\":{\"x\":0,\"y\":0}}}}}")
+        }
+        let got = try find(mut c, "Save", false, "", 0, false)
+        assert got.is_err()
+        let msg = match got { .Ok(_) => "", .Err(e) => e.msg.clone() }
+        assert msg.contains("covered by")
+        Chrome.hang_up(move c)
+    }
+}
+
+test "expect through a scripted Chrome waits for the verdict, then reports it" {
+    provide { std.sys.Host } {
+        let c = Chrome.scripted()?
+        errdefer Chrome.hang_up(move c)
+        let ask = parse(["expect", "Save", "visible", "--timeout", "5000"])?
+        c.on("Runtime.evaluate", "{\"result\":{\"type\":\"object\",\"value\":{\"hits\":[]}}}")
+        c.on("Runtime.evaluate", "{\"result\":{\"type\":\"object\",\"value\":{\"hits\":[{\"name\":\"Save\",\"seen\":true,\"dis\":false,\"chk\":false}]}}}")
+        expect_wait(mut c, ask, "Save", "visible", "state", "")?
+        let failing = parse(["expect", "Save", "visible", "--timeout", "200"])?
+        let got = try expect_wait(mut c, failing, "Save", "visible", "state", "")
+        assert got.is_err()
+        let msg = match got { .Ok(_) => "", .Err(e) => e.msg.clone() }
+        assert msg.contains("expected")
+        Chrome.hang_up(move c)
+    }
+}
+
+test "finish_bodies through a scripted Chrome stores the body it asked for" {
+    provide { std.sys.Host } {
+        let c = Chrome.scripted()?
+        errdefer Chrome.hang_up(move c)
+        c.state.net.entries.push(NetEntry { method: "GET", url: "https://x.test/a", status: 200, done: true, encoded_len: 5 })
+        let _ = c.state.net.req_index.insert("r1", 0)
+        c.on("Network.getResponseBody", "{\"body\":\"hello\",\"base64Encoded\":false}")
+        finish_bodies(mut c, .One { index: 0 })
+        assert c.state.net.entries[0].resp_body == "hello"
+        assert c.state.net.entries[0].body_fetched
+        let sent = c.sent_bodies()
+        assert sent.len() == 1 && sent[0].contains("Network.getResponseBody")
+        Chrome.hang_up(move c)
+    }
+}
+
+test "following an opened tab through scripted Chromes lands on the new page" {
+    provide { std.sys.Host } {
+        let c = Chrome.scripted()?
+        errdefer Chrome.hang_up(move c)
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = "${tmp.path()}/b"
+        try { std.sys.Fs.make_dir_all(dir.clone())? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not make $dir" } }
+        let next = Chrome.scripted()?
+        next.on("Browser.getWindowForTarget", "{\"windowId\":7}")
+        next.on("Browser.getVersion", "{\"product\":\"HeadlessChrome/143\"}")
+        next.on("Runtime.evaluate", "{\"result\":{\"type\":\"string\",\"value\":\"https://new.test/\\nNew\"}}")
+        next.on("Target.getTargets", "{\"targetInfos\":[{\"targetId\":\"t2\",\"type\":\"page\",\"url\":\"https://new.test/\",\"title\":\"New\"}]}")
+        follow_into(mut c, move next, "t2", "", "1280x800", dir.clone(), true)?
+        assert c.state.page == "t2"
+        assert c.state.nav.page_url == "https://new.test/"
+        Chrome.hang_up(move c)
+    }
+}

@@ -215,10 +215,11 @@ fn serve(dir: str, port: u16, tid: str, dim: str) needs { World } fails { Fail }
 
         let poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not open poller" } }
     defer { let _ = try std.sys.Poll.close(mut poller) }
+    let chrome_ready = c.register_with(mut poller, std.sys.Token { raw: 2 })
     try {
         std.sys.Poll.register_fd(mut poller, listener.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
-        std.sys.Poll.register_fd(mut poller, c.wire.fd.borrow(), std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
     } catch { std.sys.IoError { .. } => fail Fail { msg: "could not register poll fds" } }
+    if !chrome_ready { fail Fail { msg: "could not register poll fds" } }
 
     let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(4)
     let alive = true
@@ -249,24 +250,12 @@ fn serve(dir: str, port: u16, tid: str, dim: str) needs { World } fails { Fail }
     completed = true
 }
 
-fn Chrome.buffered_frame(c: Chrome) -> bool {
-    read_frame(c.wire.rx.view_of(), c.wire.at) is .Some(_)
-}
-
-fn Chrome.drain_step(mut c: Chrome) -> bool needs { Wire } fails { Fail } {
-    if !c.buffered_frame() {
-        c.wire.ready.clear()
-        let ready = try { std.sys.Poll.wait(mut c.wire.poller, mut c.wire.ready, .Some(0))? } catch { std.sys.IoError { .. } => fail Fail { msg: "Chrome closed the connection" } }
-        if ready == 0 { return false }
-    }
-    let now = std.sys.Clock.now()
-    let .Some(m) = c.next(now)? else { return false }
-    if m.get_view("id") is .None { c.note(m)? }
-    true
-}
-
 fn drain_chrome(mut c: Chrome) needs { Wire } fails { Fail } {
-    while c.drain_step()? {}
+    let now = std.sys.Clock.now()
+    while true {
+        let .Some(m) = c.next(now)? else { break }
+        if m.get_view("id") is .None { c.note(m)? }
+    }
 }
 
 fn handle_client(mut c: Chrome, client: std.os.Fd, dim: str, dir: str, used: Option<std.os.Fd>) -> bool needs { World } {

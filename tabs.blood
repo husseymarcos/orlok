@@ -60,6 +60,10 @@ fn follow_opened(mut c: Chrome, dim: str, dir: str, paint: bool) needs { World }
     let asked = opened.asked_url
     let .Some(info) = door(dir) else { fail Fail { msg: NOTHING_OPEN } }
     let next = Chrome.dial(info.port, "/devtools/page/$id")?
+    follow_into(mut c, move next, id, asked, dim, dir, paint)?
+}
+
+fn follow_into(mut c: Chrome, move next: Chrome, id: str, asked: str, dim: str, dir: str, paint: bool) needs { World } fails { Fail } {
     std.mem.swap(mut c, mut next)
     defer Chrome.hang_up(move next)
     flush_logs(dir, next.state.console.logs)
