@@ -140,10 +140,6 @@ fn is_dir(path: str) -> bool needs { std.sys.Fs } {
     (try std.sys.Fs.list(path)).is_ok()
 }
 
-fn read_text_or(path: str, fallback: str) -> str needs { std.sys.Fs } {
-    try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => fallback }
-}
-
 /// Every `*.test` file under `root`, innermost folders included, sorted by path so that
 /// shards agree on every machine.
 fn find_test_files(root: str) -> Vec<str> needs { std.sys.Fs } fails { Fail } {
@@ -276,53 +272,9 @@ fn junit_report(suite: str, outcomes: Vec<TestOutcome>) -> str {
     "${head}${suit}${body}  </testsuite>\n</testsuites>\n"
 }
 
-/// Whether this step names a relative file path (which resolves against the test file's own
-/// folder, so such a file runs in a worker whose working directory is that folder).
-fn relative_path_in(tokens: Vec<str>) -> bool {
-    let pos: Vec<str> = []
-    let i = 0u64
-    let after_dd = false
-    while i < tokens.len() {
-        let a = tokens[i].clone()
-        if !after_dd && a == "--" {
-            after_dd = true
-            i = i + 1
-            continue
-        }
-        if !after_dd && a.starts_with("--") && takes_value(a) {
-            if i + 1 < tokens.len() {
-                let v = tokens[i + 1]
-                if (a == "--shot" || a == "--diff" || a == "--path") && !v.starts_with("/") { return true }
-            }
-            i = i + 2
-            continue
-        }
-        if !after_dd && a.starts_with("--") {
-            i = i + 1
-            continue
-        }
-        pos.push(a)
-        i = i + 1
-    }
-    if pos.is_empty() { return false }
-    let cmd = pos[0].clone()
-    if cmd == "expect" && pos.len() >= 3 && pos[1] == "shot" { return !pos[2].starts_with("/") }
-    if (cmd == "shot" || cmd == "pdf") && pos.len() >= 2 { return !pos[1].starts_with("/") }
-    if cmd == "state" && pos.len() >= 3 { return !pos[2].starts_with("/") }
-    if cmd == "script" && pos.len() >= 3 { return pos[2].ends_with(".js") && !pos[2].starts_with("/") }
-    if (cmd == "trace" || cmd == "video" || cmd == "network") && pos.len() >= 3 { return !pos[2].starts_with("/") }
-    if cmd == "upload" && pos.len() >= 3 {
-        for part in pos[2].split(",") {
-            let p = part.trim()
-            if !p.is_empty() && !p.starts_with("/") { return true }
-        }
-    }
-    false
-}
-
 fn needs_workdir(setup_steps: Vec<Vec<str>>, steps: Vec<Vec<str>>) -> bool {
-    for s in setup_steps { if relative_path_in(s.clone()) { return true } }
-    for s in steps { if relative_path_in(s.clone()) { return true } }
+    for s in setup_steps { if has_relative_path(s.clone()) { return true } }
+    for s in steps { if has_relative_path(s.clone()) { return true } }
     false
 }
 
@@ -340,8 +292,7 @@ fn test_step(mut c: Chrome, tokens: Vec<str>, dim: str, dir: str) needs { World 
 fn keep_artifacts(mut c: Chrome, dir: str, base: str, dim: str) needs { World } {
     let shot = "$base.png"
     let _ = try capture(mut c, shot.clone(), false, 0, dim, "")
-    flush_logs(dir, c.logs.clone())
-    flush_net_log(dir, c.net_log.clone())
+    let _ = try flush_session(mut c, dir, false, false)
     let _ = write_fast("$base.console.log", read_text_or("$dir/console.log", "(no console messages)\n"))
     let _ = write_fast("$base.network.log", read_text_or("$dir/network.log", "(no network activity)\n"))
 }
@@ -351,7 +302,7 @@ fn keep_artifacts(mut c: Chrome, dir: str, base: str, dim: str) needs { World } 
 /// folder, headers, emulation and saved page settings remain.
 fn prep_test_session(mut c: Chrome, dir: str) needs { World } fails { Fail } {
     if borrowed(dir) is .None {
-        let ctx = c.context.clone()
+        let ctx = c.state.context.clone()
         let in_ctx = if ctx.is_empty() { "" } else { "\"browserContextId\":${quote(ctx)}," }
         let _ = c.post("Browser.setDownloadBehavior", "{${in_ctx}\"behavior\":\"allow\",\"downloadPath\":${quote("$dir/downloads")},\"eventsEnabled\":true}")?
     }
@@ -373,13 +324,7 @@ fn open_test_session(mut c: Chrome, dir: str) -> str needs { World } fails { Fai
     navigate_to(mut c, "about:blank", true)?
     // Install the page helper once, like the daemon does, so every step shares one compiled
     // helper instead of re-sending its source.
-    let tools = kit()
-    let _ = c.post("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quote(tools)}}")?
-    let _ = c.eval(tools)?
-    let _ = c.post("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quote(STILL)}}")?
-    let _ = c.eval(STILL)?
-    c.warm = true
-    // Kept in the step log the same way `open about:blank` prints it.
+    warm_tab(mut c)?
     say("about:blank  ")
     move dim
 }
@@ -414,7 +359,7 @@ fn test_attempt(dir: str, host: str, setup_steps: Vec<Vec<str>>, steps: Vec<Vec<
     }
     let (ok, why) = run_in_session(mut c, dir, setup_steps, steps, base)
     Chrome.hang_up(move c)
-    let _ = try leave(dir, false)
+    let _ = try leave(dir, false, true)
     (ok, why)
 }
 
@@ -436,89 +381,56 @@ fn test_attempt_direct(dir: str, setup_steps: Vec<Vec<str>>, steps: Vec<Vec<str>
     (ok, why)
 }
 
+/// How one test file's attempts reach a browser.
+@derive(Copy, Eq)
+enum AttemptMode { Host, Direct, Worker }
+
+/// The shared retry loop: setup then steps, in a fresh session per attempt, up to `retries`
+/// extra tries after a failure. On a passing retry the earlier failure's artifacts are
+/// removed. `Direct` needs no shared host; `Worker` leaves the shared Chrome up.
+fn run_test_file_mode(dir: str, host: str, setup_steps: Vec<Vec<str>>, steps: Vec<Vec<str>>, retries: u64, base: str, mode: AttemptMode) -> TestOutcome needs { World } {
+    let o = TestOutcome {}
+    let tries = retries + 1
+    let n = 0u64
+    let msg = ""
+    while n < tries {
+        let (ok, why) = if mode == AttemptMode.Direct {
+            test_attempt_direct(dir.clone(), setup_steps.clone(), steps.clone(), base.clone())
+        } else if mode == AttemptMode.Worker {
+            test_attempt_worker(dir.clone(), host.clone(), setup_steps.clone(), steps.clone(), base.clone())
+        } else {
+            test_attempt(dir.clone(), host.clone(), setup_steps.clone(), steps.clone(), base.clone())
+        }
+        o.attempts = n + 1
+        if ok {
+            o.ok = true
+            o.message = ""
+            for ext in [".png", ".console.log", ".network.log"] {
+                let _ = try std.sys.Fs.remove("$base$ext")
+            }
+            return move o
+        }
+        msg = move why
+        n = n + 1
+    }
+    o.message = move msg
+    o.shot = "$base.png"
+    o.console_file = "$base.console.log"
+    o.network_file = "$base.network.log"
+    move o
+}
+
 /// Runs one file in a Chrome of its own, attempt after attempt, like `run_test_file`.
 fn run_test_file_direct(dir: str, setup_steps: Vec<Vec<str>>, steps: Vec<Vec<str>>, retries: u64, base: str) -> TestOutcome needs { World } {
-    let o = TestOutcome {}
-    let tries = retries + 1
-    let n = 0u64
-    let msg = ""
-    while n < tries {
-        let (ok, why) = test_attempt_direct(dir.clone(), setup_steps.clone(), steps.clone(), base.clone())
-        o.attempts = n + 1
-        if ok {
-            o.ok = true
-            o.message = ""
-            for ext in [".png", ".console.log", ".network.log"] {
-                let _ = try std.sys.Fs.remove("$base$ext")
-            }
-            return move o
-        }
-        msg = move why
-        n = n + 1
-    }
-    o.message = move msg
-    o.shot = "$base.png"
-    o.console_file = "$base.console.log"
-    o.network_file = "$base.network.log"
-    move o
+    run_test_file_mode(dir, "", setup_steps, steps, retries, base, AttemptMode.Direct)
 }
 
-/// Runs one file: setup then steps, in a fresh session per attempt, up to `retries` extra
-/// tries after a failure. On a passing retry the earlier failure's artifacts are removed.
+/// Runs one file in the shared Chrome at `host`. See `run_test_file_mode`.
 fn run_test_file(dir: str, host: str, setup_steps: Vec<Vec<str>>, steps: Vec<Vec<str>>, retries: u64, base: str) -> TestOutcome needs { World } {
-    let o = TestOutcome {}
-    let tries = retries + 1
-    let n = 0u64
-    let msg = ""
-    while n < tries {
-        let (ok, why) = test_attempt(dir.clone(), host.clone(), setup_steps.clone(), steps.clone(), base.clone())
-        o.attempts = n + 1
-        if ok {
-            o.ok = true
-            o.message = ""
-            for ext in [".png", ".console.log", ".network.log"] {
-                let _ = try std.sys.Fs.remove("$base$ext")
-            }
-            return move o
-        }
-        msg = move why
-        n = n + 1
-    }
-    o.message = move msg
-    o.shot = "$base.png"
-    o.console_file = "$base.console.log"
-    o.network_file = "$base.network.log"
-    move o
+    run_test_file_mode(dir, host, setup_steps, steps, retries, base, AttemptMode.Host)
 }
 
-/// Ends the session of `dir` like `leave`, but leaves the shared Chrome running for the
-/// runner's next file. The runner shuts the shared Chrome down itself after its last file.
-fn leave_quiet(dir: str) needs { World } {
-    let .Some((host, context)) = joined(dir) else { return }
-    let lock = match try lock_host(host.clone()) {
-        .Ok(l) => l,
-        .Err(_) => return,
-    }
-    defer std.sys.Fs.close_quiet(move lock)
-    if context_of(dir) != context { return }
-    let live = match try dial_host(host.clone()) {
-        .Ok(c) => c,
-        .Err(_) => {
-            let _ = try clear(dir, false)
-            return
-        },
-    }
-    stop_daemon(dir)
-    if move live is .Some(c) {
-        defer Chrome.hang_up(move c)
-        c.context = context.clone()
-        let ctx = quote(context)
-        let _ = try c.call("Target.disposeBrowserContext", "{\"browserContextId\":$ctx}")
-    }
-    let _ = try clear(dir, false)
-}
-
-/// Like `test_attempt`, but with `leave_quiet` cleanup for a runner worker.
+/// Like `test_attempt`, but the shared Chrome stays up for the runner's next file.
 fn test_attempt_worker(dir: str, host: str, setup_steps: Vec<Vec<str>>, steps: Vec<Vec<str>>, base: str) -> (bool, str) needs { World } {
     if there(dir) { let _ = try shut(dir, false) }
     let c = match try join(dir, host) {
@@ -527,40 +439,16 @@ fn test_attempt_worker(dir: str, host: str, setup_steps: Vec<Vec<str>>, steps: V
     }
     let (ok, why) = run_in_session(mut c, dir, setup_steps, steps, base)
     Chrome.hang_up(move c)
-    leave_quiet(dir)
+    let _ = try leave(dir, false, false)
     (ok, why)
 }
 
 /// The worker-side runner: same outcomes as `run_test_file`, leaving the shared Chrome up
 /// until the runner's own cleanup.
 fn run_test_file_worker(dir: str, host: str, setup_steps: Vec<Vec<str>>, steps: Vec<Vec<str>>, retries: u64, base: str) -> TestOutcome needs { World } {
-    let o = TestOutcome {}
-    let tries = retries + 1
-    let n = 0u64
-    let msg = ""
-    while n < tries {
-        let (ok, why) = test_attempt_worker(dir.clone(), host.clone(), setup_steps.clone(), steps.clone(), base.clone())
-        o.attempts = n + 1
-        if ok {
-            o.ok = true
-            o.message = ""
-            for ext in [".png", ".console.log", ".network.log"] {
-                let _ = try std.sys.Fs.remove("$base$ext")
-            }
-            return move o
-        }
-        msg = move why
-        n = n + 1
-    }
-    o.message = move msg
-    o.shot = "$base.png"
-    o.console_file = "$base.console.log"
-    o.network_file = "$base.network.log"
-    move o
+    run_test_file_mode(dir, host, setup_steps, steps, retries, base, AttemptMode.Worker)
 }
 
-/// The worker's verdict, as one log line the runner reads back:
-/// `orlok-test: {"ok":true,"attempts":1,"message":"","shot":"","console":"","network":""}`.
 fn result_line(o: TestOutcome) -> str {
     "orlok-test: {\"ok\":${o.ok},\"attempts\":${o.attempts},\"message\":${quote(o.message)},\"shot\":${quote(o.shot)},\"console\":${quote(o.console_file)},\"network\":${quote(o.network_file)}}"
 }
@@ -656,9 +544,6 @@ fn outcome_of(log: str, code: u64, rel: str, name: str) -> TestOutcome needs { s
     move out
 }
 
-fn write_or(p: str, text: str) -> bool needs { std.sys.Fs } {
-    write_fast(p, text)
-}
 
 /// A worker in flight: which file, when it started, and where its output goes.
 struct RunMeta {
@@ -804,8 +689,8 @@ fn handle_test(ask: Ask) -> u8 needs { World } fails { Fail } {
         got.rel = f.rel.clone()
         got.name = f.name.clone()
         let line = result_line(got.clone())
-        let _ = write_or(log.clone(), "$cap_out$line\n")
-        let _ = write_or("$log.err", cap_err)
+        let _ = write_fast(log.clone(), "$cap_out$line\n")
+        let _ = write_fast("$log.err", cap_err)
         if got.ok { say("ok ${got.rel} (${secs_str(got.ms)}s)") } else { say("FAIL ${got.rel}: ${got.message}") }
         outcomes[idx] = move got
     }
@@ -906,7 +791,7 @@ fn handle_test(ask: Ask) -> u8 needs { World } fails { Fail } {
     let total_ms = (std.sys.Clock.now() - began) / 1000000
     let report_dir = std.path.parent(report.clone()) ?? out.clone()
     try { std.sys.Fs.make_dir_all(report_dir)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not create $report_dir" } }
-    if !write_or(report.clone(), junit_report(given.clone(), outcomes.clone())) {
+    if !write_fast(report.clone(), junit_report(given.clone(), outcomes.clone())) {
         fail Fail { msg: "could not write the report to $report" }
     }
     let failures = 0u64

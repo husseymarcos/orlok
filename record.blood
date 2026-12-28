@@ -30,13 +30,13 @@ fn read_after(path: str, from: u64) -> str needs { std.sys.Fs } {
 /// Drains pending Chrome events and writes buffered console and network lines to their log files.
 fn flush_pending(mut c: Chrome, dir: str) needs { World } {
     let _ = try drain_chrome(mut c)
-    if !c.logs.is_empty() {
-        flush_logs(dir, c.logs)
-        c.logs = []
+    if !c.state.console.logs.is_empty() {
+        flush_logs(dir, c.state.console.logs)
+        c.state.console.logs = []
     }
-    if !c.net_log.is_empty() {
-        flush_net_log(dir, c.net_log)
-        c.net_log = []
+    if !c.state.net.net_log.is_empty() {
+        flush_net_log(dir, c.state.net.net_log)
+        c.state.net.net_log = []
     }
 }
 
@@ -76,7 +76,7 @@ fn record_step(mut c: Chrome, dir: str, cmd: str, ok: bool, why: str) needs { Wo
         let fd = std.sys.Fs.open("$dir/trace-steps.jsonl", .Append)?
         defer std.sys.Fs.close_quiet(move fd)
         std.sys.Fs.write_all(fd, std.bytes.of_str("$line\n"))?
-    } catch { std.sys.IoError { .. } => c.notes.push("could not record a trace step") }
+    } catch { std.sys.IoError { .. } => c.state.console.notes.push("could not record a trace step") }
     let _ = meta.insert("con_off", "${file_len("$dir/console.log")}")
     let _ = meta.insert("net_off", "${file_len("$dir/network.log")}")
     let _ = try save_str_map("$dir/trace.json", meta)
@@ -124,11 +124,6 @@ fn handle_trace(mut c: Chrome, ask: Ask, dir: str) needs { World } fails { Fail 
         return
     }
     fail Fail { msg: "usage: orlok trace start [FILE.html]|stop [FILE.html]" }
-}
-
-/// Escapes text for HTML content.
-fn esc_html(s: str) -> str {
-    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;")
 }
 
 /// The self-contained trace viewer: `data_json` is the steps as one JSON array, embedded in the page.
@@ -216,16 +211,16 @@ fn pad6(n: u64) -> str {
 
 /// Writes buffered screencast frames to `$dir/video-frames` and their times to `$dir/video-times.jsonl`.
 fn flush_frames(mut c: Chrome, dir: str) needs { std.sys.Fs } {
-    if c.frames.is_empty() { return }
+    if c.state.video.frames.is_empty() { return }
     let meta = load_str_map("$dir/video.json")
     if meta.is_empty() {
-        c.frames = []
+        c.state.video.frames = []
         return
     }
     let next = std.num.parse_u64(meta.get("next") ?? "1") ?? 1
-    let added = std.bytes.Bytes.with_capacity(c.frames.len() * 24)
+    let added = std.bytes.Bytes.with_capacity(c.state.video.frames.len() * 24)
     let saved = true
-    let frames = std.mem.replace(mut c.frames, [])
+    let frames = std.mem.replace(mut c.state.video.frames, [])
     for (ms, bytes) in frames {
         let path = "$dir/video-frames/f${pad6(next)}.jpg"
         try { save(path, bytes)? } catch { std.sys.IoError { .. } => saved = false }
@@ -242,7 +237,7 @@ fn flush_frames(mut c: Chrome, dir: str) needs { std.sys.Fs } {
         let _ = meta.insert("next", "$next")
         let _ = try save_str_map("$dir/video.json", meta)
     } else {
-        c.notes.push("some video frames could not be saved")
+        c.state.console.notes.push("some video frames could not be saved")
     }
 }
 
@@ -269,13 +264,13 @@ fn clear_video(dir: str) needs { std.sys.Fs } {
 
 /// Starts the screencast if `$dir/video.json` says a recording is on (a fresh daemon resumes it).
 fn resume_video(mut c: Chrome, dir: str) needs { World } fails { Fail } {
-    if c.video_on { return }
+    if c.state.video.video_on { return }
     let meta = load_str_map("$dir/video.json")
     if meta.is_empty() { return }
     let w = std.num.parse_u64(meta.get("w") ?? "1280") ?? 1280
     let h = std.num.parse_u64(meta.get("h") ?? "800") ?? 800
     let _ = c.post("Page.startScreencast", "{\"format\":\"jpeg\",\"quality\":80,\"everyNthFrame\":1,\"maxWidth\":$w,\"maxHeight\":$h}")?
-    c.video_on = true
+    c.state.video.video_on = true
 }
 
 /// How long frame `i` stays on screen, in ms: until the next frame; the last frame as the one before.
@@ -368,115 +363,6 @@ fn encode_apng(ffmpeg: str, dir: str, frames: Vec<(u64, str)>, file: str) -> u64
     file_len(file)
 }
 
-/// The CRC-32 checksum PNG chunks carry.
-fn crc32(data: [u8]) -> u64 {
-    let crc = 4294967295u64
-    for i in 0..data.len() {
-        crc = crc ^ data[i].to_u64()
-        for _ in 0..8 {
-            if crc & 1 == 1 { crc = (crc >> 1) ^ 3988292384 } else { crc = crc >> 1 }
-        }
-    }
-    crc ^ 4294967295
-}
-
-/// One PNG chunk: length, type, data, CRC.
-fn push_chunk(mut out: std.bytes.Bytes, kind: str, data: [u8]) {
-    push_u32_be(mut out, data.len())
-    out.push_str(kind)
-    out.push_bytes(data)
-    let body = std.bytes.Bytes.new()
-    body.push_str(kind)
-    body.push_bytes(data)
-    push_u32_be(mut out, crc32(body.view_of()))
-}
-
-/// Owned bytes copied out of a slice.
-fn vec_of(s: [u8]) -> Vec<u8> {
-    let b = std.bytes.Bytes.new()
-    b.push_bytes(s)
-    b.into_vec()
-}
-
-/// The IHDR data and IDAT payloads of one PNG file, or none if it is not one.
-fn png_parts(png: [u8]) -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
-    let sig: [u8] = [137u8, 80, 78, 71, 13, 10, 26, 10]
-    if png.len() < 8 { return .None }
-    for i in 0..8 {
-        if png[i] != sig[i] { return .None }
-    }
-    let ihdr: Vec<u8> = []
-    let idats: Vec<Vec<u8>> = []
-    let at = 8u64
-    while at + 12 <= png.len() {
-        let n = u32_be(png, at)
-        if at + 12 + n > png.len() { return .None }
-        let kind = try { std.text.from_utf8_slice(png[at + 4..at + 8])? } catch { std.Malformed { .. } => return .None }
-        if kind == "IHDR" { ihdr = vec_of(png[at + 8..at + 8 + n]) }
-        else if kind == "IDAT" { idats.push(vec_of(png[at + 8..at + 8 + n])) }
-        else if kind == "IEND" { break }
-        at = at + 12 + n
-    }
-    if ihdr.len() < 8 || idats.is_empty() { return .None }
-    .Some((move ihdr, move idats))
-}
-
-/// Frames (time in ms, PNG bytes) as one animated PNG. None when a frame is not a PNG of the first frame's size.
-fn apng_bytes(frames: Vec<(u64, Vec<u8>)>) -> Option<std.bytes.Bytes> {
-    if frames.is_empty() { return .None }
-    let parsed: Vec<(Vec<u8>, Vec<Vec<u8>>)> = []
-    let first = png_parts(frames[0].1)?
-    let w = u32_be(first.0, 0)
-    let h = u32_be(first.0, 4)
-    parsed.push(move first)
-    for i in 1..frames.len() {
-        let p = png_parts(frames[i].1)?
-        if u32_be(p.0, 0) != w || u32_be(p.0, 4) != h { return .None }
-        parsed.push(move p)
-    }
-    let out = std.bytes.Bytes.new()
-    let sig: [u8] = [137u8, 80, 78, 71, 13, 10, 26, 10]
-    out.push_bytes(sig)
-    push_chunk(mut out, "IHDR", parsed[0].0)
-    let head = std.bytes.Bytes.new()
-    push_u32_be(mut head, frames.len())
-    push_u32_be(mut head, 0)
-    push_chunk(mut out, "acTL", head.view_of())
-    let seq = 0u64
-    for i in 0..frames.len() {
-        let delay = if frames.len() < 2 { 100 } else {
-            let j = if i + 1 < frames.len() { i } else { frames.len() - 2 }
-            let d = frames[j + 1].0 - frames[j].0
-            if d == 0 { 10 } else { d }
-        }
-        let fc = std.bytes.Bytes.new()
-        push_u32_be(mut fc, seq)
-        push_u32_be(mut fc, w)
-        push_u32_be(mut fc, h)
-        push_u32_be(mut fc, 0)
-        push_u32_be(mut fc, 0)
-        fc.push_u16_be((if delay > 65535 { 65535 } else { delay }).to_u16())
-        fc.push_u16_be(1000u16)
-        fc.push_byte(0u8)
-        fc.push_byte(0u8)
-        push_chunk(mut out, "fcTL", fc.view_of())
-        seq = seq + 1
-        for idat in parsed[i].1 {
-            if i == 0 {
-                push_chunk(mut out, "IDAT", idat)
-            } else {
-                let fd = std.bytes.Bytes.new()
-                push_u32_be(mut fd, seq)
-                fd.push_bytes(idat)
-                push_chunk(mut out, "fdAT", fd.view_of())
-                seq = seq + 1
-            }
-        }
-    }
-    push_chunk(mut out, "IEND", [])
-    .Some(move out)
-}
-
 /// `video start [FILE]` then `video stop FILE.webm|FILE.png`: the page screencast between them, as a video.
 fn handle_video(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails { Fail } {
     let sub = ask.words[1].clone()
@@ -490,7 +376,7 @@ fn handle_video(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fai
         let _ = write_fast("$dir/video-times.jsonl", "")
         let (w, h) = parse_size(dim) ?? (1280, 800)
         let _ = c.post("Page.startScreencast", "{\"format\":\"jpeg\",\"quality\":80,\"everyNthFrame\":1,\"maxWidth\":$w,\"maxHeight\":$h}")?
-        c.video_on = true
+        c.state.video.video_on = true
         let meta: Map<str, str> = Map.new<str, str>()
         let _ = meta.insert("start_ms", "${now_ms()}")
         let _ = meta.insert("next", "1")
@@ -498,12 +384,12 @@ fn handle_video(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fai
         let _ = meta.insert("h", "$h")
         let _ = meta.insert("file", file)
         try { save_str_map("$dir/video.json", meta)? } catch { Fail { msg } => {
-            c.video_on = false
+            c.state.video.video_on = false
             let _ = try c.post("Page.stopScreencast", "{}")
             fail Fail { msg }
         } }
         let until = std.sys.Clock.now() + 2000000000
-        while c.frames.is_empty() && std.sys.Clock.now() < until {
+        while c.state.video.frames.is_empty() && std.sys.Clock.now() < until {
             let .Some(m) = c.next(until)? else { break }
             if m.get_view("id") is .None { c.note(m)? }
         }
@@ -518,9 +404,9 @@ fn handle_video(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fai
         if file.is_empty() { fail Fail { msg: "usage: orlok video stop FILE.webm|FILE.png" } }
         if !(file.ends_with(".webm") || file.ends_with(".png")) { fail Fail { msg: "$file should end in .webm or .png" } }
         let _ = try drain_chrome(mut c)
-        if c.video_on {
+        if c.state.video.video_on {
             let _ = c.post("Page.stopScreencast", "{}")?
-            c.video_on = false
+            c.state.video.video_on = false
         }
         flush_frames(mut c, dir)
         let frames = load_frames(dir)
@@ -576,7 +462,7 @@ fn rec_line(ev: std.json.Value) -> str {
 
 /// Listens in the top page for what a person does there, and outlines each element as it is taken down.
 fn record_install(mut c: Chrome) needs { Wire } fails { Fail } {
-    let _ = c.eval_top("(()=>{${EYES}${SEEK}${BEST}${HIGHLIGHT}${RECORDER}})()")?
+    let _ = c.eval_top(js_recorder())?
 }
 
 fn record_uninstall(mut c: Chrome) needs { Wire } fails { Fail } {
@@ -598,7 +484,7 @@ fn record_drain(mut c: Chrome) -> Vec<std.json.Value> needs { Wire } fails { Fai
 
 /// The best TEXT for the element `q` finds, which match it is, and an outline left on the page.
 fn best_locator(mut c: Chrome, q: str, nth: u64) -> (str, u64) needs { World } fails { Fail } {
-    let code = "(()=>{${EYES}${SEEK}${BEST}${HIGHLIGHT}const hits=seek(${quote(q)},'press',${quote(c.part)});const el=${nth}?hits[${nth}-1]:hits[0];if(!el)return{found:0};window.__orlok_hl(el,0);const r=loc_try(el,'press');return r?{found:1,loc:r.loc,nth:r.nth}:{found:1,loc:first(el)||el.tagName.toLowerCase(),nth:0}})()"
+    let code = js_locator(q, nth, c.state.frame.part)
     let r = c.eval(code)?
     if num_of(r, "found") == 0.0 { fail Fail { msg: "can't find ${c.named(q)} on the page; run: orlok see" } }
     (text_of(r, "loc"), num_of(r, "nth").to_u64())

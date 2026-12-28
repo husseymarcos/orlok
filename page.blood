@@ -7,9 +7,6 @@ fn home(name: str) -> str needs { std.sys.Env } fails { Fail } {
     "$h/.cache/orlok/$name"
 }
 
-fn there(path: str) -> bool needs { std.sys.Fs } {
-    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
-}
 
 fn find_browser() -> str needs { std.sys.Fs, std.sys.Env } fails { Fail } {
     if std.sys.Env.var("ORLOK_CHROME") is .Some(p) {
@@ -115,7 +112,7 @@ fn launch(bin: str, dir: str, headed: bool, size: str, profile: str, proxy: str)
             if move c is .Ok(live) {
                 let _ = try live.call("Browser.setDownloadBehavior", "{\"behavior\":\"allow\",\"downloadPath\":${quote("$dir/downloads")},\"eventsEnabled\":true}")
                 // If the first tab can't have the size, `open` makes another one and says why.
-                if (try size_first(mut live, headed, size)).is_ok() { live.blank = size.clone() }
+                if (try size_first(mut live, headed, size)).is_ok() { live.state.nav.blank = size.clone() }
                 return move live
             }
         }
@@ -141,17 +138,17 @@ fn enable_async(mut c: Chrome) needs { std.sys.Net, std.sys.Random } fails { Fai
     let _ = c.post("Target.setDiscoverTargets", "{\"discover\":true,\"filter\":[{\"type\":\"page\"}]}")?
     // Before Runtime.enable, so that `sync_id` also covers the messages Log.enable replays.
     let _ = c.post("Log.enable", "{}")?
-    c.sync_id = c.post("Runtime.enable", "{}")?
-    c.notes = []
+    c.wire.sync_id = c.post("Runtime.enable", "{}")?
+    c.state.console.notes = []
 }
 
 fn attach(mut c: Chrome, target: str) needs { Wire } fails { Fail } {
     let r = c.call("Target.attachToTarget", "{\"flatten\":true,\"targetId\":${quote(target)}}")?
-    c.tab = text_of(r, "sessionId")
-    c.tab_json = if c.tab.is_empty() { "" } else { ",\"sessionId\":${quote(c.tab)}" }
+    c.wire.tab = text_of(r, "sessionId")
+    c.wire.tab_json = if c.wire.tab.is_empty() { "" } else { ",\"sessionId\":${quote(c.wire.tab)}" }
     // What `prepare` sent went to the previous tab.
-    c.prepared = ""
-    c.scripts = []
+    c.state.net.prepared = ""
+    c.state.net.scripts = []
     enable_async(mut c)?
 }
 
@@ -163,8 +160,9 @@ fn say_download(dir: str, file: str) needs { std.sys.Fs, std.sys.Stdio } {
 /// except finished downloads when `keep_downloads`.
 /// Quits its browser only if Orlok started it, and leaves a --profile folder alone.
 fn shut(dir: str, keep_downloads: bool) needs { World } fails { Fail } {
-    if joined(dir) is .Some(_) { return leave(dir, keep_downloads)? }
-    let d: Option<(u16, str)> = if borrowed(dir) is .Some(_) { .None } else { own_door(dir) }
+    let mode = mode_of(dir)
+    if mode == SessionMode.Shared { return leave(dir, keep_downloads, true)? }
+    let d: Option<(u16, str)> = if mode == SessionMode.Attached { .None } else { own_door(dir) }
     stop_daemon(dir)
     if d is .Some(info) {
         if (try Chrome.dial(info.0, info.1)) is .Ok(c) {
@@ -220,7 +218,7 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
     if !ask.share.is_empty() { let _ = pick_host(ask, dir)? }
     if cmd == "test" { return handle_test(ask)? }
     // Ultra-fast path: proxy to the persistent Unix-socket daemon BEFORE touching any files on disk.
-    let use_daemon = cmd != "close" && cmd != "downloads" && cmd != "tabs" && cmd != "tab" && cmd != "batch" && cmd != "record" && cmd != "test" && !ask.follow && !(cmd == "open" && ask.headed)
+    let use_daemon = cmd_daemon_ok(cmd) && !ask.follow && !(cmd == "open" && ask.headed)
     if use_daemon {
         if try_daemon(dir, raw_args) is .Some(code) { return code }
     }
@@ -290,7 +288,10 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
     } }
     let started = false
     let c = if move live is .Some(c) { move c } else {
-        if borrowed(dir) is .Some(b) { fail Fail { msg: "the Chrome on port ${b.0} is gone; end this session with: orlok close" } }
+        if mode_of(dir) == SessionMode.Attached {
+            let gone = borrowed(dir) ?? (0u16, "")
+            fail Fail { msg: "the Chrome on port ${gone.0} is gone; end this session with: orlok close" }
+        }
         if cmd != "open" && cmd != "record" { fail Fail { msg: NOTHING_OPEN } }
         let proxy = if ask.proxy.is_empty() { "" } else { split_proxy(ask.proxy).unwrap_or(Map.new<str, str>()).get("server") ?? "" }
         let fresh = start_browser(find_browser()?, dir, ask.headed || cmd == "record", if ask.size.is_empty() || !ask.device.is_empty() { "1280x800" } else { ask.size.clone() }, ask.profile, proxy)?
@@ -300,17 +301,14 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
         move fresh
     }
     defer Chrome.hang_up(move c)
-    if c.context != before && !c.context.is_empty() { spawn_watcher(dir) }
+    if c.state.context != before && !c.state.context.is_empty() { spawn_watcher(dir) }
     if cmd == "record" {
         if ask.words.len() != 2 { fail Fail { msg: "record needs a page to open, or one already open: orlok record URL --headed" } }
         keep_options(ask, dir, started)?
         let _ = open_at(mut c, ask.words[1].clone(), ask.size, had, dir, ask.header, true)?
         handle_record(mut c, dir)
-        flush_logs(dir, c.logs)
-        flush_net_log(dir, c.net_log)
-        flush_sites(mut c, dir)
-        save_str_map("$dir/requests.json", c.requests)?
-        for n in c.notes { std.sys.Stdio.eprintln(n) }
+        flush_session(mut c, dir, false, false)?
+                for n in c.state.console.notes { std.sys.Stdio.eprintln(n) }
         if door(dir) is .Some(info) {
             let now = open_tab(dir)
             if now.len() == 2 { hand_over(dir, info.0, now[0], now[1]) }
@@ -334,16 +332,11 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
     }
     let tracing = trace_on(dir)
     let dim = open_new(mut c, arg, ask.size, had, dir, ask.header)?
-    c.part = ask.part.clone()
+    c.state.frame.part = ask.part.clone()
     if !ask.shot.is_empty() { capture(mut c, ask.shot, ask.full, ask.scale, dim, ask.el)? }
-    finish_bodies(mut c, -1)
-    flush_logs(dir, c.logs)
-    flush_net_log(dir, c.net_log)
-    c.entries = save_entries(dir, std.mem.take(mut c.entries))
-    flush_sites(mut c, dir)
-    save_str_map("$dir/requests.json", c.requests)?
-    if tracing { record_step(mut c, dir, std.text.join(ask.words, " "), true, "") }
-    for n in c.notes { std.sys.Stdio.eprintln(n) }
+    flush_session(mut c, dir, true, true)?
+        if tracing { record_step(mut c, dir, std.text.join(ask.words, " "), true, "") }
+    for n in c.state.console.notes { std.sys.Stdio.eprintln(n) }
     if door(dir) is .Some(info) {
         let now = open_tab(dir)
         if now.len() == 2 { hand_over(dir, info.0, now[0], now[1]) }
@@ -355,37 +348,60 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
 fn on_browser(info: (u16, str), ask: Ask, dir: str, had: Vec<str>) needs { World } fails { Fail } {
     let c = Chrome.dial(info.0, info.1)?
     defer Chrome.hang_up(move c)
-    c.context = context_of(dir)
+    c.state.context = context_of(dir)
     if ask.words[0] == "tabs" {
         list_tabs(mut c, if had.len() == 2 { had[0].clone() } else { "" })?
     } else {
         handle_tab(mut c, ask, dir, had)?
         flush_sites(mut c, dir)
     }
-    for n in c.notes { std.sys.Stdio.eprintln(n) }
+    for n in c.state.console.notes { std.sys.Stdio.eprintln(n) }
 }
 
 /// Runs one command over a connection to the open tab, and closes it.
 fn on_tab(move c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails { Fail } {
     defer Chrome.hang_up(move c)
-    c.page = open_tab(dir)[0].clone()
+    c.state.page = open_tab(dir)[0].clone()
     load_my_entries(mut c, dir)
     act_attached(mut c, ask, dim, dir)?
-    finish_bodies(mut c, -1)
-    flush_logs(dir, c.logs)
-    flush_net_log(dir, c.net_log)
-    c.entries = save_entries(dir, std.mem.take(mut c.entries))
+    flush_session(mut c, dir, true, true)?
+        for dl in c.state.downloads { say("downloaded $dir/downloads/$dl") }
+    for n in c.state.console.notes { std.sys.Stdio.eprintln(n) }
+}
+
+/// Arms the page helpers every later command shares: the compiled kit and the
+/// stillness watcher, installable on new documents and evaluated now.
+/// The daemon and test sessions both start tabs this way.
+fn warm_tab(mut c: Chrome) needs { Wire } fails { Fail } {
+    let tools = kit()
+    let _ = c.post("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quote(tools)}}")?
+    // Drain the initial enable responses and install the pre-compiled V8 helper kit.
+    let _ = c.eval(tools)?
+    c.warm = true
+    let _ = c.post("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quote(STILL)}}")?
+    let _ = c.eval(STILL)?
+}
+
+/// The post-command flush every connection kind shares: optionally fetch
+/// response bodies, then logs, network log, entries, sites and the requests
+/// map to disk. Logs are cleared once written, so a long-lived connection
+/// never writes them twice. Callers emit downloads/notes themselves.
+fn flush_session(mut c: Chrome, dir: str, finish: bool, save: bool) needs { World } fails { Fail } {
+    if finish { finish_bodies(mut c, -1) }
+    flush_logs(dir, c.state.console.logs)
+    c.state.console.logs = []
+    flush_net_log(dir, c.state.net.net_log)
+    c.state.net.net_log = []
+    if save { c.state.net.entries = save_entries(dir, std.mem.take(mut c.state.net.entries)) }
     flush_sites(mut c, dir)
-    save_str_map("$dir/requests.json", c.requests)?
-    for dl in c.downloads { say("downloaded $dir/downloads/$dl") }
-    for n in c.notes { std.sys.Stdio.eprintln(n) }
+    save_str_map("$dir/requests.json", c.state.net.requests)?
 }
 
 fn prep_active(mut c: Chrome, dir: str, one_shot_header: str) needs { World } fails { Fail } {
     if c.warm {
         prepare(mut c, dir)?
-        if !c.video_looked {
-            if (try resume_video(mut c, dir)).is_ok() { c.video_looked = true }
+        if !c.state.video.video_looked {
+            if (try resume_video(mut c, dir)).is_ok() { c.state.video.video_looked = true }
         }
         if !one_shot_header.is_empty() { apply_headers(mut c, dir, one_shot_header)? }
         return
@@ -393,15 +409,15 @@ fn prep_active(mut c: Chrome, dir: str, one_shot_header: str) needs { World } fa
     load_dialog_policy(mut c, dir)
     load_my_entries(mut c, dir)
     // Requests that the last connection saw start can still fail on this one.
-    c.requests = load_str_map("$dir/requests.json")
+    c.state.net.requests = load_str_map("$dir/requests.json")
     enable_async(mut c)?
-    c.context = context_of(dir)
+    c.state.context = context_of(dir)
     // That setting is for the whole browser, so one that someone else uses keeps its own.
-    if borrowed(dir) is .None { let _ = c.post("Browser.setDownloadBehavior", "{${in_context(c)}\"behavior\":\"allow\",\"downloadPath\":${quote("$dir/downloads")},\"eventsEnabled\":true}")? }
+    if mode_of(dir) != SessionMode.Attached { let _ = c.post("Browser.setDownloadBehavior", "{${in_context(c)}\"behavior\":\"allow\",\"downloadPath\":${quote("$dir/downloads")},\"eventsEnabled\":true}")? }
     apply_headers(mut c, dir, one_shot_header)?
     apply_emulation(mut c, dir)?
     prepare(mut c, dir)?
-    if (try resume_video(mut c, dir)).is_ok() { c.video_looked = true }
+    if (try resume_video(mut c, dir)).is_ok() { c.state.video.video_looked = true }
 }
 
 /// Runs one command, and when a trace is recording, saves it as a step afterwards -- failed commands too.
@@ -421,13 +437,10 @@ fn act_attached(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fai
     got?
 }
 
-/// Commands whose pointer, buttons or keys can change, or that read them.
-const USES_HELD: Vec<str> = ["click", "dblclick", "rightclick", "hover", "drag", "drop", "check", "uncheck", "type", "press", "keydown", "keyup", "mousemove", "mousedown", "mouseup", "mousewheel"]
-
 fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails { Fail } {
     let cmd = ask.words[0].clone()
-    c.part = ask.part.clone()
-    if !c.part.is_empty() && ask.el.is_empty() && cmd != "see" && (ask.words.len() < 2 || !TAKES_TEXT.contains(cmd)) { fail Fail { msg: "--in works with commands that take TEXT and with --el" } }
+    c.state.frame.part = ask.part.clone()
+    if !c.state.frame.part.is_empty() && ask.el.is_empty() && cmd != "see" && (ask.words.len() < 2 || !cmd_takes_text(cmd)) { fail Fail { msg: "--in works with commands that take TEXT and with --el" } }
     let arg = if ask.words.len() > 1 { ask.words[1].clone() } else { "" }
     let shot = ask.shot.clone()
     if ask.follow && cmd != "click" && cmd != "dblclick" && cmd != "press" { fail Fail { msg: "--follow works with click, dblclick and press" } }
@@ -441,16 +454,29 @@ fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails {
         handle_record(mut c, dir)
         return
     }
-    if cmd == "console" { handle_console(ask, dir)?; return }
+    if cmd == "console" {
+        flush_logs(dir, c.state.console.logs)
+        c.state.console.logs = []
+        handle_console(ask, dir)?
+        return
+    }
     if cmd == "network" {
         load_my_entries(mut c, dir)
         finish_bodies(mut c, net_fetch_index(ask))
-        c.entries = save_entries(dir, std.mem.take(mut c.entries))
+        c.state.net.entries = save_entries(dir, std.mem.take(mut c.state.net.entries))
+        flush_net_log(dir, c.state.net.net_log)
+        c.state.net.net_log = []
         handle_network(ask, dir)?
         return
     }
-    if cmd == "route" { handle_route(ask, dir)?; return }
-    if cmd == "dialog" { handle_dialog(ask, dir)?; return }
+    if cmd == "route" { handle_route(ask, dir)?; prepare(mut c, dir)?; return }
+    if cmd == "dialog" {
+        handle_dialog(ask, dir)?
+        c.state.dialog.dialog_mode = ""
+        c.state.dialog.dialog_text = ""
+        load_dialog_policy(mut c, dir)
+        return
+    }
     if cmd == "trace" { handle_trace(mut c, ask, dir)?; return }
     if cmd == "video" { handle_video(mut c, ask, dim, dir)?; return }
     if cmd == "cookies" { handle_cookies(mut c, ask)?; return }
@@ -472,17 +498,17 @@ fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails {
     if cmd == "frame" {
         if arg == "top" {
             set_saved_frame(dir, "top")?
-            c.frame_sel = ""
-            c.frame_known = true
-            c.context_id = 0
-            c.frame_x = 0.0
-            c.frame_y = 0.0
+            c.state.frame.frame_sel = ""
+            c.state.frame.frame_known = true
+            c.state.frame.context_id = 0
+            c.state.frame.frame_x = 0.0
+            c.state.frame.frame_y = 0.0
             say("frame top")
         } else {
             enter_frame(mut c, arg)?
             set_saved_frame(dir, arg)?
-            c.frame_sel = arg.clone()
-            c.frame_known = true
+            c.state.frame.frame_sel = arg.clone()
+            c.state.frame.frame_known = true
             say("frame $arg")
         }
         return
@@ -490,11 +516,11 @@ fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails {
     let active_frame = if !ask.frame.is_empty() {
         ask.frame.clone()
     } else if c.warm {
-        if !c.frame_known {
-            c.frame_sel = saved_frame(dir)
-            c.frame_known = true
+        if !c.state.frame.frame_known {
+            c.state.frame.frame_sel = saved_frame(dir)
+            c.state.frame.frame_known = true
         }
-        c.frame_sel.clone()
+        c.state.frame.frame_sel.clone()
     } else {
         saved_frame(dir)
     }
@@ -502,17 +528,17 @@ fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails {
     if !needs_nav && !active_frame.is_empty() {
         enter_frame(mut c, active_frame)?
     } else {
-        c.context_id = 0
-        c.frame_x = 0.0
-        c.frame_y = 0.0
-        if needs_nav { c.frame_sel = ""; c.frame_known = true }
+        c.state.frame.context_id = 0
+        c.state.frame.frame_x = 0.0
+        c.state.frame.frame_y = 0.0
+        if needs_nav { c.state.frame.frame_sel = ""; c.state.frame.frame_known = true }
     }
     let need_paint = !shot.is_empty()
-    let uses_held = USES_HELD.contains(cmd)
+    let uses_held = cmd_uses_held(cmd)
     let before = ""
     if uses_held {
-        c.held = load_held(dir)
-        before = c.held.text()
+        c.state.held = load_held(dir)
+        before = c.state.held.text()
     }
     if cmd == "open" {
         keep_options(ask, dir, false)?
@@ -530,11 +556,11 @@ fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails {
         history_step(mut c, 1i64)?
     } else if cmd == "reload" {
         prep_active(mut c, dir, ask.header)?
-        c.loaded = false
-        c.loading = Set.new<str>()
+        c.state.nav.loaded = false
+        c.state.nav.loading = Set.new<str>()
         let _ = c.call("Page.reload", "{}")?
         c.settle()?
-        say(if !c.page_url.is_empty() { "${c.page_url}  ${c.page_title}" } else { "reloaded" })
+        say(if !c.state.nav.page_url.is_empty() { "${c.state.nav.page_url}  ${c.state.nav.page_title}" } else { "reloaded" })
     } else if cmd == "click" {
         prep_active(mut c, dir, ask.header)?
         let hit = find(mut c, arg, false, "", ask.nth, false)?
@@ -565,8 +591,8 @@ fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails {
         let dst = find(mut c, ask.words[2], false, "", 0, false)?
         drag_between(mut c, src, dst)?
         let (dx, dy) = c.at(dst)
-        c.held.x = dx
-        c.held.y = dy
+        c.state.held.x = dx
+        c.state.held.y = dy
         if need_paint { c.settle()? } else { c.settle_fast()? }
         say("dragged ${text_of(src, "name")} -> ${text_of(dst, "name")}")
     } else if cmd == "drop" {
@@ -626,11 +652,7 @@ fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails {
         handle_expect(mut c, ask, dim)?
     } else if cmd == "see" {
         if !c.warm && there("$dir/emulate.json") { apply_emulation(mut c, dir)? }
-        let code = if c.warm && c.context_id == 0 {
-            "__orlok_kit.look(${quote(ask.find)},${ask.interactive},${quote(ask.part)},${ask.changes})"
-        } else {
-            "((find,interactive,part,changes)=>{$EYES$SEEK const body=(()=>{$LOOK})();return (find||changes)?body:location.href+\"\\n\"+document.title+\"\\n\"+body})(${quote(ask.find)},${ask.interactive},${quote(ask.part)},${ask.changes})"
-        }
+        let code = js_look(c, ask.find, ask.interactive, ask.changes)
         let out = c.eval(code)?.as_str() ?? ""
         say(out)
     } else if cmd == "url" {
@@ -656,11 +678,11 @@ fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails {
     }
     if ask.follow {
         follow_opened(mut c, dim, dir, need_paint)?
-    } else if !c.opened.is_empty() {
+    } else if !c.state.opened.is_empty() {
         tell_opened(mut c, cmd.ends_with("click") || cmd == "press")?
     }
     // After following a tab, `c` is the new one, which starts with nothing held.
-    if uses_held && c.held.text() != before { save_held(dir, c.held)? }
+    if uses_held && c.state.held.text() != before { save_held(dir, c.state.held)? }
     if !shot.is_empty() { capture(mut c, shot, ask.full, ask.scale, dim, ask.el)? }
 }
 
@@ -672,34 +694,21 @@ fn history_step(mut c: Chrome, delta: i64) needs { World } fails { Fail } {
     if target < 0 { fail Fail { msg: "already at the start of history" } }
     let .Some(entry) = at_index(entries, target.to_u64()) else { fail Fail { msg: "already at the end of history" } }
     let eid = num_of(entry, "id").to_i64()
-    c.loaded = false
-    c.loading = Set.new<str>()
+    c.state.nav.loaded = false
+    c.state.nav.loading = Set.new<str>()
     let _ = c.call("Page.navigateToHistoryEntry", "{\"entryId\":$eid}")?
     c.settle()?
-    let at = if !c.page_url.is_empty() { "${c.page_url}  ${c.page_title}" } else { c.eval("location.href+\"  \"+document.title")?.as_str() ?? "" }
+    let at = if !c.state.nav.page_url.is_empty() { "${c.state.nav.page_url}  ${c.state.nav.page_title}" } else { c.eval("location.href+\"  \"+document.title")?.as_str() ?? "" }
     say(at)
 }
 
 fn read_dom(mut c: Chrome, target: str, want_html: bool) needs { World } fails { Fail } {
-    if c.warm && c.context_id == 0 {
-        if target.is_empty() {
-            say(c.eval("__orlok_kit.read(\"\",\"\",$want_html)")?.as_str() ?? "")
-            return
-        }
-        let js = "__orlok_kit.read(${quote(target)},${quote(c.part)},$want_html)"
-        let v = try { c.eval(js)? } catch { Fail { msg } => fail Fail { msg: stale_msg(msg, target) } }
-        if v is std.json.Value.Null { fail Fail { msg: "can't find ${c.named(target)} on the page" } }
-        say(v.as_str() ?? "")
-        return
-    }
-    let get = if want_html { "el.outerHTML" } else { "words(el)" }
+    let code = js_read(c, target, want_html)
     if target.is_empty() {
-        let code = if want_html { "document.documentElement.outerHTML" } else { "(()=>{${EYES}return words(document.body)||''})()" }
         say(c.eval(code)?.as_str() ?? "")
         return
     }
-    let js = "(()=>{${EYES}${SEEK}const el=seek(${quote(target)},'read',${quote(c.part)})[0];return el?$get:null})()"
-    let v = try { c.eval(js)? } catch { Fail { msg } => fail Fail { msg: stale_msg(msg, target) } }
+    let v = try { c.eval(code)? } catch { Fail { msg } => fail Fail { msg: stale_msg(msg, target) } }
     if v is std.json.Value.Null { fail Fail { msg: "can't find ${c.named(target)} on the page" } }
     say(v.as_str() ?? "")
 }
@@ -719,15 +728,15 @@ fn navigate_to(mut c: Chrome, to: str, fresh: bool) -> str needs { World } fails
     let url = full_url(to)
     // Leaving a tab that is still starting can lose the events that say the new page has loaded.
     if fresh { wait_started(mut c)? }
-    c.loaded = false
-    c.loading = Set.new<str>()
+    c.state.nav.loaded = false
+    c.state.nav.loading = Set.new<str>()
     let r = c.call("Page.navigate", "{\"url\":${quote(url)}}")?
     let why = text_of(r, "errorText")
     if !why.is_empty() && why != "net::ERR_ABORTED" { fail Fail { msg: "could not open $url ($why)" } }
-    if text_of(r, "loaderId").is_empty() { c.loaded = true }
+    if text_of(r, "loaderId").is_empty() { c.state.nav.loaded = true }
     c.settle()?
-    let at = if !c.page_url.is_empty() { "${c.page_url}  ${c.page_title}" } else { c.eval("location.href+\"  \"+document.title")?.as_str() ?? "" }
-    let code = c.status
+    let at = if !c.state.nav.page_url.is_empty() { "${c.state.nav.page_url}  ${c.state.nav.page_title}" } else { c.eval("location.href+\"  \"+document.title")?.as_str() ?? "" }
+    let code = c.state.nav.status
     if code == 0 { move at } else { "$code $at" }
 }
 
@@ -741,21 +750,21 @@ fn new_tab(mut c: Chrome, size: str, had: Vec<str>, dir: str) -> str needs { Wor
     let want = if !size.is_empty() { size.clone() } else if old { had[1].clone() } else { "1280x800" }
     let (w, h) = parse_size(want) ?? (1280, 800)
     let id = ""
-    if !old && c.blank == want {
+    if !old && c.state.nav.blank == want {
         for t in page_targets(mut c)? { id = t.0.clone() }
     }
-    c.blank = ""
+    c.state.nav.blank = ""
     if id.is_empty() { id = create_tab(mut c, w, h)? }
     if old && borrowed(dir) is .None { let _ = try c.call("Target.closeTarget", "{\"targetId\":${quote(had[0])}}") }
     save_size(dir, id, want)?
-    // A new tab starts with nothing held.
-    let _ = try std.sys.Fs.remove("$dir/held")
+    // A new tab starts with nothing held and no iframe selection.
+    invalidate_tab_switch(dir)
     load_dialog_policy(mut c, dir)
     // Reusing the tab this connection is already attached to keeps its session: a second
     // attach (and a second round of domain enables) on the same target makes Chrome drop
     // this navigation's loadingFinished/loadEventFired, stalling the settle for STUCK.
-    let same = !c.tab.is_empty() && id == c.page
-    c.page = id.clone()
+    let same = !c.wire.tab.is_empty() && id == c.state.page
+    c.state.page = id.clone()
     if !same { attach(mut c, id)? }
     move want
 }
@@ -782,7 +791,7 @@ fn open(mut c: Chrome, to: str, size: str, had: Vec<str>, dir: str) -> str needs
 
 /// TEXT and the part it was looked for in, for messages.
 fn Chrome.named(c: Chrome, q: str) -> str {
-    if c.part.is_empty() { "\"$q\"" } else { "\"$q\" in \"${c.part}\"" }
+    if c.state.frame.part.is_empty() { "\"$q\"" } else { "\"$q\" in \"${c.state.frame.part}\"" }
 }
 
 /// A page-side stale-reference halt, worded for the person reading it; anything else passes through.
@@ -802,15 +811,11 @@ fn eval_find(mut c: Chrome, code: str, q: str) -> std.json.Value needs { Wire } 
 }
 
 fn find(mut c: Chrome, q: str, typing: bool, val: str, nth: u64, append: bool) -> std.json.Value needs { World } fails { Fail } {
-    let code = if c.warm && c.context_id == 0 {
-        "__orlok_kit.find(${quote(q)},$typing,${quote(val)},$nth,$append,${quote(c.part)})"
-    } else {
-        "(async(q,typing,val,nth,append,part)=>{$EYES$SEEK$STILL$FIND})(${quote(q)},$typing,${quote(val)},$nth,$append,${quote(c.part)})"
-    }
+    let code = js_find(c, q, typing, val, nth, append)
     // On a page that settled a while ago and has nothing loading, a missing element is missing:
     // retrying for PATIENCE/2 would only delay the failure. A fresh page keeps the full wait, so
     // elements a script renders right after loading, or after a delayed navigation, are still found.
-    let budget = if c.settled_at > 0 && c.loaded && c.loading.len() == 0 && c.downloading.len() == 0 && std.sys.Clock.now() - c.settled_at > 2000000000u64 { 250 * MS } else { PATIENCE / 2 }
+    let budget = if c.state.nav.settled_at > 0 && c.state.nav.loaded && c.state.nav.loading.len() == 0 && c.state.nav.downloading.len() == 0 && std.sys.Clock.now() - c.state.nav.settled_at > 2000000000u64 { 250 * MS } else { PATIENCE / 2 }
     let until = std.sys.Clock.now() + budget
     let r = eval_find(mut c, code, q)?
     let nap = 5u64
@@ -822,19 +827,19 @@ fn find(mut c: Chrome, q: str, typing: bool, val: str, nth: u64, append: bool) -
     let over = text_of(r, "covered")
     if n == 0 {
         let near = strs_from_json(dig(r, "nearby"))
-        if !near.is_empty() { c.notes.push("nearby: ${std.text.join(near, ", ")}") }
+        if !near.is_empty() { c.state.console.notes.push("nearby: ${std.text.join(near, ", ")}") }
         fail Fail { msg: "can't find ${c.named(q)} on the page; run: orlok see" }
     }
     if dig(r, "few").as_bool() ?? false { fail Fail { msg: "only $n match ${c.named(q)}" } }
     if num_of(r, "x") == 0.0 { fail Fail { msg: "\"$q\" is covered by \"$over\"" } }
     if dig(r, "off").as_bool() ?? false { fail Fail { msg: "\"$q\" is disabled" } }
-    if n > 1 && nth == 0 { c.notes.push("$n things match ${c.named(q)}; used the first one that isn't covered (--nth picks another)") }
+    if n > 1 && nth == 0 { c.state.console.notes.push("$n things match ${c.named(q)}; used the first one that isn't covered (--nth picks another)") }
     move r
 }
 
 fn report(mut c: Chrome, did: str, hit: std.json.Value) needs { World } fails { Fail } {
     let name = text_of(hit, "name")
-    let at = if !c.page_url.is_empty() { c.page_url.clone() } else { c.eval_top("location.href")?.as_str() ?? "" }
+    let at = if !c.state.nav.page_url.is_empty() { c.state.nav.page_url.clone() } else { c.eval_top("location.href")?.as_str() ?? "" }
     say("$did $name  ($at)")
 }
 
@@ -864,8 +869,8 @@ fn rest(ms: u64) -> u64 needs { std.sys.Clock } {
 /// Waits until a request whose URL contains or matches `pat` has finished, and gives its line.
 fn found_finished(c: Chrome, pat: str) -> str {
     let i = 0u64
-    while i < c.entries.len() {
-        let e = c.entries[i].clone()
+    while i < c.state.net.entries.len() {
+        let e = c.state.net.entries[i].clone()
         if e.done && (e.url.contains(pat) || glob_match(pat, e.url.clone())) { return entry_line(e, i + 1) }
         i = i + 1
     }
@@ -901,11 +906,7 @@ fn wait_for(mut c: Chrome, text: str, gone: bool, url_wait: bool, timeout_ms: u6
     }
     // Plain text can run across elements, so it is looked up in the text of the page or of the part.
     // A reference from `see` is looked up as itself.
-    let code = if c.warm && c.context_id == 0 {
-        "__orlok_kit.wait(${quote(text)},${quote(c.part)})"
-    } else {
-        "((q,part)=>{${EYES}${SEEK}if(/^e\\d+$/.test(q)||/^(css|role|testid|label|placeholder|text)=/.test(q))return!!seek(q,'wait',part).length;return(part?parts(part):[document.body]).some(e=>low(words(e)).includes(low(q)))})(${quote(text)},${quote(c.part)})"
-    }
+    let code = js_wait(c, text)
     let nap = 5u64
     while true {
         let present = false
@@ -929,30 +930,6 @@ fn ascii_lower(s: str) -> str {
     }
     let low = std.text.from_utf8_slice(out.view_of()) ?? s.clone()
     low
-}
-
-/// The entry lines of `see` output matching `find` (case-insensitive), each with the line before and
-/// after it; the URL and title lines go. `(no matches)` when nothing matches.
-fn filter_see(out: str, find: str) -> str {
-    let lines = out.split("\n")
-    if lines.len() <= 2 { return "(no matches)" }
-    let want = ascii_lower(find)
-    let keep: Set<u64> = Set.new<u64>()
-    for i in 2..lines.len() {
-        if lines[i].contains(find) || ascii_lower(lines[i]).contains(want) {
-            let _ = keep.insert(i)
-            if i > 2 { let _ = keep.insert(i - 1) }
-            if i + 1 < lines.len() { let _ = keep.insert(i + 1) }
-        }
-    }
-    let shown = ""
-    for i in 2..lines.len() {
-        if keep.contains(i) {
-            if !shown.is_empty() { shown = "$shown\n" }
-            shown = "$shown${lines[i]}"
-        }
-    }
-    if shown.is_empty() { "(no matches)" } else { move shown }
 }
 
 /// Width and height in pixels, read from the header of a PNG or JPEG.
@@ -982,7 +959,7 @@ fn grab(mut c: Chrome, jpg: bool, full: bool, scale: u64, el: str) -> Vec<u8> ne
         let px = num_of(m, "cssLayoutViewport.pageX")
         let py = num_of(m, "cssLayoutViewport.pageY")
         let (x, y, w, h) = if !el.is_empty() {
-            let (hx, hy) = if c.context_id > 0 { (num_of(hit, "rx") + c.frame_x, num_of(hit, "ry") + c.frame_y) } else if dig(hit, "trx").as_f64() is .Some(_) { (num_of(hit, "trx"), num_of(hit, "try")) } else { (num_of(hit, "rx"), num_of(hit, "ry")) }
+            let (hx, hy) = if c.state.frame.context_id > 0 { (num_of(hit, "rx") + c.state.frame.frame_x, num_of(hit, "ry") + c.state.frame.frame_y) } else if dig(hit, "trx").as_f64() is .Some(_) { (num_of(hit, "trx"), num_of(hit, "try")) } else { (num_of(hit, "rx"), num_of(hit, "ry")) }
             (hx + px, hy + py, num_of(hit, "rw"), num_of(hit, "rh"))
         } else if full {
             (0.0f64, 0.0f64, num_of(m, "cssContentSize.width"), num_of(m, "cssContentSize.height"))
@@ -1013,4 +990,60 @@ fn save(file: str, data: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError }
     let fd = std.sys.Fs.open(file, .Truncate)?
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.write_all(fd, data)?
+}
+
+/// Splits a batch line into shell-like tokens supporting single and double quotes.
+fn split_line(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = line
+    let i = 0u64
+    let n = b.len()
+    while i < n {
+        while i < n && (b[i] == 32u8 || b[i] == 9u8 || b[i] == 13u8) { i = i + 1 }
+        if i >= n || b[i] == 35u8 { break }
+        let tok = std.bytes.Bytes.new()
+        let quote_ch = 0u8
+        while i < n {
+            let ch = b[i]
+            if quote_ch != 0u8 {
+                if ch == quote_ch {
+                    quote_ch = 0u8
+                } else if ch == 92u8 && quote_ch == 34u8 && i + 1 < n {
+                    i = i + 1
+                    tok.push_byte(b[i])
+                } else {
+                    tok.push_byte(ch)
+                }
+            } else if ch == 34u8 || ch == 39u8 {
+                quote_ch = ch
+            } else if ch == 32u8 || ch == 9u8 || ch == 13u8 {
+                break
+            } else {
+                tok.push_byte(ch)
+            }
+            i = i + 1
+        }
+        let s = try { std.text.from_utf8_slice(tok.view_of())? } catch { std.Malformed { .. } => "" }
+        out.push(move s)
+    }
+    move out
+}
+
+/// Runs multiple commands from stdin sequentially over one persistent Chrome connection.
+fn handle_batch(mut c: Chrome, dim: str, dir: str) needs { World } fails { Fail } {
+    let buf = std.bytes.Bytes.new()
+    try {
+        while std.sys.Stdio.read_in(mut buf)? > 0 {}
+    } catch { std.sys.IoError { .. } => fail Fail { msg: "could not read stdin" } }
+    let text = try { std.text.from_utf8_slice(buf.view_of())? } catch { std.Malformed { .. } => fail Fail { msg: "stdin is not valid UTF-8" } }
+    for line in text.lines() {
+        let tokens = split_line(line)
+        if tokens.is_empty() { continue }
+        let sub = parse(tokens)?
+        let cmd = if sub.words.is_empty() { "" } else { sub.words[0].clone() }
+        if !valid_arity(cmd, sub.words.len()) { fail Fail { msg: "invalid batch command: $cmd" } }
+        if cmd == "record" { fail Fail { msg: "record can't run in batch; run it on its own" } }
+        touch(dir, sub.timeout_ms)
+        act_attached(mut c, sub, dim, dir)?
+    }
 }

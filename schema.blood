@@ -1,0 +1,325 @@
+namespace orlok
+
+// The one command table and the one raw-argv walker. Adding a command means
+// one row here (arity, TEXT/held use, daemon eligibility, file arguments);
+// parse, the daemon's path rewriting, the test runner and `--json` scanning
+// all read this instead of keeping their own lists.
+
+/// Which positional word of a command is a file path that relative-path
+/// handling (daemon forwarding, test working directories) must absolutize.
+@derive(Copy, Eq)
+enum PathRule { NoPath, FirstArgFile, ExpectShotFile, SecondArgFile, ScriptFile, StopFile, NetworkFile, UploadCsv }
+
+/// Everything the shell layers need to know about one command.
+struct CmdSpec {
+    name: str = "",
+    /// Word count bounds including the command word; `max_words` 0 means no bound.
+    min_words: u64 = 0,
+    max_words: u64 = 0,
+    /// A TEXT argument `--in` can limit.
+    takes_text: bool = false,
+    /// Reads or changes held keys/buttons/pointer.
+    uses_held: bool = false,
+    /// May run over the persistent daemon connection.
+    daemon_ok: bool = false,
+    path_rule: PathRule = PathRule.NoPath,
+}
+
+/// The spec for `name`, or none when it is not a command.
+fn cmd_spec(name: str) -> Option<CmdSpec> {
+    let s = CmdSpec { name: name.clone() }
+    let known = false
+    if name == "open" || name == "click" || name == "dblclick" || name == "rightclick" || name == "hover" || name == "drop" || name == "check" || name == "uncheck" || name == "scroll" || name == "press" || name == "resize" || name == "shot" || name == "pdf" || name == "eval" || name == "frame" || name == "attach" || name == "locator" || name == "keydown" || name == "keyup" || name == "test" {
+        s.min_words = 2
+        s.max_words = 2
+        known = true
+    } else if name == "type" {
+        s.min_words = 2
+        s.max_words = 3
+        known = true
+    } else if name == "expect" {
+        s.min_words = 3
+        s.max_words = 4
+        known = true
+    } else if name == "see" || name == "close" || name == "back" || name == "forward" || name == "reload" || name == "url" || name == "title" || name == "tabs" || name == "downloads" || name == "batch" || name == "sessions" || name == "doctor" || name == "install" || name == "version" {
+        s.min_words = 1
+        s.max_words = 1
+        known = true
+    } else if name == "help" || name == "text" || name == "html" || name == "console" || name == "wait" {
+        s.min_words = 1
+        s.max_words = 2
+        known = true
+    } else if name == "storage" || name == "auth" {
+        s.min_words = 1
+        s.max_words = 4
+        known = true
+    } else if name == "cookies" {
+        s.min_words = 1
+        s.max_words = 5
+        known = true
+    } else if name == "network" {
+        s.min_words = 1
+        s.max_words = 3
+        known = true
+    } else if name == "tab" || name == "emulate" || name == "dialog" {
+        s.min_words = 2
+        s.max_words = 3
+        known = true
+    } else if name == "header" || name == "route" || name == "script" || name == "clock" {
+        s.min_words = 1
+        s.max_words = 3
+        known = true
+    } else if name == "trace" || name == "video" {
+        s.min_words = 2
+        s.max_words = 3
+        known = true
+    } else if name == "select" || name == "drag" || name == "upload" || name == "state" || name == "mousemove" || name == "mousewheel" {
+        s.min_words = 3
+        s.max_words = 3
+        known = true
+    } else if name == "mousedown" || name == "mouseup" {
+        s.min_words = 1
+        s.max_words = 2
+        known = true
+    } else if name == "record" {
+        s.min_words = 1
+        s.max_words = 2
+        known = true
+    }
+    if !known { return .None }
+    if name == "click" || name == "dblclick" || name == "rightclick" || name == "hover" || name == "drag" || name == "drop" || name == "type" || name == "select" || name == "check" || name == "uncheck" || name == "upload" || name == "scroll" || name == "text" || name == "html" || name == "wait" || name == "expect" || name == "locator" {
+        s.takes_text = true
+    }
+    if name == "click" || name == "dblclick" || name == "rightclick" || name == "hover" || name == "drag" || name == "drop" || name == "check" || name == "uncheck" || name == "type" || name == "press" || name == "keydown" || name == "keyup" || name == "mousemove" || name == "mousedown" || name == "mouseup" || name == "mousewheel" {
+        s.uses_held = true
+    }
+    s.daemon_ok = !(name == "close" || name == "downloads" || name == "tabs" || name == "tab" || name == "batch" || name == "record" || name == "test")
+    if name == "shot" || name == "pdf" {
+        s.path_rule = PathRule.FirstArgFile
+    } else if name == "expect" {
+        s.path_rule = PathRule.ExpectShotFile
+    } else if name == "state" {
+        s.path_rule = PathRule.SecondArgFile
+    } else if name == "script" {
+        s.path_rule = PathRule.ScriptFile
+    } else if name == "trace" || name == "video" {
+        s.path_rule = PathRule.StopFile
+    } else if name == "network" {
+        s.path_rule = PathRule.NetworkFile
+    } else if name == "upload" {
+        s.path_rule = PathRule.UploadCsv
+    }
+    .Some(s)
+}
+
+/// Every command name in the table.
+fn cmd_names() -> Vec<str> {
+    ["open", "attach", "back", "forward", "reload", "resize", "tabs", "tab", "frame", "click", "dblclick", "rightclick", "hover", "drag", "drop", "type", "select", "check", "uncheck", "upload", "press", "keydown", "keyup", "mousemove", "mousedown", "mouseup", "mousewheel", "scroll", "record", "see", "url", "title", "text", "html", "wait", "expect", "shot", "pdf", "downloads", "console", "network", "eval", "trace", "video", "locator", "cookies", "storage", "state", "header", "emulate", "route", "script", "clock", "auth", "dialog", "batch", "test", "sessions", "doctor", "install", "help", "version", "close"]
+}
+
+/// Checks whether `n` words (command included) is valid for `cmd`.
+fn valid_arity(cmd: str, n: u64) -> bool {
+    match cmd_spec(cmd) {
+        .Some(s) => n >= s.min_words && (s.max_words == 0 || n <= s.max_words),
+        .None => false,
+    }
+}
+
+fn cmd_takes_text(cmd: str) -> bool {
+    match cmd_spec(cmd) {
+        .Some(s) => s.takes_text,
+        .None => false,
+    }
+}
+
+fn cmd_uses_held(cmd: str) -> bool {
+    match cmd_spec(cmd) {
+        .Some(s) => s.uses_held,
+        .None => false,
+    }
+}
+
+fn cmd_daemon_ok(cmd: str) -> bool {
+    match cmd_spec(cmd) {
+        .Some(s) => s.daemon_ok,
+        .None => false,
+    }
+}
+
+/// Raw arguments split into plain words (what `parse` collects) and each
+/// word's index in `args`. Value-taking options consume their value, `--`
+/// makes everything after it a word. The one walker every raw scan shares.
+struct ArgvWalk {
+    words: Vec<str> = [],
+    word_at: Vec<u64> = [],
+}
+
+fn walk_argv(args: Vec<str>) -> ArgvWalk {
+    let w = ArgvWalk {}
+    let i = 0u64
+    let after_dd = false
+    while i < args.len() {
+        let a = args[i]
+        if !after_dd && a == "--" {
+            after_dd = true
+            i = i + 1
+            continue
+        }
+        if !after_dd && a.starts_with("--") {
+            if takes_value(a) { i = i + 2 } else { i = i + 1 }
+            continue
+        }
+        w.words.push(a.clone())
+        w.word_at.push(i)
+        i = i + 1
+    }
+    move w
+}
+
+/// The command word in raw arguments, for error envelopes before parsing succeeds.
+fn first_word(args: Vec<str>) -> str {
+    let w = walk_argv(args)
+    if w.words.is_empty() { "" } else { w.words[0].clone() }
+}
+
+/// `--json` before `--` asks for one JSON object instead of the usual text. The scan
+/// follows `parse`: the value of a value-taking option is never the switch, and what
+/// follows `--` is literal. Scanning raw arguments also catches parse failures.
+fn wants_json(args: Vec<str>) -> bool {
+    let i = 0u64
+    while i < args.len() {
+        let a = args[i]
+        if a == "--" { return false }
+        if a == "--json" { return true }
+        if a.starts_with("--") && takes_value(a) {
+            i = i + 2
+            continue
+        }
+        i = i + 1
+    }
+    false
+}
+
+/// Comma-separated upload files, trimmed, empties dropped.
+fn upload_paths(csv: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in csv.split(",") {
+        let p = raw.trim()
+        if !p.is_empty() { out.push(p.clone()) }
+    }
+    move out
+}
+
+/// Whether `a` is an option whose value is a file path.
+fn path_flag(a: str) -> bool {
+    a == "--shot" || a == "--diff" || a == "--path"
+}
+
+/// Whether any file argument in `args` is relative: the `--shot`/`--diff`/`--path`
+/// values, or the path word the command's spec names (subcommand-aware for
+/// `expect shot`, `trace`/`video stop`, `network save|replay`, `script` .js
+/// files and comma-separated `upload` files).
+fn has_relative_path(args: Vec<str>) -> bool {
+    let i = 0u64
+    let after_dd = false
+    while i < args.len() {
+        let a = args[i]
+        if !after_dd && a == "--" {
+            after_dd = true
+            i = i + 1
+            continue
+        }
+        if !after_dd && a.starts_with("--") && takes_value(a) {
+            if i + 1 < args.len() && path_flag(a) && !args[i + 1].starts_with("/") { return true }
+            i = i + 2
+            continue
+        }
+        i = i + 1
+    }
+    let w = walk_argv(args)
+    if w.words.is_empty() { return false }
+    let spec = cmd_spec(w.words[0].clone()) ?? CmdSpec {}
+    let words = w.words
+    if spec.path_rule == PathRule.FirstArgFile {
+        return words.len() >= 2 && !words[1].starts_with("/")
+    }
+    if spec.path_rule == PathRule.ExpectShotFile {
+        return words.len() >= 3 && words[1] == "shot" && !words[2].starts_with("/")
+    }
+    if spec.path_rule == PathRule.SecondArgFile {
+        return words.len() >= 3 && !words[2].starts_with("/")
+    }
+    if spec.path_rule == PathRule.ScriptFile {
+        return words.len() >= 3 && words[2].ends_with(".js") && !words[2].starts_with("/")
+    }
+    if spec.path_rule == PathRule.StopFile {
+        return words.len() >= 3 && words[1] == "stop" && !words[2].starts_with("/")
+    }
+    if spec.path_rule == PathRule.NetworkFile {
+        return words.len() >= 3 && (words[1] == "save" || words[1] == "replay") && !words[2].starts_with("/")
+    }
+    if spec.path_rule == PathRule.UploadCsv {
+        if words.len() < 3 { return false }
+        for p in upload_paths(words[2].clone()) {
+            if !p.starts_with("/") { return true }
+        }
+    }
+    false
+}
+
+/// `args` with every relative file argument made absolute against `cwd`.
+/// Pure: the caller supplies the directory.
+fn absolutize_with_cwd(args: Vec<str>, cwd: str) -> Vec<str> {
+    let out = args.clone()
+    let i = 0u64
+    let after_dd = false
+    while i < out.len() {
+        let a = out[i].clone()
+        if !after_dd && a == "--" {
+            after_dd = true
+            i = i + 1
+            continue
+        }
+        if !after_dd && a.starts_with("--") && takes_value(a) {
+            if i + 1 < out.len() && path_flag(a) && !out[i + 1].starts_with("/") {
+                out[i + 1] = "$cwd/${out[i + 1]}"
+            }
+            i = i + 2
+            continue
+        }
+        i = i + 1
+    }
+    let w = walk_argv(args)
+    if w.words.is_empty() { return move out }
+    let spec = cmd_spec(w.words[0].clone()) ?? CmdSpec {}
+    let words = w.words
+    if spec.path_rule == PathRule.FirstArgFile && words.len() >= 2 {
+        let idx = w.word_at[1]
+        if !out[idx].starts_with("/") { out[idx] = "$cwd/${out[idx]}" }
+    } else if spec.path_rule == PathRule.ExpectShotFile && words.len() >= 3 && words[1] == "shot" {
+        let idx = w.word_at[2]
+        if !out[idx].starts_with("/") { out[idx] = "$cwd/${out[idx]}" }
+    } else if spec.path_rule == PathRule.SecondArgFile && words.len() >= 3 {
+        let idx = w.word_at[2]
+        if !out[idx].starts_with("/") { out[idx] = "$cwd/${out[idx]}" }
+    } else if spec.path_rule == PathRule.ScriptFile && words.len() >= 3 && words[2].ends_with(".js") {
+        let idx = w.word_at[2]
+        if !out[idx].starts_with("/") { out[idx] = "$cwd/${out[idx]}" }
+    } else if spec.path_rule == PathRule.StopFile && words.len() >= 3 && words[1] == "stop" {
+        let idx = w.word_at[2]
+        if !out[idx].starts_with("/") { out[idx] = "$cwd/${out[idx]}" }
+    } else if spec.path_rule == PathRule.NetworkFile && words.len() >= 3 && (words[1] == "save" || words[1] == "replay") {
+        let idx = w.word_at[2]
+        if !out[idx].starts_with("/") { out[idx] = "$cwd/${out[idx]}" }
+    } else if spec.path_rule == PathRule.UploadCsv && words.len() >= 3 {
+        let idx = w.word_at[2]
+        let joined = ""
+        for p in upload_paths(words[2].clone()) {
+            let abs = if p.starts_with("/") { p.clone() } else { "$cwd/$p" }
+            if !joined.is_empty() { joined = "$joined," }
+            joined = "$joined$abs"
+        }
+        out[idx] = move joined
+    }
+    move out
+}

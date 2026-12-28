@@ -32,15 +32,6 @@ if(op==="freeze"){at=time}else if(op==="set"){at=null;shift=time-real}else if(op
 const all=w=>{try{clock(w,at,shift,by)}catch{return}for(let i=0;i<w.length;i++)all(w[i])};all(window);
 return JSON.stringify({at,shift,had,now:new Date().toISOString()})}"##
 
-/// A file of `dir`, or "" when it was never written.
-fn note_of(dir: str, name: str) -> str needs { std.sys.Fs } {
-    try { std.sys.Fs.read_text("$dir/$name")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
-}
-
-fn keep_note(dir: str, name: str, text: str) needs { std.sys.Fs } fails { Fail } {
-    try { std.sys.write_text("$dir/$name", text)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write in $dir" } }
-}
-
 fn json_of(s: str) -> std.json.Value {
     try { std.json.decode_value_bytes(s, 50)? } catch { std.json.Bad { .. } => std.json.Value.Null }
 }
@@ -155,7 +146,7 @@ fn cached_hash(cached: str) -> Option<u64> {
 
 fn cache_has_notes(c: Chrome) -> bool {
     // The nonempty note flag from the cache, for whether Fetch may already be enabled.
-    !c.prepared.is_empty() && c.prepared.byte(0) == 49u8
+    !c.state.net.prepared.is_empty() && c.state.net.prepared.byte(0) == 49u8
 }
 
 fn content_hash(scripts: str, clock: str, routes: str, auth: str, proxy: str, insecure: str) -> u64 {
@@ -184,14 +175,14 @@ fn str_map_of(raw: str) -> Map<str, str> {
 }
 
 /// Brings the connection up to date with the saved scripts, clock, routes, logins and certificate choice.
-/// Without any of them it sends nothing. A cheap stat cache in `c.prepared` skips re-reading the
+/// Without any of them it sends nothing. A cheap stat cache in `c.state.net.prepared` skips re-reading the
 /// notes while they are unchanged; any change in contents or metadata invalidates it.
 fn prepare(mut c: Chrome, dir: str) needs { World } fails { Fail } {
-    if cache_hit(c.prepared, dir) { return }
+    if cache_hit(c.state.net.prepared, dir) { return }
     let had = cache_has_notes(c)
     let has_old = false
     let old_hash = 0u64
-    let old = cached_hash(c.prepared)
+    let old = cached_hash(c.state.net.prepared)
     if old is .Some(h) { old_hash = move h; has_old = true }
     let (fields_ok, provisional, mask, tail) = fingerprint_fields(dir)
     let scripts = note_of(dir, "scripts.json")
@@ -208,11 +199,11 @@ fn prepare(mut c: Chrome, dir: str) needs { World } fails { Fail } {
     // Metadata-only changes (a touch, or a new unrelated file in the directory) keep the same
     // content hash: refresh the cache without sending anything to the page, as before.
     if has_old && old_hash == h {
-        c.prepared = move stored
+        c.state.net.prepared = move stored
         return
     }
-    for id in c.scripts { let _ = c.post("Page.removeScriptToEvaluateOnNewDocument", "{\"identifier\":${quote(id)}}")? }
-    c.scripts = []
+    for id in c.state.net.scripts { let _ = c.post("Page.removeScriptToEvaluateOnNewDocument", "{\"identifier\":${quote(id)}}")? }
+    c.state.net.scripts = []
     if !clock.is_empty() {
         let k = json_of(clock)
         run_first(mut c, "($CLOCK)(window,${dig(k, "at").encode()},${dig(k, "shift").encode()},0)")?
@@ -226,17 +217,17 @@ fn prepare(mut c: Chrome, dir: str) needs { World } fails { Fail } {
         run_first(mut c, "(()=>{const k=Symbol.for('orlok.script.$i');if(window[k])return;Object.defineProperty(window,k,{value:1});\n${s.as_str() ?? ""}\n})()")?
     }
     if !insecure.is_empty() { let _ = c.post("Security.setIgnoreCertificateErrors", "{\"ignore\":true}")? }
-    c.auth = str_map_of(auth)
-    c.proxy = str_map_of(proxy)
-    c.asked = Set.new<str>()
+    c.state.net.auth = str_map_of(auth)
+    c.state.net.proxy = str_map_of(proxy)
+    c.state.net.asked = Set.new<str>()
     if had { let _ = c.post("Fetch.disable", "{}")? }
     apply_routes(mut c, dir)?
-    c.prepared = move stored
+    c.state.net.prepared = move stored
 }
 
 fn run_first(mut c: Chrome, code: str) needs { Wire } fails { Fail } {
     let r = c.call("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quote(code)}}")?
-    c.scripts.push(text_of(r, "identifier"))
+    c.state.net.scripts.push(text_of(r, "identifier"))
 }
 
 /// After a change: this connection picks it up, and a daemon that still has the old settings makes way.
@@ -313,7 +304,7 @@ fn handle_clock(mut c: Chrome, ask: Ask, dir: str) needs { World } fails { Fail 
     } else {
         keep_note(dir, "clock.json", "{\"at\":${dig(k, "at").encode()},\"shift\":${dig(k, "shift").encode()}}")?
         if op == "advance" && !(dig(k, "had").as_bool() ?? false) {
-            c.notes.push("this page started its timers before the clock was set; reload it to move them too")
+            c.state.console.notes.push("this page started its timers before the clock was set; reload it to move them too")
         }
     }
     changed(mut c, dir)?
@@ -349,28 +340,6 @@ fn handle_auth(mut c: Chrome, ask: Ask, dir: str) needs { World } fails { Fail }
     save_str_map("$dir/auth.json", map)?
     changed(mut c, dir)?
     say("will sign in as ${ask.words[1]}")
-}
-
-/// Answers a site or proxy that asks for a login, once per request: a wrong password would be asked for forever.
-fn handle_auth_required(mut c: Chrome, m: std.json.Value) needs { std.sys.Net, std.sys.Random } fails { Fail } {
-    let rid = text_of(m, "params.requestId")
-    let source = text_of(m, "params.authChallenge.source")
-    let from_proxy = source == "Proxy"
-    let user = if from_proxy { c.proxy.get("user") ?? "" } else { c.auth.get("user") ?? "" }
-    let pass = if from_proxy { c.proxy.get("pass") ?? "" } else { c.auth.get("pass") ?? "" }
-    let only = if from_proxy { "" } else { c.auth.get("origin") ?? "" }
-    let ours = !user.is_empty() && (only.is_empty() || only == text_of(m, "params.authChallenge.origin"))
-    // Not ours: answer with empty credentials, once. Chrome fails the visit outright
-    // (net::ERR_INVALID_AUTH_CREDENTIALS) on Default or CancelAuth, cached wrong ones included,
-    // instead of showing the site's own 401 page as chrome-headless-shell does.
-    let reply = if !c.asked.insert("$source $rid") {
-        "\"response\":\"CancelAuth\""
-    } else if ours {
-        "\"response\":\"ProvideCredentials\",\"username\":${quote(user)},\"password\":${quote(pass)}"
-    } else {
-        "\"response\":\"ProvideCredentials\",\"username\":\"\",\"password\":\"\""
-    }
-    let _ = c.post("Fetch.continueWithAuth", "{\"requestId\":${quote(rid)},\"authChallengeResponse\":{$reply}}")?
 }
 
 /// Splits `[scheme://][user:password@]host:port` into what Chrome is started with and the login.
@@ -412,4 +381,35 @@ fn keep_options(ask: Ask, dir: str, started: bool) needs { std.sys.Fs } fails { 
         fail Fail { msg: "Chrome is already open without that proxy; run orlok close first" }
     }
     save_str_map("$dir/proxy.json", map)?
+}
+
+/// Persisted dialog policy (`accept`, `dismiss`, or `prompt TEXT`).
+fn handle_dialog(ask: Ask, dir: str) needs { World } fails { Fail } {
+    if ask.words.len() < 2 { fail Fail { msg: "usage: orlok dialog accept|dismiss|prompt TEXT|reset" } }
+    let sub = ask.words[1].clone()
+    if sub == "reset" {
+        let _ = try std.sys.Fs.remove("$dir/dialog.json")
+        say("dialog reset (dismiss)")
+        return
+    }
+    let map: Map<str, str> = Map.new<str, str>()
+    if sub == "accept" || sub == "dismiss" {
+        let _ = map.insert("mode", sub.clone())
+    } else if sub == "prompt" {
+        if ask.words.len() != 3 { fail Fail { msg: "usage: orlok dialog prompt TEXT" } }
+        let _ = map.insert("mode", "accept")
+        let _ = map.insert("text", ask.words[2].clone())
+    } else {
+        fail Fail { msg: "usage: orlok dialog accept|dismiss|prompt TEXT|reset" }
+    }
+    save_str_map("$dir/dialog.json", map)?
+    say("dialog $sub")
+}
+
+fn load_dialog_policy(mut c: Chrome, dir: str) needs { std.sys.Fs } {
+    let map = load_str_map("$dir/dialog.json")
+    let m = map.get("mode") ?? ""
+    if !m.is_empty() { c.state.dialog.dialog_mode = move m }
+    let t = map.get("text") ?? ""
+    if !t.is_empty() { c.state.dialog.dialog_text = move t }
 }

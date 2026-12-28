@@ -93,20 +93,20 @@ fn cache_root() -> str needs { std.sys.Env } fails { Fail } {
     "$h/.cache/orlok"
 }
 
-/// Whether `name` is an internal cache directory rather than a user session.
-fn is_internal_dir(name: str) -> bool {
-    name == "chrome" || name.starts_with("+") || name.starts_with("share-") || name.starts_with(".")
-}
-
 /// Checks if a session directory has a live browser or attached Chrome.
 fn session_state(dir: str) -> str needs { World } {
-    if borrowed(dir) is .Some(b) {
-        let p = b.0
-        if answers(.Some(b)) { return "attached:$p" }
+    let mode = mode_of(dir)
+    if mode == SessionMode.Attached {
+        if borrowed(dir) is .Some(b) {
+            let p = b.0
+            if answers(.Some(b)) { return "attached:$p" }
+        }
         return ""
     }
-    if joined(dir) is .Some(g) {
-        if answers(own_door(dir)) { return "shared:$g" }
+    if mode == SessionMode.Shared {
+        if joined(dir) is .Some(g) {
+            if answers(own_door(dir)) { return "shared:$g" }
+        }
         return ""
     }
     if answers(own_door(dir)) || running(pid_of(dir)) { return "open" }
@@ -254,7 +254,7 @@ fn handle_install() needs { World } fails { Fail } {
     }
     if dl_url.is_empty() { fail Fail { msg: "no chrome-headless-shell download found for $plat" } }
     let root = cache_root()?
-    let dest = "$root/chrome"
+    let dest = "$root/${chrome_install_dir_name()}"
     let zip = "$dest/chrome-headless-shell.zip"
     try {
         std.sys.Fs.make_dir_all(dest)?

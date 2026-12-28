@@ -536,3 +536,124 @@ const settleFast=async()=>{if(document.readyState!==\"complete\")return\"\";awai
 const settle=async()=>{if(document.readyState!==\"complete\")return\"\";if(document.fonts.status!==\"loaded\")await Promise.race([document.fonts.ready,new Promise(r=>setTimeout(r,2000))]);await new Promise(r=>{requestAnimationFrame(()=>setTimeout(r,0));setTimeout(r,200)});return location.href+\"\\n\"+document.title};
 window.__orlok_kit={find,expect,look,wait,read,upload,page:pageProbe,settleFast,settle};})();1"
 }
+
+/// Whether the compiled kit may serve a lookup: warm connection, top-level document.
+/// The one warm/cold test every JS builder below shares.
+fn js_warm_for(warm: bool, ctx: u64) -> bool { warm && ctx == 0 }
+
+fn js_settle_for(warm: bool, ctx: u64, paint: bool) -> str {
+    if js_warm_for(warm, ctx) {
+        if paint { "__orlok_kit.settle()" } else { "__orlok_kit.settleFast()" }
+    } else if paint { SETTLED } else { SETTLED_FAST }
+}
+
+fn js_settle(c: Chrome, paint: bool) -> str { js_settle_for(c.warm, c.state.frame.context_id, paint) }
+
+fn js_find_for(warm: bool, ctx: u64, q: str, typing: bool, val: str, nth: u64, append: bool, part: str) -> str {
+    if js_warm_for(warm, ctx) {
+        "__orlok_kit.find(${quote(q)},$typing,${quote(val)},$nth,$append,${quote(part)})"
+    } else {
+        "(async(q,typing,val,nth,append,part)=>{$EYES$SEEK$STILL$FIND})(${quote(q)},$typing,${quote(val)},$nth,$append,${quote(part)})"
+    }
+}
+
+fn js_find(c: Chrome, q: str, typing: bool, val: str, nth: u64, append: bool) -> str {
+    js_find_for(c.warm, c.state.frame.context_id, q, typing, val, nth, append, c.state.frame.part)
+}
+
+fn js_look_for(warm: bool, ctx: u64, find: str, interactive: bool, part: str, changes: bool) -> str {
+    if js_warm_for(warm, ctx) {
+        "__orlok_kit.look(${quote(find)},$interactive,${quote(part)},$changes)"
+    } else {
+        "((find,interactive,part,changes)=>{$EYES$SEEK const body=(()=>{$LOOK})();return (find||changes)?body:location.href+\"\\n\"+document.title+\"\\n\"+body})(${quote(find)},$interactive,${quote(part)},$changes)"
+    }
+}
+
+fn js_look(c: Chrome, find: str, interactive: bool, changes: bool) -> str {
+    js_look_for(c.warm, c.state.frame.context_id, find, interactive, c.state.frame.part, changes)
+}
+
+fn js_read_for(warm: bool, ctx: u64, target: str, part: str, want_html: bool) -> str {
+    if js_warm_for(warm, ctx) {
+        if target.is_empty() { return "__orlok_kit.read(\"\",\"\",$want_html)" }
+        return "__orlok_kit.read(${quote(target)},${quote(part)},$want_html)"
+    }
+    let get = if want_html { "el.outerHTML" } else { "words(el)" }
+    if target.is_empty() {
+        return if want_html { "document.documentElement.outerHTML" } else { "(()=>{${EYES}return words(document.body)||''})()" }
+    }
+    "(()=>{${EYES}${SEEK}const el=seek(${quote(target)},'read',${quote(part)})[0];return el?$get:null})()"
+}
+
+fn js_read(c: Chrome, target: str, want_html: bool) -> str {
+    js_read_for(c.warm, c.state.frame.context_id, target, c.state.frame.part, want_html)
+}
+
+fn js_expect_for(warm: bool, ctx: u64, q: str, part: str, nth: u64, mode: str, want: str) -> str {
+    if js_warm_for(warm, ctx) {
+        "__orlok_kit.expect(${quote(q)},${quote(part)},$nth,${quote(mode)},${quote(want)})"
+    } else {
+        "((q,part,nth,mode,want)=>{${EYES}${SEEK}${EXPECT}return probe(q,part,nth,mode,want)})(${quote(q)},${quote(part)},$nth,${quote(mode)},${quote(want)})"
+    }
+}
+
+fn js_expect(c: Chrome, q: str, mode: str, want: str, nth: u64) -> str {
+    js_expect_for(c.warm, c.state.frame.context_id, q, c.state.frame.part, nth, mode, want)
+}
+
+/// Judges a URL or title pattern in the page, where `/pattern/flags` and globs (`*`) both work.
+/// Returns `{pass, found}`, or `{error}` for a pattern the page cannot compile.
+const PAGE_PROBE: str = r##"((mode,want)=>{try{const flat=s=>(s||"").replace(/\s+/g," ").trim();const s=mode==="url"?location.href:document.title;const m=/^\/(.+)\/([a-z]*)$/s.exec(want);if(m)return{pass:new RegExp(m[1],m[2].replace(/[gy]/g,"")).test(s),found:s};if(mode==="url"&&want.includes("*")){const g="^"+want.split("*").map(p=>p.replace(/[.+?^$()|[\]\\]/g,"\\$&").replace(/\{/g,"\\{").replace(/\}/g,"\\}")).join(".*")+"$";return{pass:new RegExp(g).test(s),found:s}}return{pass:flat(s).toLowerCase().includes(flat(want).toLowerCase()),found:s}}catch(e){return{error:e.message}}})"##
+
+fn js_page_probe_for(warm: bool, ctx: u64, mode: str, want: str) -> str {
+    if js_warm_for(warm, ctx) {
+        "__orlok_kit.page(${quote(mode)},${quote(want)})"
+    } else {
+        "${PAGE_PROBE}(${quote(mode)},${quote(want)})"
+    }
+}
+
+fn js_page_probe(c: Chrome, mode: str, want: str) -> str {
+    js_page_probe_for(c.warm, c.state.frame.context_id, mode, want)
+}
+
+fn js_wait_for(warm: bool, ctx: u64, text: str, part: str) -> str {
+    if js_warm_for(warm, ctx) {
+        "__orlok_kit.wait(${quote(text)},${quote(part)})"
+    } else {
+        "((q,part)=>{${EYES}${SEEK}if(/^e\\d+$/.test(q)||/^(css|role|testid|label|placeholder|text)=/.test(q))return!!seek(q,'wait',part).length;return(part?parts(part):[document.body]).some(e=>low(words(e)).includes(low(q)))})(${quote(text)},${quote(part)})"
+    }
+}
+
+fn js_wait(c: Chrome, text: str) -> str {
+    js_wait_for(c.warm, c.state.frame.context_id, text, c.state.frame.part)
+}
+
+fn js_upload_for(warm: bool, ctx: u64, field: str, nth: u64, part: str) -> str {
+    if js_warm_for(warm, ctx) {
+        "__orlok_kit.upload(${quote(field)},$nth,${quote(part)})"
+    } else {
+        let js = "(q,nth,part)=>{${EYES}${SEEK}const hits=seek(q,'file',part),el=nth?hits[nth-1]:hits[0];if(!el)return null;window.__orlok_up=el;return names(el)[0]||el.name||'file'}"
+        "($js)(${quote(field)},$nth,${quote(part)})"
+    }
+}
+
+fn js_upload(c: Chrome, field: str, nth: u64) -> str {
+    js_upload_for(c.warm, c.state.frame.context_id, field, nth, c.state.frame.part)
+}
+
+/// The best locator for `q`, cold-evaluated (there is no kit form): highlights the element.
+fn js_locator(q: str, nth: u64, part: str) -> str {
+    "(()=>{${EYES}${SEEK}${BEST}${HIGHLIGHT}const hits=seek(${quote(q)},'press',${quote(part)});const el=${nth}?hits[${nth}-1]:hits[0];if(!el)return{found:0};window.__orlok_hl(el,0);const r=loc_try(el,'press');return r?{found:1,loc:r.loc,nth:r.nth}:{found:1,loc:first(el)||el.tagName.toLowerCase(),nth:0}})()"
+}
+
+/// Listeners that queue what a person does, as recorded commands.
+fn js_recorder() -> str {
+    "(()=>{${EYES}${SEEK}${BEST}${HIGHLIGHT}${RECORDER}})()"
+}
+
+/// The iframe at `sel`: its viewport offset, and `window.__orlok_f` left behind for describe.
+fn js_frame(sel: str) -> str {
+    "(q=>{let el=null;if(/^e\\d+$/.test(q)){const s=window.__orlok_snap;el=s&&s.map?s.map.get(q):null;if(!el||el.isConnected===false)throw new Error('stale reference '+q);if(!el.matches('iframe,frame'))throw new Error('reference '+q+' is not an iframe')}else{const fs=[...document.querySelectorAll('iframe,frame')];if(q.startsWith('css='))el=document.querySelector(q.slice(4));else if(/^\\d+$/.test(q))el=fs[+q-1]||null;else{const l=q.toLowerCase();el=fs.find(f=>(f.name||'').toLowerCase()===l||(f.id||'').toLowerCase()===l||(f.title||'').toLowerCase()===l)||fs.find(f=>((f.name||'')+' '+(f.title||'')+' '+(f.src||'')).toLowerCase().includes(l))||null}}if(!el)return null;const r=el.getBoundingClientRect();window.__orlok_f=el;return{x:r.x+el.clientLeft,y:r.y+el.clientTop}})(${quote(sel)})"
+}
+

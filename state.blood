@@ -180,7 +180,7 @@ fn read_origins(mut c: Chrome, dir: str) -> Vec<str> needs { World } fails { Fai
     let out: Vec<str> = []
     for site in load_sites(dir) {
         let got = try { if site == here { c.eval_top(READ_STORAGE)? } else { eval_at(mut b, site, READ_STORAGE)? } } catch {
-            Fail { msg } => { c.notes.push("could not save the storage of $site: $msg"); continue }
+            Fail { msg } => { c.state.console.notes.push("could not save the storage of $site: $msg"); continue }
         }
         let items = got.as_str() ?? "[]"
         if items != "[]" { out.push("{\"origin\":${quote(site)},\"localStorage\":$items}") }
@@ -202,7 +202,7 @@ fn write_origins(mut c: Chrome, origins: std.json.Value, dir: str) -> (u64, u64)
         let site = text_of(entry, "origin")
         let code = "(l=>{for(const i of l)localStorage.setItem(i.name,i.value);return l.length})(${dig(entry, "localStorage").encode()}||[])"
         let n = try { if site == here { c.eval_top(code)? } else { eval_at(mut b, site, code)? } } catch {
-            Fail { msg } => { c.notes.push("could not load the storage of $site: $msg"); continue }
+            Fail { msg } => { c.state.console.notes.push("could not load the storage of $site: $msg"); continue }
         }
         items = items + (n.as_f64() ?? 0.0).to_u64()
         sites = sites + 1
@@ -235,33 +235,6 @@ fn handle_header(mut c: Chrome, ask: Ask, dir: str) needs { World } fails { Fail
         return
     }
     fail Fail { msg: "usage: orlok header [NAME VALUE|clear]" }
-}
-
-fn load_str_map(path: str) -> Map<str, str> needs { std.sys.Fs } {
-    let out: Map<str, str> = Map.new<str, str>()
-    let raw = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return move out }
-    let doc = try { std.json.decode_value_bytes(std.bytes.of_str(raw), 50)? } catch { std.json.Bad { .. } => return move out }
-    match doc {
-        std.json.Value.Object { keys, values } => {
-            for i in 0..keys.len() {
-                if values[i].as_str() is .Some(v) { let _ = out.insert(keys[i].clone(), move v) }
-            }
-        }
-        _ => {}
-    }
-    move out
-}
-
-fn save_str_map(path: str, map: Map<str, str>) needs { std.sys.Fs } fails { Fail } {
-    let body = "{"
-    let first = true
-    for e in map.entries() {
-        if !first { body = "$body," }
-        first = false
-        body = "$body${quote(e.0)}:${quote(e.1)}"
-    }
-    body = "$body}"
-    if !write_fast(path, body) { fail Fail { msg: "could not write $path" } }
 }
 
 fn apply_headers(mut c: Chrome, dir: str, one_shot: str) needs { World } fails { Fail } {

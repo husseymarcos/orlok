@@ -60,9 +60,9 @@ fn use_device(mut c: Chrome, dir: str, name: str, size: str) needs { World } fai
 /// Whether tabs share a window with a toolbar, as in Google Chrome. In chrome-headless-shell each tab
 /// is a window of its own, exactly as big as its page.
 fn windowed(mut c: Chrome) -> bool needs { Wire } fails { Fail } {
-    if c.windowed_state >= 0 { return c.windowed_state == 1 }
+    if c.state.windowed_state >= 0 { return c.state.windowed_state == 1 }
     let yes = !text_of(c.call("Browser.getVersion", "{}")?, "product").starts_with("HeadlessChrome")
-    c.windowed_state = if yes { 1 } else { 0 }
+    c.state.windowed_state = if yes { 1 } else { 0 }
     yes
 }
 
