@@ -4,6 +4,12 @@ pub struct Fail { msg: str }
 
 bundle Wire = { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll }
 
+struct ScriptRule {
+    method: str = "",
+    replies: Vec<str> = [],
+    used: u64 = 0,
+}
+
 linear struct CdpWire {
     fd: std.os.Fd,
     poller: std.sys.Poller,
@@ -15,6 +21,11 @@ linear struct CdpWire {
     tab: str,
     mask: MaskGen,
     ready: Vec<std.sys.PollEvent>,
+    scripted: bool = false,
+    inbox: Vec<std.bytes.Bytes> = [],
+    inbox_at: u64 = 0,
+    sent: Vec<str> = [],
+    rules: Vec<ScriptRule> = [],
 }
 
 @derive(Copy, Eq)
@@ -142,6 +153,77 @@ fn Chrome.over(move fd: std.os.Fd) -> Chrome needs { std.sys.Net, std.sys.Poll }
     move c
 }
 
+fn Chrome.scripted() -> Chrome needs { std.sys.Fs, std.sys.Poll } fails { Fail } {
+    let poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => fail Fail { msg: "Chrome is not answering" } }
+    let fd = try { std.sys.Fs.open("/dev/null", .Read)? } catch { std.sys.IoError { .. } => fail Fail { msg: "Chrome is not answering" } }
+    Chrome { wire: CdpWire { fd: move fd, poller: move poller, rx: std.bytes.Bytes.new(), at: 0, id: 0, pending_input: Set.new<u64>(), sync: SyncGuard.Idle, tab: "", mask: MaskGen {}, ready: Vec.with_capacity<std.sys.PollEvent>(1), scripted: true }, warm: false, state: TabState {} }
+}
+
+fn text_bytes(s: str) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    move b
+}
+
+fn Chrome.queue(mut c: Chrome, body: str) {
+    c.wire.inbox.push(text_bytes(body))
+}
+
+fn Chrome.on(mut c: Chrome, method: str, result: str) {
+    let i = 0u64
+    while i < c.wire.rules.len() {
+        if c.wire.rules[i].method == method {
+            c.wire.rules[i].replies.push(result.clone())
+            return
+        }
+        i = i + 1
+    }
+    c.wire.rules.push(ScriptRule { method: method.clone(), replies: [result.clone()] })
+}
+
+fn Chrome.on_error(mut c: Chrome, method: str, message: str) {
+    c.on(method, "error:$message")
+}
+
+fn Chrome.sent_bodies(c: Chrome) -> Vec<str> {
+    c.wire.sent.clone()
+}
+
+fn Chrome.use_session(mut c: Chrome, sid: str) {
+    c.wire.tab = sid.clone()
+}
+
+fn Chrome.session_id(c: Chrome) -> str {
+    c.wire.tab.clone()
+}
+
+fn Chrome.wait_sync(mut c: Chrome, id: u64) {
+    c.wire.sync = SyncGuard.Waiting { id: id }
+}
+
+fn Chrome.register_with(mut c: Chrome, mut poller: std.sys.Poller, token: std.sys.Token) -> bool needs { std.sys.Poll } {
+    if c.wire.scripted { return false }
+    (try std.sys.Poll.register_fd(mut poller, c.wire.fd.borrow(), token, std.sys.Interest.of(.Readable))).is_ok()
+}
+
+fn Chrome.http_roundtrip(mut c: Chrome, request: str) -> std.json.Value needs { Wire } fails { Fail } {
+    c.send_raw(std.bytes.of_str(request))?
+    let until = std.sys.Clock.now() + PATIENCE
+    while true {
+        if header_end(c.wire.rx) is .Some(end) {
+            let size = 0u64
+            for line in (try { std.text.from_utf8_slice(c.wire.rx.view_of()[0..end])? } catch { std.Malformed { .. } => "" }).lines() {
+                if line.starts_with("Content-Length:") { size = std.num.parse_u64(line.split(":")[1].trim()) ?? 0 }
+            }
+            if c.wire.rx.len() >= end + size {
+                return try { std.json.decode_value_bytes(c.wire.rx.view_of()[end..end + size], 50)? } catch { std.json.Bad { .. } => fail Fail { msg: "not Chrome" } }
+            }
+        }
+        if !c.fill(until)? { break }
+    }
+    fail Fail { msg: "Chrome is not answering" }
+}
+
 fn Chrome.reach(port: u16) -> Chrome needs { Wire } fails { Fail } {
     let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port }
     Chrome.over(try { std.sys.Net.connect(addr, .None)? } catch { std.sys.IoError { .. } => fail Fail { msg: "Chrome is not answering" } })?
@@ -187,11 +269,77 @@ fn header_end(b: [u8]) -> Option<u64> {
     .None
 }
 
-fn Chrome.send_raw(c: Chrome, b: [u8]) needs { std.sys.Net } fails { Fail } {
+fn Chrome.send_raw(mut c: Chrome, b: [u8]) needs { std.sys.Net } fails { Fail } {
+    if c.wire.scripted {
+        c.send_scripted(b)
+        return
+    }
     try { std.sys.Net.send(c.wire.fd, b)? } catch { std.sys.IoError { .. } => fail Fail { msg: "Chrome closed the connection" } }
 }
 
+fn decode_client_frames(b: [u8]) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = []
+    let at = 0u64
+    while at + 2 <= b.len() {
+        let masked = (b[at + 1] & 128u8) != 0u8
+        let short = (b[at + 1] & 127u8).to_u64()
+        let hdr = at + 2
+        let len = short
+        if short == 126 {
+            if at + 4 > b.len() { break }
+            len = (b[at + 2].to_u64() << 8) | b[at + 3].to_u64()
+            hdr = hdr + 2
+        } else if short == 127 {
+            if at + 10 > b.len() { break }
+            len = 0
+            for i in 0..8 { len = len * 256 + b[at + 2 + i].to_u64() }
+            hdr = hdr + 8
+        }
+        let mask_at = hdr
+        if masked { hdr = hdr + 4 }
+        if hdr + len > b.len() { break }
+        let body = std.bytes.Bytes.with_capacity(len)
+        let mut_i = 0u64
+        while mut_i < len {
+            let raw = b[hdr + mut_i]
+            body.push_byte(if masked { raw ^ b[mask_at + (mut_i % 4)] } else { raw })
+            mut_i = mut_i + 1
+        }
+        out.push(move body)
+        at = hdr + len
+    }
+    move out
+}
+
+fn Chrome.send_scripted(mut c: Chrome, b: [u8]) {
+    for body in decode_client_frames(b) {
+        let text = bytes_to_str(body.view_of())
+        c.wire.sent.push(text.clone())
+        let v = try { std.json.decode_value_bytes(body.view_of(), 50)? } catch { std.json.Bad { .. } => continue }
+        let method = text_of(v, "method")
+        if method.is_empty() || v.get_view("id") is .None { continue }
+        let id_json = "${num_of(v, "id").to_u64()}"
+        let reply = scripted_reply_for(mut c, method, id_json)
+        c.wire.inbox.push(text_bytes(reply))
+    }
+}
+
+fn scripted_reply_for(mut c: Chrome, method: str, id_json: str) -> str {
+    let i = 0u64
+    while i < c.wire.rules.len() {
+        if c.wire.rules[i].method == method && c.wire.rules[i].used < c.wire.rules[i].replies.len() {
+            let t = c.wire.rules[i].replies[c.wire.rules[i].used].clone()
+            c.wire.rules[i].used = c.wire.rules[i].used + 1
+            if t.starts_with("error:") { return "{\"id\":$id_json,\"error\":{\"message\":${quote(t[6..t.len()].clone())}}}" }
+            return "{\"id\":$id_json,\"result\":$t}"
+        }
+        i = i + 1
+    }
+    "{\"id\":$id_json,\"result\":{}}"
+}
+
 fn Chrome.fill(mut c: Chrome, until: u64) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Fail } {
+    if c.wire.scripted { return false }
     try {
         c.wire.ready.clear()
         let now = std.sys.Clock.now()
@@ -295,7 +443,17 @@ fn is_noise(b: [u8]) -> bool {
     true
 }
 
-fn Chrome.next_bytes(mut c: Chrome, until: u64) -> Option<std.bytes.Bytes> needs { Wire } fails { Fail } {
+fn Chrome.recv_message(mut c: Chrome, until: u64) -> Option<std.bytes.Bytes> needs { Wire } fails { Fail } {
+    if c.wire.scripted {
+        if c.wire.inbox_at >= c.wire.inbox.len() { return .None }
+        let b = c.wire.inbox[c.wire.inbox_at].clone()
+        c.wire.inbox_at = c.wire.inbox_at + 1
+        return .Some(move b)
+    }
+    c.next_bytes_live(until)?
+}
+
+fn Chrome.next_bytes_live(mut c: Chrome, until: u64) -> Option<std.bytes.Bytes> needs { Wire } fails { Fail } {
     let msg = std.bytes.Bytes.new()
     while true {
         let .Some(f) = read_frame(c.wire.rx, c.wire.at) else {
@@ -339,13 +497,13 @@ fn Chrome.next_bytes(mut c: Chrome, until: u64) -> Option<std.bytes.Bytes> needs
 }
 
 fn Chrome.next(mut c: Chrome, until: u64) -> Option<std.json.Value> needs { Wire } fails { Fail } {
-    let .Some(raw) = c.next_bytes(until)? else { return .None }
+    let .Some(raw) = c.recv_message(until)? else { return .None }
     let v = try { std.json.decode_value_bytes(raw.view_of(), 200)? } catch { std.json.Bad { .. } => fail Fail { msg: "Chrome sent something unreadable" } }
     .Some(move v)
 }
 
 fn Chrome.next_raw(mut c: Chrome, until: u64) -> Option<std.bytes.Bytes> needs { Wire } fails { Fail } {
-    c.next_bytes(until)?
+    c.recv_message(until)?
 }
 
 fn Chrome.next_reply(mut c: Chrome, until: u64) -> Option<std.json.Value> needs { Wire } fails { Fail } {
@@ -513,12 +671,13 @@ fn Chrome.post(mut c: Chrome, method: str, params: str) -> u64 needs { std.sys.N
     id
 }
 
-fn Chrome.act_into(mut c: Chrome, mut out: std.bytes.Bytes, method: str, params: str) needs { std.sys.Random } {
+fn Chrome.act_into(mut c: Chrome, mut out: std.bytes.Bytes, method: str, params: str) -> u64 needs { std.sys.Random } {
     let id = c.post_into(mut out, method, params)
     let _ = c.wire.pending_input.insert(id)
+    id
 }
 
-fn Chrome.send_out(c: Chrome, out: std.bytes.Bytes) needs { std.sys.Net } fails { Fail } {
+fn Chrome.send_out(mut c: Chrome, out: std.bytes.Bytes) needs { std.sys.Net } fails { Fail } {
     c.send_raw(out.view_of())?
 }
 

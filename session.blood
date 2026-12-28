@@ -87,21 +87,7 @@ fn claim(path: str) -> std.os.Fd needs { World } fails { Fail } {
 fn ask_http(port: u16, path: str) -> std.json.Value needs { Wire } fails { Fail } {
     let c = Chrome.reach(port)?
     defer Chrome.hang_up(move c)
-    c.send_raw(std.bytes.of_str("GET $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n"))?
-    let until = std.sys.Clock.now() + PATIENCE
-    while true {
-        if header_end(c.wire.rx) is .Some(end) {
-            let size = 0u64
-            for line in (try { std.text.from_utf8_slice(c.wire.rx.view_of()[0..end])? } catch { std.Malformed { .. } => "" }).lines() {
-                if line.starts_with("Content-Length:") { size = std.num.parse_u64(line.split(":")[1].trim()) ?? 0 }
-            }
-            if c.wire.rx.len() >= end + size {
-                return try { std.json.decode_value_bytes(c.wire.rx.view_of()[end..end + size], 50)? } catch { std.json.Bad { .. } => fail Fail { msg: "not Chrome" } }
-            }
-        }
-        if !c.fill(until)? { break }
-    }
-    fail Fail { msg: "Chrome is not answering" }
+    c.http_roundtrip("GET $path HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n")?
 }
 
 fn attach_to(dir: str, word: str) needs { World } fails { Fail } {
@@ -399,7 +385,7 @@ fn is_internal_dir(name: str) -> bool {
 }
 
 fn invalidate_tab_switch(dir: str) needs { std.sys.Fs } {
-    let _ = try std.sys.Fs.remove("$dir/frame")
+    let _ = try set_saved_frame(dir, "top")
     let _ = try std.sys.Fs.remove("$dir/held")
 }
 
@@ -473,4 +459,40 @@ fn keep_note(dir: str, name: str, text: str) needs { std.sys.Fs } fails { Fail }
 }
 fn read_text_or(path: str, fallback: str) -> str needs { std.sys.Fs } {
     try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => fallback }
+}
+
+fn abs_path(p: str) -> str needs { std.sys.Fs } {
+    if p.starts_with("/") { return std.path.normalize(p) }
+    let cwd = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => return p.clone() }
+    std.path.normalize("$cwd/$p")
+}
+
+fn origin_of(url: str) -> str {
+    if url.starts_with("file://") { return "file://" }
+    if !url.starts_with("http://") && !url.starts_with("https://") { return "" }
+    let parts = url.split("/")
+    let who = parts[2].split("@")
+    let host = who[who.len() - 1].clone()
+    if host.is_empty() { "" } else { "${parts[0]}//$host" }
+}
+
+fn TabState.saw(mut s: TabState, url: str) {
+    let site = origin_of(url)
+    if !site.is_empty() { let _ = s.sites.insert(move site) }
+}
+
+fn Chrome.saw(mut c: Chrome, url: str) { c.state.saw(url) }
+
+fn load_sites(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text("$dir/sites")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return [] }
+    raw.lines()
+}
+
+fn flush_sites(mut c: Chrome, dir: str) needs { std.sys.Fs } {
+    if c.state.sites.len() == 0 { return }
+    let all = load_sites(dir)
+    let old = all.len()
+    for s in c.state.sites.items_view() { if !all.contains(s) { all.push(s.clone()) } }
+    c.state.sites = Set.new<str>()
+    if all.len() > old { let _ = try std.sys.write_text("$dir/sites", std.text.join(all, "\n")) }
 }
