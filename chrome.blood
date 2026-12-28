@@ -5,149 +5,126 @@ pub struct Fail { msg: str }
 
 bundle Wire = { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll }
 
-/// Raw WebSocket/CDP transport: framing, masking and request-reply multiplexing.
-/// Nothing here knows about pages; `TabState` is the page, `Chrome` joins the two.
 linear struct CdpWire {
     fd: std.os.Fd,
     poller: std.sys.Poller,
     rx: std.bytes.Bytes,
     at: u64,
     id: u64,
-    /// Clicks and keys sent whose handlers have not run yet.
-    input: Set<u64>,
-    /// Ignore replayed errors and console messages until Runtime.enable's response arrives.
-    sync_id: u64,
-    /// Page sessionId this socket is attached to, "" for the browser socket, and its JSON tail.
+    pending_input: Set<u64>,
+    sync: SyncGuard,
     tab: str,
-    tab_json: str,
-    /// Client-frame masking PRNG state (nonzero once seeded).
-    mask: u64,
-    /// Scratch space for poll waits.
+    mask: MaskGen,
     ready: Vec<std.sys.PollEvent>,
 }
 
-/// Navigation and loading tracking for one tab.
+@derive(Copy, Eq)
+enum SyncGuard { Idle, Waiting { id: u64 } }
+
+struct MaskGen {
+    state: Option<u64> = .None,
+}
+
 struct NavState {
-    /// Requests still loading. Streams that never end are left out.
     loading: Set<str> = Set.new<str>(),
     loaded: bool = true,
     status: i64 = 0,
-    /// Size of the blank tab Chrome started with, until a page is opened in it.
     blank: str = "",
-    /// Last URL and title returned by `SETTLED`.
     page_url: str = "",
     page_title: str = "",
-    /// When the page last settled (ns), or 0 if it never did on this connection.
     settled_at: u64 = 0,
-    /// Active downloads waiting to finish.
     downloading: Set<str> = Set.new<str>(),
 }
 
-/// Iframe targeting for one tab.
 struct FrameState {
-    /// Cached active iframe selector inside the daemon (avoids stat/read of $dir/frame).
-    frame_sel: str = "",
-    frame_known: bool = false,
-    /// Optional execution context ID for targeting an iframe.
+    selected: Option<str> = .None,
     context_id: u64 = 0,
-    /// Frame viewport offset (for mouse events inside an iframe).
     frame_x: f64 = 0.0,
     frame_y: f64 = 0.0,
-    /// TEXT of the part of the page that searches stay in (`--in`), or empty for all of it.
     part: str = "",
 }
 
-/// Console messages and page errors to print after the command.
+struct OpenedTab {
+    id: str,
+    asked_url: str,
+}
+
 struct ConsoleState {
     logs: Vec<str> = [],
     notes: Vec<str> = [],
 }
 
-/// Network capture for one tab: log lines, detailed entries and Fetch routes.
 struct NetState {
     net_log: Vec<str> = [],
-    /// Open requests ("GET URL") by requestId.
     requests: Map<str, str> = Map.new<str, str>(),
-    /// Detailed captured requests, and their index here by requestId on this connection.
     entries: Vec<NetEntry> = [],
     req_index: Map<str, u64> = Map.new<str, u64>(),
     entries_loaded: bool = false,
-    /// Active Fetch interception routes.
     routes: Vec<RouteRule> = [],
-    /// Settings `prepare` last sent.
-    prepared: str = "",
-    /// Identifiers of scripts `prepare` added to every new document.
+    prepared: PreparedCache = PreparedCache {},
     scripts: Vec<str> = [],
-    /// Logins for sites and for the proxy, and requests already answered once.
     auth: Map<str, str> = Map.new<str, str>(),
     proxy: Map<str, str> = Map.new<str, str>(),
     asked: Set<str> = Set.new<str>(),
 }
 
-/// Dialog policy: "dismiss" (default) or "accept", plus optional prompt text.
 struct DialogState {
     dialog_mode: str = "",
     dialog_text: str = "",
 }
 
-/// Screencast recording for one tab.
 struct VideoState {
-    /// True while a `video` screencast is running; its frames wait in `frames` for `flush_frames`.
     video_on: bool = false,
     frames: Vec<(u64, Vec<u8>)> = [],
-    /// True once `$dir/video.json` was looked at on this connection.
     video_looked: bool = false,
 }
 
-/// Everything one tab remembers, with no socket in it: events fold into this
-/// through `TabState.apply_event`, which gives back the CDP calls to send.
 struct TabState {
     nav: NavState = NavState {},
     frame: FrameState = FrameState {},
-    /// Keys, buttons and pointer that outlive the command; kept in `$dir/held`.
     held: Held = Held {},
     console: ConsoleState = ConsoleState {},
     net: NetState = NetState {},
     dialog: DialogState = DialogState {},
     video: VideoState = VideoState {},
-    /// Sites seen in any tab, until `flush_sites` writes them down.
     sites: Set<str> = Set.new<str>(),
-    /// Completed download filenames.
     downloads: Vec<str> = [],
-    /// Target ID of the page this connection drives.
     page: str = "",
-    /// Browser context of a session that shares its Chrome, or empty.
     context: str = "",
-    /// Tabs this page opened during the command: target ID and requested address.
-    opened: Vec<(str, str)> = [],
+    opened: Vec<OpenedTab> = [],
     /// Address in the last `Page.windowOpen`; the new tab's own event has none yet.
-    asked_url: str = "",
-    /// What the page put in the HTML5 drag it last started, as JSON.
+    window_open_url: str = "",
     drag_data: str = "",
-    /// Cached Browser.getVersion answer: -1 unknown, 0 headless shell, 1 windowed Chrome.
-    windowed_state: i8 = -1i8,
+    windowed: Option<bool> = .None,
 }
 
-/// One CDP call the transport sends for an event. For `Fetch.getResponseBody`
-/// (a through-route changing a real response) `rule` is that route, and the
-/// transport answers with `finish_through` once the body arrives.
-struct CdpAction {
-    method: str = "",
-    params: str = "",
-    /// Sleep this many milliseconds before sending, for a delayed route.
-    delay_ms: u64 = 0,
-    /// For a through-route: the route, the paused request and its response head.
-    rule: RouteRule = RouteRule {},
-    rid: str = "",
-    resp_headers: Vec<str> = [],
-    resp_status: u64 = 0,
-    resp_error: bool = false,
+enum CdpAction {
+    Send { method: str, params: str, delay_ms: u64 },
+    FetchBody {
+        delay_ms: u64,
+        rule: RouteRule,
+        rid: str,
+        headers: Vec<str>,
+        status: u64,
+    },
 }
 
-/// One WebSocket to Chrome, attached to one tab: transport plus tab state.
+fn CdpAction.method(a: CdpAction) -> str {
+    match a {
+        .Send { method, .. } => method.clone(),
+        .FetchBody { rid, .. } => "Fetch.getResponseBody".clone(),
+    }
+}
+
+fn CdpAction.params(a: CdpAction) -> str {
+    match a {
+        .Send { params, .. } => params.clone(),
+        .FetchBody { rid, .. } => "{\"requestId\":${quote(rid)}}",
+    }
+}
+
 linear struct Chrome {
     wire: CdpWire,
-    /// True when running inside the persistent Unix-socket daemon (domains already enabled).
     warm: bool = false,
     state: TabState = TabState {},
 }
@@ -155,16 +132,14 @@ linear struct Chrome {
 const MS: u64 = 1000000
 /// How long a command waits for an element, a page or Chrome itself.
 pub const PATIENCE: u64 = 10000000000
-/// Once the document is ready, requests silent for this long (long polling) no longer hold a command.
 const STUCK: u64 = 3000000000
 
-/// Wraps a connected socket, before any WebSocket greeting.
 fn Chrome.over(move fd: std.os.Fd) -> Chrome needs { std.sys.Net, std.sys.Poll } fails { Fail } {
     let poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => {
         std.sys.Net.close_quiet(move fd)
         fail Fail { msg: "Chrome is not answering" }
     } }
-    let c = Chrome { wire: CdpWire { fd: move fd, poller: move poller, rx: std.bytes.Bytes.new(), at: 0, id: 0, input: Set.new<u64>(), sync_id: 0, tab: "", tab_json: "", mask: 0, ready: Vec.with_capacity<std.sys.PollEvent>(1) }, warm: false, state: TabState {} }
+    let c = Chrome { wire: CdpWire { fd: move fd, poller: move poller, rx: std.bytes.Bytes.new(), at: 0, id: 0, pending_input: Set.new<u64>(), sync: SyncGuard.Idle, tab: "", mask: MaskGen {}, ready: Vec.with_capacity<std.sys.PollEvent>(1) }, warm: false, state: TabState {} }
     errdefer Chrome.hang_up(move c)
     try { std.sys.Poll.register_fd(mut c.wire.poller, c.wire.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))? } catch { std.sys.IoError { .. } => fail Fail { msg: "Chrome is not answering" } }
     move c
@@ -219,7 +194,6 @@ fn Chrome.send_raw(c: Chrome, b: [u8]) needs { std.sys.Net } fails { Fail } {
     try { std.sys.Net.send(c.wire.fd, b)? } catch { std.sys.IoError { .. } => fail Fail { msg: "Chrome closed the connection" } }
 }
 
-/// Reads whatever has arrived, waiting until `until` for the first byte. False means time ran out.
 fn Chrome.fill(mut c: Chrome, until: u64) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Poll } fails { Fail } {
     try {
         c.wire.ready.clear()
@@ -234,11 +208,9 @@ fn Chrome.fill(mut c: Chrome, until: u64) -> bool needs { std.sys.Net, std.sys.C
     }
 }
 
-/// One frame's payload and where it sits in the buffer.
 @derive(Copy, Eq)
 struct Frame { op: u8, last: bool, from: u64, to: u64 }
 
-/// The frame starting at `at`, or none if it has not fully arrived.
 @inline
 fn read_frame(b: [u8], at: u64) -> Option<Frame> {
     if b.len() < at + 2 { return .None }
@@ -255,7 +227,6 @@ fn read_frame(b: [u8], at: u64) -> Option<Frame> {
     .Some(Frame { op: b[at] & 15u8, last: b[at] >= 128u8, from, to: from + len })
 }
 
-/// Appends a masked client frame to `out`, the WebSocket protocol's masking.
 fn append_frame_bytes(mut out: std.bytes.Bytes, op: u8, body: [u8], mask: [u8]) {
     let n = body.len()
     out.push_byte(128u8 | op)
@@ -301,17 +272,14 @@ fn append_frame_str(mut out: std.bytes.Bytes, op: u8, body: str, mask: [u8]) {
     append_frame_bytes(mut out, op, body, mask)
 }
 
-/// A client frame, masked as the WebSocket protocol requires.
 fn write_frame(op: u8, body: [u8], mask: [u8]) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(body.len() + 14)
     append_frame_bytes(mut out, op, body, mask)
     move out
 }
 
-/// Events `Chrome.note` acts on. The rest are dropped before parsing: a busy page sends thousands.
 const HEARD: Vec<str> = ["Page.loadEventFired", "Page.frameNavigated", "Page.frameRequestedNavigation", "Page.frameStoppedLoading", "Page.javascriptDialogOpening", "Page.windowOpen", "Target.targetCreated", "Page.downloadWillBegin", "Page.downloadProgress", "Browser.downloadWillBegin", "Browser.downloadProgress", "Network.requestWillBeSent", "Network.responseReceived", "Network.loadingFinished", "Network.loadingFailed", "Fetch.requestPaused", "Fetch.authRequired", "Runtime.exceptionThrown", "Runtime.consoleAPICalled", "Log.entryAdded", "Target.targetInfoChanged", "Input.dragIntercepted", "Page.screencastFrame"]
 
-/// Whether `b` has `s` at `at`.
 fn has_at(b: [u8], at: u64, s: [u8]) -> bool {
     if b.len() < at + s.len() { return false }
     for i in 0..s.len() {
@@ -320,7 +288,6 @@ fn has_at(b: [u8], at: u64, s: [u8]) -> bool {
     true
 }
 
-/// True for an event that `Chrome.note` would ignore.
 fn is_noise(b: [u8]) -> bool {
     let head = "{\"method\":\""
     if !has_at(b, 0, head) { return false }
@@ -331,7 +298,6 @@ fn is_noise(b: [u8]) -> bool {
     true
 }
 
-/// The next whole non-noise message as raw JSON bytes, without decoding it, or none once `until` passes.
 fn Chrome.next_bytes(mut c: Chrome, until: u64) -> Option<std.bytes.Bytes> needs { Wire } fails { Fail } {
     let msg = std.bytes.Bytes.new()
     while true {
@@ -351,7 +317,7 @@ fn Chrome.next_bytes(mut c: Chrome, until: u64) -> Option<std.bytes.Bytes> needs
         c.wire.at = f.to
         if f.op == 8 { fail Fail { msg: "Chrome closed the connection" } }
         if f.op == 9 {
-            let pong = write_frame(10u8, c.wire.rx.view_of()[f.from..f.to], c.next_mask())
+            let pong = write_frame(10u8, c.wire.rx.view_of()[f.from..f.to], c.wire.mask.next())
             c.send_raw(pong)?
         }
         if f.op <= 2 {
@@ -375,20 +341,16 @@ fn Chrome.next_bytes(mut c: Chrome, until: u64) -> Option<std.bytes.Bytes> needs
     .None
 }
 
-/// The next whole message, decoded, or none once `until` passes.
 fn Chrome.next(mut c: Chrome, until: u64) -> Option<std.json.Value> needs { Wire } fails { Fail } {
     let .Some(raw) = c.next_bytes(until)? else { return .None }
     let v = try { std.json.decode_value_bytes(raw.view_of(), 200)? } catch { std.json.Bad { .. } => fail Fail { msg: "Chrome sent something unreadable" } }
     .Some(move v)
 }
 
-/// The next whole non-noise message as raw JSON bytes, without decoding it.
 fn Chrome.next_raw(mut c: Chrome, until: u64) -> Option<std.bytes.Bytes> needs { Wire } fails { Fail } {
     c.next_bytes(until)?
 }
 
-/// The next reply to some call, events noted on the way, or none once `until` passes.
-/// The one place that clears `sync_id`/`input`, so no caller re-implements the reply loop.
 fn Chrome.next_reply(mut c: Chrome, until: u64) -> Option<std.json.Value> needs { Wire } fails { Fail } {
     while true {
         let .Some(m) = c.next(until)? else { return .None }
@@ -397,14 +359,13 @@ fn Chrome.next_reply(mut c: Chrome, until: u64) -> Option<std.json.Value> needs 
             continue
         }
         let got = (idv.as_f64() ?? 0.0).to_u64()
-        if got == c.wire.sync_id { c.wire.sync_id = 0 }
-        let _ = c.wire.input.remove(got)
+        c.end_sync(got)
+        let _ = c.wire.pending_input.remove(got)
         return .Some(move m)
     }
     .None
 }
 
-/// Collects the replies to `ids`, in arrival order. Errors reply too; callers judge them.
 fn Chrome.finish_replies(mut c: Chrome, ids: Vec<u64>) -> Vec<std.json.Value> needs { Wire } fails { Fail } {
     let left: Set<u64> = Set.new<u64>()
     for id in ids { let _ = left.insert(id) }
@@ -419,8 +380,6 @@ fn Chrome.finish_replies(mut c: Chrome, ids: Vec<u64>) -> Vec<std.json.Value> ne
     move out
 }
 
-/// Calls a CDP method whose result holds base64 `result.data`, extracting and decoding the
-/// payload straight from the message bytes. None means the payload was not valid base64.
 fn Chrome.call_base64(mut c: Chrome, method: str, params: str) -> Option<Vec<u8>> needs { Wire } fails { Fail } {
     let id = c.post(method, params)?
     let until = std.sys.Clock.now() + PATIENCE * 3
@@ -435,8 +394,8 @@ fn Chrome.call_base64(mut c: Chrome, method: str, params: str) -> Option<Vec<u8>
         let cur = std.json.Cursor.new(body)
         let idc = try { cur.field("id")? } catch { std.json.Bad { .. } => fail Fail { msg: "Chrome sent something unreadable" } }
         let got = try { idc.as_u64()? } catch { std.json.Bad { .. } => fail Fail { msg: "Chrome sent something unreadable" } }
-        if got == c.wire.sync_id { c.wire.sync_id = 0 }
-        let _ = c.wire.input.remove(got)
+        c.end_sync(got)
+        let _ = c.wire.pending_input.remove(got)
         if got != id { continue }
         let err = try { cur.get_field("error")? } catch { std.json.Bad { .. } => fail Fail { msg: "Chrome sent something unreadable" } }
         if err is .Some(_) {
@@ -453,7 +412,6 @@ fn Chrome.call_base64(mut c: Chrome, method: str, params: str) -> Option<Vec<u8>
     .None
 }
 
-/// Follows a path such as `result.value`; missing steps give null.
 fn dig(v: std.json.Value, path: str) -> std.json.Value { dig_from(v, path, 0) }
 
 @inline
@@ -463,7 +421,6 @@ fn path_end(path: str, at: u64) -> u64 {
     i
 }
 
-// These walk by reference: a message can hold a whole screenshot, and only the leaf is worth copying.
 fn dig_from(v: std.json.Value, path: str, at: u64) -> std.json.Value {
     let end = path_end(path, at)
     match v.get_view(path[at..end]) {
@@ -517,29 +474,38 @@ fn quote(s: str) -> str {
     "\"$s\""
 }
 
-/// Seeded xorshift64* masking key: unpredictable after the first frame, without a syscall per frame.
-fn Chrome.next_mask(mut c: Chrome) -> [u8; 4] needs { std.sys.Random } {
-    if c.wire.mask == 0 {
-        let r = random(8)
-        let v = (r[0].to_u64() << 56) | (r[1].to_u64() << 48) | (r[2].to_u64() << 40) | (r[3].to_u64() << 32) | (r[4].to_u64() << 24) | (r[5].to_u64() << 16) | (r[6].to_u64() << 8) | r[7].to_u64()
-        c.wire.mask = if v == 0 { 88172645463325252u64 } else { v }
+fn MaskGen.next(mut m: MaskGen) -> [u8; 4] needs { std.sys.Random } {
+    let state = m.state
+    let x = match state {
+        .Some(v) => v,
+        .None => {
+            let r = random(8)
+            let v = (r[0].to_u64() << 56) | (r[1].to_u64() << 48) | (r[2].to_u64() << 40) | (r[3].to_u64() << 32) | (r[4].to_u64() << 24) | (r[5].to_u64() << 16) | (r[6].to_u64() << 8) | r[7].to_u64()
+            if v == 0 { 88172645463325252u64 } else { v }
+        }
     }
-    let x = c.wire.mask
-    c.wire.mask = x ^ (x << 13)
-    let x2 = c.wire.mask
-    c.wire.mask = x2 ^ (x2 >> 7)
-    let x3 = c.wire.mask
-    c.wire.mask = x3 ^ (x3 << 17)
-    let k = c.wire.mask
-    let m: [u8; 4] = [(k & 255u64).to_u8(), ((k >> 8) & 255u64).to_u8(), ((k >> 16) & 255u64).to_u8(), ((k >> 24) & 255u64).to_u8()]
-    m
+    let x1 = x ^ (x << 13)
+    let x2 = x1 ^ (x1 >> 7)
+    let x3 = x2 ^ (x2 << 17)
+    m.state = .Some(x3)
+    let bytes: [u8; 4] = [(x3 & 255u64).to_u8(), ((x3 >> 8) & 255u64).to_u8(), ((x3 >> 16) & 255u64).to_u8(), ((x3 >> 24) & 255u64).to_u8()]
+    bytes
+}
+
+fn Chrome.end_sync(mut c: Chrome, got: u64) {
+    let sync = c.wire.sync
+    match sync {
+        .Waiting { id } => if id == got { c.wire.sync = SyncGuard.Idle },
+        .Idle => {}
+    }
 }
 
 fn Chrome.post_into(mut c: Chrome, mut out: std.bytes.Bytes, method: str, params: str) -> u64 needs { std.sys.Random } {
     c.wire.id = c.wire.id + 1
     let id = c.wire.id
-    let body = "{\"id\":$id,\"method\":\"$method\",\"params\":$params${c.wire.tab_json}}"
-    append_frame_str(mut out, 1u8, body, c.next_mask())
+    let session = if c.wire.tab.is_empty() { "" } else { ",\"sessionId\":${quote(c.wire.tab)}" }
+    let body = "{\"id\":$id,\"method\":\"$method\",\"params\":$params$session}"
+    append_frame_str(mut out, 1u8, body, c.wire.mask.next())
     id
 }
 
@@ -550,24 +516,21 @@ fn Chrome.post(mut c: Chrome, method: str, params: str) -> u64 needs { std.sys.N
     id
 }
 
-/// Queues an input event into `out`; its answer will be waited for by `land`.
 fn Chrome.act_into(mut c: Chrome, mut out: std.bytes.Bytes, method: str, params: str) needs { std.sys.Random } {
     let id = c.post_into(mut out, method, params)
-    let _ = c.wire.input.insert(id)
+    let _ = c.wire.pending_input.insert(id)
 }
 
 fn Chrome.send_out(c: Chrome, out: std.bytes.Bytes) needs { std.sys.Net } fails { Fail } {
     c.send_raw(out.view_of())?
 }
 
-/// Sends a click or key without waiting for it. The next `settle` waits until the page has handled it.
 fn Chrome.act(mut c: Chrome, method: str, params: str) needs { std.sys.Net, std.sys.Random } fails { Fail } {
     let out = std.bytes.Bytes.with_capacity(params.len() + 96)
     c.act_into(mut out, method, params)
     c.send_out(out)?
 }
 
-/// Updates the requests still loading after one event from Chrome.
 fn track_nav(mut loading: Set<str>, method: str, m: std.json.Value) {
     if method == "Network.requestWillBeSent" {
         let kind = text_of(m, "params.type")
@@ -591,16 +554,11 @@ fn track_nav(mut loading: Set<str>, method: str, m: std.json.Value) {
     }
 }
 
-/// Captures a console message. Its later lines are indented, so `[level]` always starts a message.
 fn TabState.log_line(mut s: TabState, level: str, said: str) {
     s.console.logs.push("[$level] ${said.replace("\n", "\n  ")}")
 }
 
-/// Folds one Chrome event into this tab's state, giving back the CDP calls the
-/// transport must send for it (dialog answers, fetch replies, screencast acks).
-/// Pure: no socket, no clock (`now_ms` is the screencast stamp, `sync_id` the
-/// wire's replay guard). Events from another session are filtered by the caller.
-fn TabState.apply_event(mut s: TabState, method: str, m: std.json.Value, sync_id: u64, now_ms: u64) -> Vec<CdpAction> {
+fn TabState.apply_event(mut s: TabState, method: str, m: std.json.Value, sync_waiting: bool, now_ms: u64) -> Vec<CdpAction> {
     let out: Vec<CdpAction> = []
     track_nav(mut s.nav.loading, method, m)
     if method == "Page.loadEventFired" {
@@ -684,7 +642,7 @@ fn TabState.apply_event(mut s: TabState, method: str, m: std.json.Value, sync_id
     } else if method == "Fetch.authRequired" {
         out.push(auth_action(mut s, m))
     } else if method == "Runtime.exceptionThrown" {
-        if sync_id != 0 { return out }
+        if sync_waiting { return out }
         let long = text_of(m, "params.exceptionDetails.exception.description")
         let said = if long.is_empty() { text_of(m, "params.exceptionDetails.text") } else { long.split("\n")[0].clone() }
         s.console.notes.push("page error: $said")
@@ -694,7 +652,7 @@ fn TabState.apply_event(mut s: TabState, method: str, m: std.json.Value, sync_id
         let kind = text_of(m, "params.type")
         let accept = kind == "beforeunload" || s.dialog.dialog_mode == "accept"
         let pt = if accept && !s.dialog.dialog_text.is_empty() { ",\"promptText\":${quote(s.dialog.dialog_text)}" } else { "" }
-        out.push(CdpAction { method: "Page.handleJavaScriptDialog", params: "{\"accept\":$accept$pt}" })
+        out.push(CdpAction.Send { method: "Page.handleJavaScriptDialog", params: "{\"accept\":$accept$pt}", delay_ms: 0 })
         if kind != "beforeunload" {
             let verb = if accept { "accepted" } else { "dismissed" }
             s.console.notes.push("$verb a dialog: $said")
@@ -710,31 +668,31 @@ fn TabState.apply_event(mut s: TabState, method: str, m: std.json.Value, sync_id
             let _ = s.nav.downloading.remove(text_of(m, "params.guid"))
         }
     } else if method == "Page.windowOpen" {
-        s.asked_url = text_of(m, "params.url")
+        s.window_open_url = text_of(m, "params.url")
     } else if method == "Target.targetCreated" || method == "Target.targetInfoChanged" {
         if !s.context.is_empty() && text_of(m, "params.targetInfo.browserContextId") != s.context { return out }
         if text_of(m, "params.targetInfo.type") == "page" { s.saw(text_of(m, "params.targetInfo.url")) }
         if method == "Target.targetInfoChanged" { return out }
         // Tabs that were already open are replayed before Runtime.enable's response.
-        if sync_id != 0 || s.page.is_empty() { return out }
+        if sync_waiting || s.page.is_empty() { return out }
         if text_of(m, "params.targetInfo.openerId") == s.page {
-            s.opened.push((text_of(m, "params.targetInfo.targetId"), s.asked_url.clone()))
+            s.opened.push(OpenedTab { id: text_of(m, "params.targetInfo.targetId"), asked_url: s.window_open_url.clone() })
         }
     } else if method == "Page.screencastFrame" {
         let sid = num_of(m, "params.sessionId").to_u64()
-        out.push(CdpAction { method: "Page.screencastFrameAck", params: "{\"sessionId\":$sid}" })
+        out.push(CdpAction.Send { method: "Page.screencastFrameAck", params: "{\"sessionId\":$sid}", delay_ms: 0 })
         if s.video.video_on {
             let bytes = try { std.enc.base64_decode_vec(std.bytes.of_str(text_of(m, "params.data")), .Standard)? } catch { std.Malformed { .. } => Vec.new<u8>() }
             if !bytes.is_empty() { s.video.frames.push((now_ms, move bytes)) }
         }
     } else if method == "Runtime.consoleAPICalled" {
-        if sync_id != 0 { return out }
+        if sync_waiting { return out }
         let kind = text_of(m, "params.type")
         let args = dig(m, "params.args")
         let msg = format_console_args(args)
         if !msg.is_empty() { s.log_line(kind, msg) }
     } else if method == "Log.entryAdded" {
-        if sync_id != 0 { return out }
+        if sync_waiting { return out }
         let entry = dig(m, "params.entry")
         let said = text_of(entry, "text")
         let url = short_url(text_of(entry, "url"))
@@ -745,30 +703,28 @@ fn TabState.apply_event(mut s: TabState, method: str, m: std.json.Value, sync_id
     move out
 }
 
-/// Keeps track of loading, errors and dialogs while waiting for something else:
-/// folds the event into the tab state and sends the calls it asks for.
 fn Chrome.note(mut c: Chrome, m: std.json.Value) needs { Wire } fails { Fail } {
-    // Events from another session on this socket (a tab left behind, an attach that was
-    // replaced) are not this page's: noting them would flip `loaded` or strand loaders
-    // in `loading` until the stuck timeout rescues the settle seconds later.
     let sid = text_of(m, "sessionId")
     if !sid.is_empty() && !c.wire.tab.is_empty() && sid != c.wire.tab { return }
     let method = text_of(m, "method")
     let now_ms = std.sys.Clock.now() / 1000000
-    let actions = c.state.apply_event(method, m, c.wire.sync_id, now_ms)
-    for a in actions {
-        if a.delay_ms > 0 { std.sys.Clock.sleep(std.time.millis(a.delay_ms.to_i64())) }
-        if a.method == "Fetch.getResponseBody" {
-            let got = c.call(a.method, a.params)?
-            let done = through_fulfill(a, got)
-            let _ = c.post(done.method, done.params)?
-        } else {
-            let _ = c.post(a.method, a.params)?
+    let actions = c.state.apply_event(method, m, c.wire.sync is .Waiting { .. }, now_ms)
+    for a in move actions {
+        match a {
+            .Send { method, params, delay_ms } => {
+                if delay_ms > 0 { std.sys.Clock.sleep(std.time.millis(delay_ms.to_i64())) }
+                let _ = c.post(method, params)?
+            }
+            .FetchBody { delay_ms, rule, rid, headers, status } => {
+                if delay_ms > 0 { std.sys.Clock.sleep(std.time.millis(delay_ms.to_i64())) }
+                let got = c.call("Fetch.getResponseBody", "{\"requestId\":${quote(rid)}}")?
+                let done = through_fulfill(rule, rid, headers, status, got)
+                let _ = c.post(done.method(), done.params())?
+            }
         }
     }
 }
 
-/// An address to print; `data:` ones lose their content, which can be megabytes.
 fn short_url(url: str) -> str {
     if url.starts_with("data:") { url.split(",")[0].clone() } else { url.clone() }
 }
@@ -817,7 +773,6 @@ fn Chrome.call(mut c: Chrome, method: str, params: str) -> std.json.Value needs 
     return dig(m, "result")
 }
 
-/// Waits for a batch of pipelined `post` calls to complete.
 fn Chrome.finish(mut c: Chrome, ids: Vec<u64>) needs { Wire } fails { Fail } {
     for m in c.finish_replies(ids)? {
         if m.get_view("error") is .Some(_) {
@@ -827,7 +782,6 @@ fn Chrome.finish(mut c: Chrome, ids: Vec<u64>) needs { Wire } fails { Fail } {
     }
 }
 
-/// Runs JavaScript in the page (or active iframe) and returns its value, waiting for promises.
 fn Chrome.eval(mut c: Chrome, code: str) -> std.json.Value needs { Wire } fails { Fail } {
     let ctx = if c.state.frame.context_id > 0 { ",\"contextId\":${c.state.frame.context_id}" } else { "" }
     let id = c.post("Runtime.evaluate", "{\"returnByValue\":true,\"awaitPromise\":true,\"userGesture\":true,\"expression\":${quote(code)}$ctx}")?
@@ -845,7 +799,6 @@ fn Chrome.eval(mut c: Chrome, code: str) -> std.json.Value needs { Wire } fails 
     return dig(m, "result.result.value")
 }
 
-/// Runs JavaScript in the top-level document even when an iframe is selected.
 fn Chrome.eval_top(mut c: Chrome, code: str) -> std.json.Value needs { Wire } fails { Fail } {
     if c.state.frame.context_id == 0 {
         let v = c.eval(code)?
@@ -858,25 +811,21 @@ fn Chrome.eval_top(mut c: Chrome, code: str) -> std.json.Value needs { Wire } fa
     res?
 }
 
-/// Waits until the page has loaded, painted, and has no in-flight requests.
-/// A request that stays open without any other starting or ending is given up on after `STUCK`.
 fn Chrome.settle(mut c: Chrome) needs { Wire } fails { Fail } {
     c.settle_mode(true)?
 }
 
-/// Fast settle for non-visual input actions (`click`/`type`/`press` without `--shot`).
 fn Chrome.settle_fast(mut c: Chrome) needs { Wire } fails { Fail } {
     c.settle_mode(false)?
 }
 
-/// Waits until the page has handled every click and key sent with `act`.
 fn Chrome.land(mut c: Chrome) needs { Wire } fails { Fail } {
     let until = std.sys.Clock.now() + STUCK
-    while c.wire.input.len() > 0 {
+    while c.wire.pending_input.len() > 0 {
         match c.next_reply(until)? {
             .Some(_) => {}
             .None => {
-                c.wire.input = Set.new<u64>()
+                c.wire.pending_input = Set.new<u64>()
                 return
             }
         }
@@ -908,7 +857,7 @@ fn Chrome.settle_mode(mut c: Chrome, paint: bool) needs { Wire } fails { Fail } 
         }
         // The page can answer the check before it handles a click sent earlier, even when Chrome reports
         // the click first. So the check is only sent once the click has landed.
-        if c.wire.input.len() > 0 {
+        if c.wire.pending_input.len() > 0 {
             c.land()?
             continue
         }

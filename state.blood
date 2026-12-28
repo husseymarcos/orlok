@@ -1,6 +1,5 @@
 namespace orlok
 
-/// The cookies called `name` (any, if empty) of `domain` and its subdomains (every site, if empty).
 fn cookies_like(mut c: Chrome, name: str, domain: str) -> Vec<std.json.Value> needs { World } fails { Fail } {
     let arr = dig(c.call("Network.getAllCookies", "{}")?, "cookies")
     let out: Vec<std.json.Value> = []
@@ -28,7 +27,6 @@ fn delete_cookies(mut c: Chrome, all: Vec<std.json.Value>) needs { World } fails
     c.finish(ids)?
 }
 
-/// Lists, reads, sets, deletes, or clears browser cookies.
 fn handle_cookies(mut c: Chrome, ask: Ask) needs { World } fails { Fail } {
     if ask.words.len() == 1 {
         let all = cookies_like(mut c, "", ask.domain)?
@@ -99,7 +97,6 @@ fn handle_cookies(mut c: Chrome, ask: Ask) needs { World } fails { Fail } {
     fail Fail { msg: "usage: orlok cookies [get NAME|set NAME VALUE [URL]|delete NAME|clear] [--domain DOMAIN]" }
 }
 
-/// Reads, sets, deletes, or clears localStorage / sessionStorage.
 fn handle_storage(mut c: Chrome, ask: Ask) needs { World } fails { Fail } {
     let store = if ask.session { "sessionStorage" } else { "localStorage" }
     if ask.words.len() == 1 {
@@ -135,7 +132,6 @@ fn handle_storage(mut c: Chrome, ask: Ask) needs { World } fails { Fail } {
 
 const READ_STORAGE: str = "JSON.stringify(Object.entries(localStorage).map(([name,value])=>({name,value})))"
 
-/// Playwright-compatible `storageState` JSON save/load (cookies + localStorage of every site).
 fn handle_state(mut c: Chrome, ask: Ask, dir: str) needs { World } fails { Fail } {
     if ask.words.len() != 3 { fail Fail { msg: "usage: orlok state save|load FILE.json" } }
     let sub = ask.words[1].clone()
@@ -168,11 +164,9 @@ fn handle_state(mut c: Chrome, ask: Ask, dir: str) needs { World } fails { Fail 
     fail Fail { msg: "usage: orlok state save|load FILE.json" }
 }
 
-/// One `origins` entry for each visited site that has something in localStorage.
 fn read_origins(mut c: Chrome, dir: str) -> Vec<str> needs { World } fails { Fail } {
-    let (b, id) = blank_tab(dir)?
+    let (b, id) = origin_storage_tab(dir)?
     defer close_blank(move b, id)
-    // Tabs open right now, in case no daemon has been watching them.
     for t in page_targets(mut b)? { c.saw(t.1) }
     drain_chrome(mut c)?
     flush_sites(mut c, dir)
@@ -188,12 +182,11 @@ fn read_origins(mut c: Chrome, dir: str) -> Vec<str> needs { World } fails { Fai
     move out
 }
 
-/// Stores the items of every site at once, before any of its pages can run. Gives how many items and sites.
 fn write_origins(mut c: Chrome, origins: std.json.Value, dir: str) -> (u64, u64) needs { World } fails { Fail } {
     let items = 0u64
     let sites = 0u64
     if at_index(origins, 0) is .None { return (items, sites) }
-    let (b, id) = blank_tab(dir)?
+    let (b, id) = origin_storage_tab(dir)?
     defer close_blank(move b, id)
     let here = c.eval_top("location.origin")?.as_str() ?? ""
     let i = 0u64
@@ -212,7 +205,6 @@ fn write_origins(mut c: Chrome, origins: std.json.Value, dir: str) -> (u64, u64)
     (items, sites)
 }
 
-/// Persisted extra HTTP headers (`$dir/headers.json`) and one-shot `--header`.
 fn handle_header(mut c: Chrome, ask: Ask, dir: str) needs { World } fails { Fail } {
     if ask.words.len() == 2 && ask.words[1] == "clear" {
         let _ = try std.sys.Fs.remove("$dir/headers.json")
@@ -264,7 +256,6 @@ fn apply_headers(mut c: Chrome, dir: str, one_shot: str) needs { World } fails {
     let _ = c.post("Network.setExtraHTTPHeaders", "{\"headers\":$body}")?
 }
 
-/// Emulation settings persisted in `$dir/emulate.json`.
 fn handle_emulate(mut c: Chrome, ask: Ask, dir: str) needs { World } fails { Fail } {
     let sub = if ask.words.len() > 1 { ask.words[1].clone() } else { "" }
     let map = load_str_map("$dir/emulate.json")
@@ -303,7 +294,7 @@ fn handle_emulate(mut c: Chrome, ask: Ask, dir: str) needs { World } fails { Fai
         if ask.words.len() != 3 { fail Fail { msg: "usage: orlok emulate ua USER_AGENT" } }
         let _ = map.insert("ua", ask.words[2].clone())
     } else if sub == "phone" {
-        use_device(mut c, dir, "phone", device("phone")?.1)?
+        use_device(mut c, dir, "phone", device("phone")?.size.clone())?
         say("emulating phone")
         return
     } else if sub == "reduced-motion" || sub == "forced-colors" || sub == "contrast" {
@@ -380,7 +371,6 @@ fn apply_emulation(mut c: Chrome, dir: str) needs { World } fails { Fail } {
     }
 }
 
-/// Appends newly captured console messages to `$dir/console.log`.
 fn flush_logs(dir: str, logs: Vec<str>) needs { std.sys.Fs } {
     if logs.is_empty() { return }
     let out = std.bytes.Bytes.with_capacity(logs.len() * 32)

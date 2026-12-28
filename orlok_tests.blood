@@ -5,7 +5,6 @@ test "frames survive a round trip at every length encoding" {
         let body: Vec<u8> = Vec.filled(n, 97u8)
         let sent = write_frame(1u8, body, [1u8, 2u8, 3u8, 4u8])
         let .Some(f) = read_frame(sent, 0) else { fail Fail { msg: "no frame" } }
-        // Client frames carry a 4-byte mask that server frames do not.
         assert f.op == 1u8
         assert f.last
         assert f.to - f.from == n
@@ -26,7 +25,7 @@ test "options" {
     assert ask.size == "360x740"
     assert ask.shot == "a.png"
     assert ask.device == "phone"
-    assert ask.scale == 2
+    assert ask.scale == .Some(2)
     assert parse(["open", "x", "--device", "iphone 15"])?.size == "393x852"
     assert parse(["open", "x", "--phone", "--size", "400x700"])?.size == "400x700"
     assert parse(["click", "Terms", "--follow"])?.follow
@@ -59,20 +58,17 @@ test "json is a flag, and a word after --" {
     assert !wants_json(["url"])
     assert first_word(["--name", "probe", "url"]) == "url"
     assert first_word(["--json"]) == ""
-    // An option value that reads --json stays a value, as parse has it.
     assert takes_value("--in") && !takes_value("--json") && !takes_value("--follow")
     assert !wants_json(["--name", "--json", "url"])
     assert !wants_json(["--in", "--json", "click", "Save"])
     assert !wants_json(["click", "Save", "--shot", "--json"])
     assert parse(["click", "Save", "--shot", "--json"])?.shot == "--json"
     assert !parse(["click", "Save", "--shot", "--json"])?.json
-    // --in before the command: the pair is skipped when looking for the command.
     assert wants_json(["--in", "css=#x", "click", "Save", "--json"])
     assert first_word(["--in", "css=#x", "url"]) == "url"
     assert first_word(["--name", "--json", "url"]) == "url"
     let scoped = parse(["--in", "Order summary", "click", "Pay", "--json"])?
     assert scoped.json && scoped.part == "Order summary" && scoped.words[0] == "click"
-    // This is what makes main_json read stdin for `batch --json`.
     assert first_word(["--name", "x", "batch", "--json"]) == "batch"
     assert drop_trailing_newline("a\nb\n") == "a\nb"
     assert drop_trailing_newline("a") == "a"
@@ -107,10 +103,8 @@ test "missing answers read as empty" {
 }
 
 test "image header dimensions" {
-    // 1280 (0x00000500) x 800 (0x00000320)
     let hdr: Vec<u8> = [137u8, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 5, 0, 0, 0, 3, 32]
     assert image_size(hdr) == .Some((1280u64, 800u64))
-    // The same size in a JPEG, after an unrelated block.
     assert image_size([255u8, 216, 255, 224, 0, 4, 9, 9, 255, 192, 0, 17, 8, 3, 32, 5, 0, 3]) == .Some((1280u64, 800u64))
     assert image_size([255u8, 216, 255, 224]) is .None
 }
@@ -119,7 +113,7 @@ test "glob matching and batch tokenization" {
     assert glob_match("*/api/*", "https://example.com/api/users")
     assert !glob_match("*/api/*", "https://example.com/home")
     assert glob_match("*.png", "shot.png")
-    let toks = split_line("click \"Add to cart\" --shot 'out.png' # comment")
+    let toks = BatchCodec.decode("click \"Add to cart\" --shot 'out.png' # comment")
     assert toks.len() == 4
     assert toks[0] == "click"
     assert toks[1] == "Add to cart"
@@ -177,7 +171,6 @@ test "expect options are parsed and bad ones refused" {
 }
 
 test "png files from other encoders decode, and ours round trip" {
-    // Made with Python's zlib: 3x3 RGBA with none/sub/up row filters, and 2x2 RGB with paeth.
     let rgba_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAMAAAADCAYAAABWKLW/AAAAKklEQVR42mP4z8DwHwwZ/jcwconI/ZeTk2MAYabv756y3r1ymvPwro28ABGcDv3eyYdVAAAAAElFTkSuQmCC"
     let rgb_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAFklEQVR42mNJYWCYk8LAwpCSciIlBQAWGgPFDJpcZAAAAABJRU5ErkJggg=="
     let raw = try { std.enc.base64_decode_vec(std.bytes.of_str(rgba_b64), .Standard)? } catch { std.Malformed { .. } => fail Fail { msg: "bad fixture" } }
@@ -237,9 +230,9 @@ test "what is held survives the file, and a broken file holds nothing" {
 }
 
 test "signs are not mistaken for the arrow or editing keys that share their character code" {
-    assert key_info(".") == .Some((190u64, "Period", ".", "."))
-    assert key_info("(") == .Some((57u64, "Digit9", "(", "("))
-    assert key_info("Space") == .Some((32u64, "Space", " ", " "))
+    assert key_info(".") == .Some(KeyInfo { vk: 190u64, code: "Period", key: ".", text: "." })
+    assert key_info("(") == .Some(KeyInfo { vk: 57u64, code: "Digit9", key: "(", text: "(" })
+    assert key_info("Space") == .Some(KeyInfo { vk: 32u64, code: "Space", key: " ", text: " " })
     assert key_info("é") is .None
     assert shifted("a") == "A"
     assert shifted("1") == "!"
@@ -249,7 +242,7 @@ test "signs are not mistaken for the arrow or editing keys that share their char
 fn event(s: str) -> std.json.Value fails { std.json.Bad } { std.json.decode_value_bytes(std.bytes.of_str(s), 20)? }
 
 fn noted(mut s: TabState, method: str, m: std.json.Value) -> Vec<CdpAction> {
-    s.apply_event(method, m, 0, 0)
+    s.apply_event(method, m, false, 0)
 }
 
 fn sent(mut s: TabState, id: str, kind: str) fails { std.json.Bad } {
@@ -324,12 +317,10 @@ test "the daemon notices that Chrome is gone" {
     }
 }
 
-/// Starts the browser in ORLOK_CHROME on a page, gives what `code` returns and how long opening took.
 fn visit(bin: str, html: str, code: str) -> (str, u64) needs { World } fails { Fail, std.sys.IoError } {
     visit_after(bin, html, [], code)?
 }
 
-/// Like `visit`, but runs `steps` as commands before `code`.
 fn visit_after(bin: str, html: str, steps: Vec<Vec<str>>, code: str) -> (str, u64) needs { World } fails { Fail, std.sys.IoError } {
     let tmp = std.r#test.TempDir.new()?
     let root = tmp.path()
@@ -350,7 +341,7 @@ fn look_at(bin: str, dir: str, html: str, steps: Vec<Vec<str>>, code: str) -> (s
     // A file, because Chrome keeps data: pages from fetching local addresses.
     try { std.sys.write_text("$dir/page.html", html)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
     let began = std.sys.Clock.now()
-    let opened = try open(mut c, "$dir/page.html", "", [], dir)
+    let opened = try open(mut c, "$dir/page.html", "", .None, dir)
     let took = std.sys.Clock.now() - began
     let acted = try {
         for s in steps { act_attached(mut c, parse(s)?, "1280x800", dir)? }
@@ -364,8 +355,6 @@ fn look_at(bin: str, dir: str, html: str, steps: Vec<Vec<str>>, code: str) -> (s
     (said?.as_str() ?? "", took)
 }
 
-/// The browser for the tests tagged "browser". Without one they fail here, so that they never pass
-/// unchecked; `./test.sh` skips them instead.
 fn browser() -> str needs { std.sys.Env, std.r#test.Asserts } {
     let bin = std.sys.Env.var("ORLOK_CHROME") ?? ""
     std.r#test.assert_msg(!bin.is_empty(), "set ORLOK_CHROME to a browser, or run ./test.sh to skip the browser tests")
@@ -376,7 +365,6 @@ fn browser() -> str needs { std.sys.Env, std.r#test.Asserts } {
 test "browser: a request that never ends holds a page for STUCK, not PATIENCE" {
     provide { std.sys.Host } {
         let bin = browser()
-        // Connections are accepted by the system and never answered.
         let mute = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port: 0u16 }, std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move mute)
         let port = std.sys.Net.local_port(mute)?
@@ -396,7 +384,6 @@ test "browser: fields are named by all their labels" {
     }
 }
 
-/// Nested open shadow roots, a button named by slotted text, and a dialog around slotted content.
 const SHADOWS: str = r##"<h1>Light</h1><div id=h></div><x-btn>Save <b>draft</b></x-btn><x-dlg><button>Slotted</button></x-dlg><svg width=99 height=20><title>Tip</title><text y=15>Chart</text></svg><script>
 window.log=[];const r=h.attachShadow({mode:"open"});r.innerHTML="<button>Outer</button><div id=n></div>";r.querySelector("button").onclick=()=>log.push("outer");
 const n=r.getElementById("n").attachShadow({mode:"open"});n.innerHTML="<label for=m>Mail</label><input id=m><p>Deep para</p><button class=deep>Nested</button><label>Avatar <input type=file></label><i style='display:none'>Hidden</i>";n.querySelector(".deep").onclick=()=>log.push("nested");
@@ -414,7 +401,7 @@ fn use_shadows(bin: str, dir: str) -> str needs { World } fails { Fail } {
 
 fn walk_shadows(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
     try { std.sys.write_text("$dir/page.html", SHADOWS)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
-    let _ = open(mut c, "$dir/page.html", "", [], dir)?
+    let _ = open(mut c, "$dir/page.html", "", .None, dir)?
     let look = "(()=>{$EYES$LOOK})()"
     let first = c.eval(look)?.as_str() ?? ""
     for q in ["Outer", "Nested", "css=.deep", "Save draft", "Deep para"] {
@@ -460,11 +447,9 @@ fn use_json(bin: str, dir: str) -> str needs { World } fails { Fail } {
     got?
 }
 
-/// The same handlers, under captured stdio: what `--json` wraps is the usual text,
-/// on stderr the notes a separate command would print.
 fn json_steps(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
     try { std.sys.write_text("$dir/page.html", "<title>Json</title><button>Go</button><button>Go</button>")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
-    let _ = open(mut c, "$dir/page.html", "", [], dir)?
+    let _ = open(mut c, "$dir/page.html", "", .None, dir)?
     let url_text = ""
     let url_err = ""
     provide { std.sys.Stdio.Capture } {
@@ -556,18 +541,17 @@ test "browser: drop brings files and data from outside" {
     }
 }
 
-/// Runs every step over its own connection, as separate commands do, and gives what `code` returns.
 fn apart(bin: str, dir: str, html: str, steps: Vec<Vec<str>>, code: str) -> str needs { World } fails { Fail } {
     let c = start(bin, dir)?
     defer Chrome.hang_up(move c)
     let said = try {
         try { std.sys.write_text("$dir/page.html", html)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
-        let _ = open(mut c, "$dir/page.html", "", [], dir)?
+        let _ = open(mut c, "$dir/page.html", "", .None, dir)?
         let .Some(info) = door(dir) else { fail Fail { msg: "no browser" } }
         let tab = try { std.sys.Fs.read_text("$dir/tab")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
         for s in steps {
             let ask = parse(s)?
-            let one = Chrome.dial(info.0, "/devtools/page/${tab.split(" ")[0]}")?
+            let one = Chrome.dial(info.port, "/devtools/page/${tab.split(" ")[0]}")?
             let did = try act_attached(mut one, ask, "1280x800", dir)
             Chrome.hang_up(move one)
             did?
@@ -578,7 +562,6 @@ fn apart(bin: str, dir: str, html: str, steps: Vec<Vec<str>>, code: str) -> str 
     said?
 }
 
-/// Runs `apart` in a folder of its own.
 fn commands(bin: str, html: str, steps: Vec<Vec<str>>, code: str) -> str needs { World } fails { Fail, std.sys.IoError } {
     let tmp = std.r#test.TempDir.new()?
     let root = tmp.path()
@@ -646,12 +629,11 @@ test "browser: typing without a field goes to what has focus" {
     }
 }
 
-/// How long a new tab takes to open `url`.
 fn time_new(bin: str, dir: str, url: str) -> u64 needs { World } fails { Fail } {
     let c = start(bin, dir)?
     defer Chrome.hang_up(move c)
     let began = std.sys.Clock.now()
-    let opened = try open(mut c, url, "", [], dir)
+    let opened = try open(mut c, url, "", .None, dir)
     let took = std.sys.Clock.now() - began
     let _ = try c.call("Browser.close", "{}")
     opened?
@@ -677,21 +659,19 @@ test "browser: a new tab does not miss the end of a quick page" {
     }
 }
 
-/// Where `find` says to press "Go" in each case, and how many frames it looked at.
 fn aims(bin: str, dir: str, html: str, cases: Vec<str>) -> Vec<str> needs { World } fails { Fail } {
     let c = start(bin, dir)?
     defer Chrome.hang_up(move c)
     try { std.sys.write_text("$dir/page.html", html)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
     let got = try {
-        let _ = open(mut c, "$dir/page.html", "", [], dir)?
+        let _ = open(mut c, "$dir/page.html", "", .None, dir)?
         let _ = find(mut c, "Go", false, "", 0, false)?
         let out: Vec<str> = []
         for code in cases {
-            // Long enough for the last case to be forgotten.
             std.sys.Clock.sleep(std.time.millis(200))
             let _ = c.eval("frames=0;$code;0")?
             let hit = find(mut c, "Go", false, "", 0, false)?
-            let x = num_of(hit, "x").to_u64()
+            let x = num_of(hit, "coords.point.x").to_u64()
             let looked = num_of(c.eval("({n:frames})")?, "n") > 0.0
             out.push("$x $looked")
         }
@@ -708,7 +688,6 @@ test "browser: a moving element is pressed where it stops, a still one without w
         let html = "<style>body{margin:0}button{position:absolute;left:0;top:50px;width:20px;height:20px;padding:0;overflow:hidden}.on{transform:translateX(400px);transition:transform .3s}i{position:absolute;top:200px;width:9px;height:9px;animation:r 1s infinite}@keyframes r{to{transform:rotate(1turn)}}</style><button id=b>Go</button><i></i><script>var frames=0,raf=requestAnimationFrame.bind(window);window.requestAnimationFrame=f=>{frames++;return raf(f)};function slide(){const from=performance.now();(function f(){const p=Math.min((performance.now()-from)/300,1);b.style.left=p*200+'px';if(p<1)raf(f)})()}</script>"
         let tmp = std.r#test.TempDir.new()?
         let root = tmp.path()
-        // Still beside a spinner, moved by CSS, still again, moved by a script, still again.
         let got = try aims(bin, "$root/b", html, ["0", "b.className='on'", "0", "slide()", "0"])
         for _ in 0..100 {
             if !there("$root/b") || (try std.sys.Fs.remove_tree("$root/b")).is_ok() { break }
@@ -719,15 +698,13 @@ test "browser: a moving element is pressed where it stops, a still one without w
     }
 }
 
-/// Uses a new browser for `busy_ms` and says how long the watcher let it live, whether it is gone,
-/// and whether a finished download was kept.
 fn outlive(bin: str, dir: str, idle_ms: u64, busy_ms: u64) -> (u64, bool, bool) needs { World } fails { Fail, std.sys.IoError } {
     Chrome.hang_up(move start(bin, dir)?)
     let pid = pid_of(dir)
     std.sys.write_text("$dir/downloads/a.txt", "a")?
     touch(dir, busy_ms)
     let began = std.sys.Clock.now()
-    let watched = try watch(dir, pid, idle_ms)
+    let watched = try watch(dir, WatchMode.Owned { pid: pid }, idle_ms)
     let took = (std.sys.Clock.now() - began) / MS
     let gone = door(dir) is .None && !there("$dir/profile")
     let kept = there("$dir/downloads/a.txt")
@@ -755,11 +732,10 @@ test "browser: an unused browser closes, a waiting command holds it, downloads s
     }
 }
 
-/// Whether a browser survives a watcher that was started for another one.
 fn spared(bin: str, dir: str) -> bool needs { World } fails { Fail } {
     Chrome.hang_up(move start(bin, dir)?)
     let pid = pid_of(dir)
-    let watched = try watch(dir, pid + 1, 0)
+    let watched = try watch(dir, WatchMode.Owned { pid: pid + 1 }, 0)
     let alive = door(dir) is .Some(_) && running(pid)
     shut(dir, false)?
     watched?
@@ -800,7 +776,6 @@ test "only events nobody reads are skipped" {
     assert !is_noise(std.bytes.of_str("{"))
 }
 
-/// Clicks a link right after each of 150 loads and counts the clicks that did not end on the next page.
 fn missed_links(bin: str, dir: str) -> u64 needs { World } fails { Fail } {
     let c = start(bin, dir)?
     defer Chrome.hang_up(move c)
@@ -809,7 +784,7 @@ fn missed_links(bin: str, dir: str) -> u64 needs { World } fails { Fail } {
         std.sys.write_text("$dir/next.html", "<title>next</title>")?
     } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the pages" } }
     let missed = 0u64
-    let _ = open(mut c, "$dir/page.html", "", [], dir)?
+    let _ = open(mut c, "$dir/page.html", "", .None, dir)?
     for _ in 0..150 {
         navigate(mut c, "$dir/page.html", false)?
         let hit = find(mut c, "Next", false, "", 0, false)?
@@ -838,8 +813,6 @@ test "browser: a click on a link waits for the next page" {
     }
 }
 
-/// Clicks a plain button, then a link that opens a tab, then follows that tab. Gives how
-/// many tabs each click opened, what is printed, and the page and size after following.
 fn click_away(bin: str, dir: str, rel: str) -> (u64, u64, str, str) needs { World } fails { Fail } {
     let c = start(bin, dir)?
     defer Chrome.hang_up(move c)
@@ -847,7 +820,7 @@ fn click_away(bin: str, dir: str, rel: str) -> (u64, u64, str, str) needs { Worl
         std.sys.write_text("$dir/two.html", "<title>Two</title>")?
         std.sys.write_text("$dir/one.html", "<title>One</title><button>Stay</button><a href=two.html target=_blank rel=$rel>Terms</a>")?
     } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
-    let _ = open(mut c, "$dir/one.html", "900x700", [], dir)?
+    let _ = open(mut c, "$dir/one.html", "900x700", .None, dir)?
     for p in page_targets(mut c)? {
         if p.1.ends_with("/one.html") { c.state.page = p.0.clone() }
     }
@@ -889,7 +862,6 @@ test "browser: a click tells which tab it opened and can follow it" {
     }
 }
 
-/// Runs `steps` on a new browser that shows `html`, and cleans up after it.
 fn with_page(bin: str, html: str, what: str) -> str needs { World } fails { Fail, std.sys.IoError } {
     let tmp = std.r#test.TempDir.new()?
     let root = tmp.path()
@@ -904,7 +876,7 @@ fn page_steps(bin: str, dir: str, html: str, what: str) -> str needs { World } f
     let c = start(bin, dir)?
     defer Chrome.hang_up(move c)
     try { std.sys.write_text("$dir/page.html", html)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
-    let _ = open(mut c, "$dir/page.html", "", [], dir)?
+    let _ = open(mut c, "$dir/page.html", "", .None, dir)?
     if what == "prefs" { pref_steps(mut c, dir)? } else if what == "follow" { follow_steps(mut c, dir)? } else if what == "kept" { kept_steps(mut c, dir)? } else { phone_steps(mut c, dir)? }
 }
 
@@ -946,10 +918,10 @@ const PREFS: str = "(async()=>[...['(prefers-color-scheme:dark)','(prefers-reduc
 fn pref_steps(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
     // The computer running this may itself ask for less motion, as GitHub's Macs do.
     let before = seen_by(mut c, PREFS)?
-    act_attached(mut c, parse(split_line("emulate reduced-motion no-preference"))?, "", dir)?
+    act_attached(mut c, parse(BatchCodec.decode("emulate reduced-motion no-preference"))?, "", dir)?
     let moving = seen_by(mut c, "''+matchMedia('(prefers-reduced-motion:no-preference)').matches")?
     for line in ["emulate dark", "emulate reduced-motion", "emulate forced-colors", "emulate contrast more", "emulate locale es-AR", "emulate permissions geolocation,camera=denied"] {
-        act_attached(mut c, parse(split_line(line))?, "", dir)?
+        act_attached(mut c, parse(BatchCodec.decode(line))?, "", dir)?
     }
     let on = seen_by(mut c, PREFS)?
     let bad = (try act_attached(mut c, parse(["emulate", "permissions", "nope"])?, "", dir)).is_err()
@@ -968,11 +940,11 @@ test "browser: preferences, locale and permissions add up until reset" {
 
 fn follow_steps(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
     try { std.sys.write_text("$dir/two.html", "<title>Two</title>")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
-    c.state.page = open_tab(dir)[0].clone()
+    c.state.page = (open_tab(dir) ?? OpenTab { id: "", size: "" }).id.clone()
     act_attached(mut c, parse(["open", "$dir/page.html", "--device", "iPhone 15"])?, "", dir)?
     act_attached(mut c, parse(["hover", "Terms"])?, "", dir)?
     act_attached(mut c, parse(["click", "Terms", "--follow"])?, "", dir)?
-    let there_now = "${seen_by(mut c, "document.title")?} ${open_tab(dir)[1]} ${load_held(dir).x < 0.0}"
+    let there_now = "${seen_by(mut c, "document.title")?} ${(open_tab(dir) ?? OpenTab { id: "", size: "" }).size} ${load_held(dir).x < 0.0}"
     let phone = seen_by(mut c, SCREEN)?
     act_attached(mut c, parse(["emulate", "reset"])?, "", dir)?
     "$there_now|$phone|${seen_by(mut c, SCREEN)?}"
@@ -987,12 +959,11 @@ test "browser: a followed tab keeps the device and its size, and reset still und
     }
 }
 
-/// Opens a page, shoots it, resizes and shoots again. Gives both screenshot sizes.
 fn shot_sizes(bin: str, dir: str) -> (u64, u64, u64, u64) needs { World } fails { Fail } {
     let c = start(bin, dir)?
     defer Chrome.hang_up(move c)
     try { std.sys.write_text("$dir/page.html", "<h1>Hi</h1>")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
-    let _ = open(mut c, "$dir/page.html", "", [], dir)?
+    let _ = open(mut c, "$dir/page.html", "", .None, dir)?
     act_attached(mut c, parse(["shot", "$dir/a.png"])?, "", dir)?
     let a = try { std.sys.Fs.read("$dir/a.png")? } catch { std.sys.IoError { .. } => fail Fail { msg: "no screenshot" } }
     act_attached(mut c, parse(["resize", "900x700"])?, "", dir)?
@@ -1029,8 +1000,6 @@ test "the site of an address" {
     assert origin_of("data:text/html,http://a.b/") == ""
 }
 
-/// Loads state for two sites before opening either. Gives the title each page set from localStorage
-/// as it loaded, how many items and sites were loaded, and the origins saved from about:blank.
 fn carry(bin: str, dir: str, state: std.json.Value) -> (str, u64, u64, str) needs { World } fails { Fail } {
     let c = start(bin, dir)?
     defer Chrome.hang_up(move c)
@@ -1042,7 +1011,7 @@ fn carry(bin: str, dir: str, state: std.json.Value) -> (str, u64, u64, str) need
 fn carry_in(mut c: Chrome, dir: str, state: std.json.Value) -> (str, u64, u64, str) needs { World } fails { Fail } {
     let page = "<script>document.title=localStorage.who;localStorage.seen=1</script>"
     save_routes(dir, [RouteRule { pattern: "*.test*", abort: false, status: 200, content_type: "text/html", body: page }])?
-    let _ = open(mut c, "about:blank", "", [], dir)?
+    let _ = open(mut c, "about:blank", "", .None, dir)?
     let (items, sites) = write_origins(mut c, state, dir)?
     let titles = ""
     for url in ["http://one.test/", "http://two.test:81/", "http://new.test/"] {
@@ -1092,10 +1061,10 @@ test "route, wait and network options parse" {
     assert w.timeout_ms == 300
     assert valid_arity("wait", 1)
     assert valid_arity("network", 3)
-    assert net_fetch_index(parse(["network", "save", "x.har"])?) == -1
-    assert net_fetch_index(parse(["network", "2"])?) == 1
-    assert net_fetch_index(parse(["network"])?) == -2
-    assert net_fetch_index(parse(["network", "clear"])?) == -2
+    assert net_fetch_index(parse(["network", "save", "x.har"])?) == FetchBodies.All
+    assert net_fetch_index(parse(["network", "2"])?) == FetchBodies.One { index: 1u64 }
+    assert net_fetch_index(parse(["network"])?) == FetchBodies.None
+    assert net_fetch_index(parse(["network", "clear"])?) == FetchBodies.None
 }
 
 fn sample_rule(pat: str) -> RouteRule {
@@ -1103,12 +1072,13 @@ fn sample_rule(pat: str) -> RouteRule {
 }
 
 test "routes match by method, bodies change by replacement, headers set by name" {
-    let r = RouteRule { pattern: "*/api/*", abort: false, status: 201, content_type: "application/json", body: "{}", method: "POST", resp_headers: ["X-A: b"], delay_ms: 5, through: false, replace: [] }
+    let r = RouteRule { pattern: "*/api/*", abort: false, status: 201, content_type: "application/json", body: "{}", method: "POST", resp_headers: [Header { name: "X-A", value: "b" }], delay_ms: 5, through: false, replace: [] }
     assert route_matches(r, "http://x.test/api/users", "post")
     assert !route_matches(r, "http://x.test/api/users", "GET")
     assert !route_matches(r, "http://x.test/home", "POST")
-    assert replaced_text("a b a", ["a=x", "b=y=z"]) == "x y=z x"
-    assert replaced_text("unchanged", ["=x", "no-equals"]) == "unchanged"
+    assert replaced_text("a b a", [Replacement { old: "a", new: "x" }, Replacement { old: "b", new: "y=z" }]) == "x y=z x"
+    assert replaced_text("unchanged", []) == "unchanged"
+    assert parse_replacements(["=x", "no-equals"]).is_empty()
     assert set_header(["X-One: 1", "Content-Type: text/plain"], "x-one: 2") == ["Content-Type: text/plain", "x-one: 2"]
     assert header_name("X-A: b:c") == "X-A"
     assert header_value("X-A: b:c") == "b:c"
@@ -1175,8 +1145,8 @@ test "an entry survives the file, and reads back as detail, HAR and replay rules
         assert rules[0].status == 201
         assert rules[0].body == "{\"ok\":true}"
         assert rules[0].content_type == "application/json"
-        assert rules[0].resp_headers.contains("X-Mock: yes")
-        assert rules[0].resp_headers.contains("Set-Cookie: s=9; Path=/")
+        assert header_lines(rules[0].resp_headers.clone()).contains("X-Mock: yes")
+        assert header_lines(rules[0].resp_headers.clone()).contains("Set-Cookie: s=9; Path=/")
         assert har.contains("\"startedDateTime\":\"2023-11-14T22:13:20.250Z\"")
         assert har.contains("\"name\":\"a\",\"value\":\"1\"")
         assert har.contains("\"name\":\"q\",\"value\":\"1\"")
@@ -1189,12 +1159,11 @@ test "a console level keeps the later lines of its messages only" {
     assert only_level(text, "warning") == "[warning] d\n"
 }
 
-/// Opens a page whose image and request both fail, and gives the captured console and network lines.
 fn failures(bin: str, dir: str) -> (str, str) needs { World } fails { Fail } {
     let c = start(bin, dir)?
     defer Chrome.hang_up(move c)
     try { std.sys.write_text("$dir/page.html", "<img src=gone.png><script>console.warn('one\\ntwo');fetch('http://127.0.0.1:1/api',{method:'POST',mode:'no-cors'}).catch(()=>{})</script>")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
-    let opened = try open(mut c, "$dir/page.html", "", [], dir)
+    let opened = try open(mut c, "$dir/page.html", "", .None, dir)
     // A second connection gets the old messages again, and must not repeat them.
     let tab = try { std.sys.Fs.read_text("$dir/tab")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
     let again = try attach(mut c, tab.split(" ")[0])
@@ -1206,8 +1175,6 @@ fn failures(bin: str, dir: str) -> (str, str) needs { World } fails { Fail } {
     (std.text.join(c.state.console.logs, "\n"), std.text.join(c.state.net.net_log, "\n"))
 }
 
-/// Serves `body` for every `/api` request, up to `want` of them, on a task of its own.
-/// Sends the port it picked on `ch` first; gives how many API requests it served.
 fn serve_api(ch: std.sync.Channel<u64>, want: u64, body: str) -> u64 needs { std.sys.Net, std.sys.Clock } {
     let listener = try { std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port: 0u16 }, std.sys.ListenOptions {})? } catch { std.sys.IoError { .. } => return 0 }
     defer std.sys.Net.close_quiet(move listener)
@@ -1281,7 +1248,6 @@ const NET_PAGE: str = r##"<button id=p>Post</button><button id=s>Slow</button><s
 async function post(){const r=await fetch('http://x.test/api',{method:'POST',headers:{'X-Req':'abc','Content-Type':'application/json'},body:JSON.stringify({hello:'world'})});parts.push([r.status,r.headers.get('x-mock'),await r.text()].join('~'))}
 s.onclick=()=>setTimeout(post,600);p.onclick=post;</script>"##
 
-/// Mocks a POST, captures it in detail, replays it from HAR, waits for a later one, removes its rule.
 fn net_steps(bin: str, dir: str) -> str needs { World } fails { Fail } {
     let c = start(bin, dir)?
     defer Chrome.hang_up(move c)
@@ -1292,12 +1258,12 @@ fn net_steps(bin: str, dir: str) -> str needs { World } fails { Fail } {
 
 fn net_in(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
     try { std.sys.write_text("$dir/page.html", NET_PAGE)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
-    save_routes(dir, [RouteRule { pattern: "*/api*", abort: false, status: 201, content_type: "application/json", body: "{\"mock\":true}", method: "POST", resp_headers: ["X-Mock: yes"], delay_ms: 0, through: false, replace: [] }])?
-    let _ = open(mut c, "$dir/page.html", "", [], dir)?
+    save_routes(dir, [RouteRule { pattern: "*/api*", abort: false, status: 201, content_type: "application/json", body: "{\"mock\":true}", method: "POST", resp_headers: [Header { name: "X-Mock", value: "yes" }], delay_ms: 0, through: false, replace: [] }])?
+    let _ = open(mut c, "$dir/page.html", "", .None, dir)?
     let hit = find(mut c, "css=#p", false, "", 0, false)?
     press_at_async(mut c, hit)?
     c.settle_fast()?
-    finish_bodies(mut c, -1)
+    finish_bodies(mut c, FetchBodies.All)
     let api_at = 999999999u64
     let i = 0u64
     while i < c.state.net.entries.len() {
@@ -1373,16 +1339,14 @@ test "browser: failed requests are shown with their address" {
     }
 }
 
-/// Opens `page` in session `dir` of the shared Chrome at `root/+g`, ready for downloads.
 fn open_shared(root: str, name: str, page: str) -> Chrome needs { World } fails { Fail } {
     let c = join("$root/$name", "$root/+g")?
     errdefer Chrome.hang_up(move c)
-    let _ = open(mut c, page, "", [], "$root/$name")?
+    let _ = open(mut c, page, "", .None, "$root/$name")?
     prep_active(mut c, "$root/$name", "")?
     move c
 }
 
-/// What a session can see: its cookies, stored value, number of tabs and downloads.
 fn sights(mut c: Chrome, dir: str) -> str needs { World } fails { Fail, std.sys.IoError } {
     let cookies = dig(c.call("Network.getAllCookies", "{}")?, "cookies")
     let n = 0u64
@@ -1391,8 +1355,6 @@ fn sights(mut c: Chrome, dir: str) -> str needs { World } fails { Fail, std.sys.
     "$n $kept ${page_targets(mut c)?.len()} ${std.sys.Fs.list("$dir/downloads")?.len()}"
 }
 
-/// Session `a` stores things, opens a tab and goes unused while `b` stays. Gives what each saw,
-/// and whether Chrome was open after `a` closed and after `b` did.
 fn two_share(root: str) -> (str, str, str, bool, bool) needs { World } fails { Fail, std.sys.IoError } {
     let page = "$root/page.html"
     std.sys.write_text(page, "<title>shared</title><a href=f.bin>Save</a>")?
@@ -1405,7 +1367,7 @@ fn two_share(root: str) -> (str, str, str, bool, bool) needs { World } fails { F
     let _ = a.eval("localStorage.k='a';open('about:blank');0")?
     press_at_async(mut a, find(mut a, "Save", false, "", 0, false)?)?
     a.settle()?
-    let (hidden, id) = blank_tab("$root/a")?
+    let (hidden, id) = origin_storage_tab("$root/a")?
     let visible = (try page_targets(mut hidden)).ok() ?? []
     close_blank(move hidden, id)
     if visible.len() != 3 { fail Fail { msg: "state tab outside session a" } }
@@ -1413,7 +1375,7 @@ fn two_share(root: str) -> (str, str, str, bool, bool) needs { World } fails { F
     let saw_b = sights(mut b, "$root/b")?
     let pid = pid_of("$root/a")
     touch("$root/a", 0)
-    watch("$root/a", pid, 100)?
+    watch("$root/a", WatchMode.Owned { pid: pid }, 100)?
     let title = b.eval("document.title")?.as_str() ?? ""
     let stays = running(pid) && !there("$root/a/shared") && there("$root/a/downloads/f.bin")
     shut("$root/b", false)?
@@ -1438,7 +1400,6 @@ test "browser: sessions share a Chrome without seeing each other, and the last o
     }
 }
 
-/// The settings a thread needs to start the browser.
 layer Settings(bin: str, no_sandbox: bool): std.sys.Env {
     fn var(name: str) -> Option<str> {
         if name == "ORLOK_CHROME" { .Some(bin.clone()) } else if name == "ORLOK_NO_SANDBOX" && no_sandbox { .Some("1") } else { .None }
@@ -1451,7 +1412,6 @@ layer Settings(bin: str, no_sandbox: bool): std.sys.Env {
     fn hostname() -> str fails { std.sys.IoError } { "" }
 }
 
-/// Opens or closes a session, and says whether that worked.
 fn come_or_go(bin: str, no_sandbox: bool, root: str, step: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Process, std.sys.Stdio } {
     let dir = "$root/${step.split(" ")[1]}"
     // Threads can't be handed these services, so each one makes its own.
@@ -1467,10 +1427,9 @@ fn come_or_go(bin: str, no_sandbox: bool, root: str, step: str) -> bool needs { 
     }
 }
 
-/// Whether session `name` still has its context in the shared Chrome.
 fn has_place(root: str, name: str) -> bool needs { World } {
     let .Some(d) = door("$root/$name") else { return false }
-    let .Ok(c) = (try Chrome.dial(d.0, d.1)) else { return false }
+    let .Ok(c) = (try Chrome.dial(d.port, d.path)) else { return false }
     defer Chrome.hang_up(move c)
     let open = (try contexts(mut c)).ok() ?? []
     open.contains(context_of("$root/$name"))
@@ -1484,7 +1443,6 @@ test "browser: sessions that open and close at the same moment never lose or lea
         let root = tmp.path()
         let no_sandbox = std.sys.Env.var("ORLOK_NO_SANDBOX") is .Some(_)
         let wrong: Vec<str> = []
-        // The last step of every round leaves one session, which closes while the next round opens.
         let rounds: Vec<Vec<str>> = [["open a", "open b", "open c"], ["close a", "close b", "open d", "close c"], ["close d", "open a"], ["close a", "open b"]]
         let stay: Vec<str> = ["a b c", "d", "a", "b"]
         for i in 0..rounds.len() {
@@ -1500,29 +1458,26 @@ test "browser: sessions that open and close at the same moment never lose or lea
     }
 }
 
-/// Quits the browsers in `dirs`, so that the folder they are in can go.
 fn tidy(root: str, dirs: Vec<str>) needs { World } {
     for d in dirs { let _ = try shut("$root/$d", false) }
 }
 
-/// Whether the browser Orlok started in `dir` still runs with its files in place.
 fn unharmed(dir: str) -> bool needs { World } {
     running(pid_of(dir)) && answers(own_door(dir)) && there("$dir/profile")
 }
 
-/// Every way a session attached to the browser of `theirs` can end. Gives the first that harmed it, or "".
 fn harm(theirs: str, mine: str) -> str needs { World } fails { Fail, std.sys.IoError } {
     let .Some(at) = own_door(theirs) else { return "no browser" }
-    let (_, id, _) = borrow(mine, "${at.0}")?
+    let (_, id, _) = borrow(mine, "${at.port}")?
     if id.is_empty() { return "no tab" }
-    if (try borrow(mine, "${at.0}")).is_ok() { return "attached twice" }
+    if (try borrow(mine, "${at.port}")).is_ok() { return "attached twice" }
     shut(mine, false)?
     if there(mine) || !unharmed(theirs) { return "close" }
-    let _ = borrow(mine, "${at.0}")?
+    let _ = borrow(mine, "${at.port}")?
     touch(mine, 0)
-    watch(mine, 0, 1)?
+    watch(mine, WatchMode.Attached, 1)?
     if there(mine) || !unharmed(theirs) { return "automatic close" }
-    let _ = borrow(mine, "${at.0}")?
+    let _ = borrow(mine, "${at.port}")?
     std.sys.write_text("$mine/attached", "")?
     shut(mine, false)?
     if there(mine) || !unharmed(theirs) { return "damaged note" }
@@ -1550,17 +1505,15 @@ fn open_kept(bin: str, dir: str, profile: str) needs { World } fails { Fail } {
 
 fn call_once(dir: str, method: str, params: str) -> std.json.Value needs { World } fails { Fail } {
     let .Some(at) = own_door(dir) else { fail Fail { msg: "no browser in $dir" } }
-    let c = Chrome.dial(at.0, at.1)?
+    let c = Chrome.dial(at.port, at.path)?
     defer Chrome.hang_up(move c)
     c.call(method, params)?
 }
 
-/// Whether the cookie set at the start of `keep` is there.
 fn logged_in(dir: str) -> bool needs { World } fails { Fail } {
     call_once(dir, "Storage.getCookies", "{}")?.encode().contains("orlok-login")
 }
 
-/// Every way a session with the profile `p` can end. Gives the first that lost the login, or "".
 fn keep(bin: str, root: str, p: str) -> str needs { World } fails { Fail, std.sys.IoError } {
     let a = "$root/s/a"
     let b = "$root/s/b"
@@ -1574,7 +1527,7 @@ fn keep(bin: str, root: str, p: str) -> str needs { World } fails { Fail, std.sy
     open_kept(bin, b, p)?
     if !logged_in(b)? { return "login after close" }
     touch(b, 0)
-    watch(b, pid_of(b), 1)?
+    watch(b, WatchMode.Owned { pid: pid_of(b) }, 1)?
     if there(b) || !there("$p/Default") { return "automatic close" }
 
     open_kept(bin, a, p)?
@@ -1582,7 +1535,6 @@ fn keep(bin: str, root: str, p: str) -> str needs { World } fails { Fail, std.sy
     let pid = pid_of(a)
     let _ = try std.sys.Process.kill(pid, 9i32)
     for _ in 0..200 { if running(pid) { std.sys.Clock.sleep(std.time.millis(10)) } }
-    // Another session has the profile now: ending the crashed one must not touch it.
     open_kept(bin, b, p)?
     shut(a, false)?
     if there(a) || !answers(own_door(b)) { return "crash" }
@@ -1646,7 +1598,6 @@ test "proxy addresses, lengths of time and options that prepare a page" {
     assert (try parse(["see", "--insecure"])).is_err()
 }
 
-/// Forgets a test's browser folder; Chrome may still be writing its last files.
 fn sweep(move tmp: std.r#test.TempDir, dir: str) needs { World } fails { std.sys.IoError } {
     // Chrome writes its last files while quitting, and would bring the folder back (see shut).
     let pid = pid_of(dir)
@@ -1661,20 +1612,19 @@ fn sweep(move tmp: std.r#test.TempDir, dir: str) needs { World } fails { std.sys
     std.r#test.TempDir.close(move tmp)?
 }
 
-/// What pages see of a script and the clock: after a load, in a new tab, after moving the clock, and once cleared.
 fn prepared_pages(bin: str, dir: str) -> Vec<str> needs { World } fails { Fail } {
     let c = start(bin, dir)?
     defer Chrome.hang_up(move c)
     defer { let _ = try c.call("Browser.close", "{}") }
     let page = "$dir/page.html"
     keep_note(dir, "page.html", "<title>waiting</title><script>var first=(window.mock||'none')+' '+new Date().toISOString();setTimeout(()=>document.title='late',3600000)</script>")?
-    let _ = open(mut c, page, "", [], dir)?
+    let _ = open(mut c, page, "", .None, dir)?
     handle_script(mut c, parse(["script", "add", "window.mock='mine'"])?, dir)?
     handle_clock(mut c, parse(["clock", "freeze", "2030-01-01T00:00:00Z"])?, dir)?
     let out: Vec<str> = []
     navigate(mut c, page, false)?
     out.push(seen_by(mut c, "first")?)
-    handle_tab(mut c, parse(["tab", "new", page.clone()])?, dir, [])?
+    handle_tab(mut c, parse(["tab", "new", page.clone()])?, dir, .None)?
     out.push(seen_by(mut c, "first")?)
     out.push(seen_by(mut c, "document.title")?)
     handle_clock(mut c, parse(["clock", "advance", "1h"])?, dir)?
@@ -1703,7 +1653,6 @@ test "browser: a script and a frozen clock are there before the page's own scrip
     }
 }
 
-/// A site and a proxy in one: asks for ana:made-up as a site and pat:made-up as a proxy, until someone gets /quit.
 fn guarded(door: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
     let more = true
     while more {
@@ -1738,14 +1687,13 @@ fn dismiss(port: u16) needs { std.sys.Net } {
     }
 }
 
-/// What a site that wants a login shows with the wrong password, the right one, and next to a route.
 fn signed_in(bin: str, dir: str, port: u16) -> Vec<str> needs { World } fails { Fail } {
     let c = start(bin, dir)?
     defer Chrome.hang_up(move c)
     defer { let _ = try c.call("Browser.close", "{}") }
     let site = "http://127.0.0.1:$port"
     let out: Vec<str> = []
-    let _ = open(mut c, "about:blank", "", [], dir)?
+    let _ = open(mut c, "about:blank", "", .None, dir)?
     handle_auth(mut c, parse(["auth", "ana", "wrong"])?, dir)?
     navigate(mut c, site, false)?
     out.push(seen_by(mut c, "document.body.innerText")?)
@@ -1757,19 +1705,18 @@ fn signed_in(bin: str, dir: str, port: u16) -> Vec<str> needs { World } fails { 
     navigate(mut c, site, false)?
     out.push(seen_by(mut c, "document.body.innerText")?)
     out.push(seen_by(mut c, "fetch('/api').then(r=>r.text())")?)
-    handle_tab(mut c, parse(["tab", "new", "$site/two"])?, dir, [])?
+    handle_tab(mut c, parse(["tab", "new", "$site/two"])?, dir, .None)?
     out.push(seen_by(mut c, "document.body.innerText")?)
     move out
 }
 
-/// What a site shows through a proxy that wants a login.
 fn proxied(bin: str, dir: str, port: u16) -> str needs { World } fails { Fail } {
     let ask = parse(["open", "http://shop.test/", "--proxy", "pat:made-up@127.0.0.1:$port"])?
     let c = start_browser(bin, dir, false, "1280x800", "", "http://127.0.0.1:$port")?
     defer Chrome.hang_up(move c)
     defer { let _ = try c.call("Browser.close", "{}") }
     keep_options(ask, dir, true)?
-    let _ = open(mut c, ask.words[1], "", [], dir)?
+    let _ = open(mut c, ask.words[1], "", .None, dir)?
     seen_by(mut c, "document.body.innerText")?
 }
 
@@ -1809,25 +1756,22 @@ fn openssl(args: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { 
     })?
 }
 
-/// Whether a self-signed site opens before and after `--insecure`.
 fn trusted(bin: str, dir: str, port: u16) -> (bool, bool) needs { World } fails { Fail } {
     let c = start(bin, dir)?
     defer Chrome.hang_up(move c)
     defer { let _ = try c.call("Browser.close", "{}") }
     let url = "https://127.0.0.1:$port/"
-    let _ = open(mut c, "about:blank", "", [], dir)?
+    let _ = open(mut c, "about:blank", "", .None, dir)?
     let before = (try navigate(mut c, url, false)).is_ok()
     keep_options(parse(["open", url.clone(), "--insecure"])?, dir, false)?
     prepare(mut c, dir)?
     (before, (try navigate(mut c, url, false)).is_ok())
 }
 
-/// Runs `trusted` on a site with a new self-signed certificate.
 fn self_signed(bin: str, root: str) -> (bool, bool) needs { World } fails { Fail, std.sys.IoError } {
     let made = openssl(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "$root/key", "-out", "$root/cert", "-days", "2", "-subj", "/CN=localhost"])?
     while (try std.sys.IoChild.try_wait(mut made)) is .Ok(.None) { std.sys.Clock.sleep(std.time.millis(10)) }
     std.sys.IoChild.abort(move made)
-    // A port that was free a moment ago.
     let spare = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port: 0u16 }, std.sys.ListenOptions {})?
     let got = try std.sys.Net.local_port(spare)
     std.sys.Net.close_quiet(move spare)
@@ -1851,10 +1795,9 @@ test "browser: a self-signed certificate is refused until --insecure" {
     }
 }
 
-/// What a followed tab sees of a script, the clock and the settings behind them once it loads again.
 fn kept_steps(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
     keep_note(dir, "two.html", "<title>Two</title><script>var first=(window.mock||'none')+' '+new Date().toISOString()</script>")?
-    c.state.page = open_tab(dir)[0].clone()
+    c.state.page = (open_tab(dir) ?? OpenTab { id: "", size: "" }).id.clone()
     act_attached(mut c, parse(["script", "add", "window.mock='mine'"])?, "", dir)?
     act_attached(mut c, parse(["clock", "freeze", "2030-01-01T00:00:00Z"])?, "", dir)?
     act_attached(mut c, parse(["click", "Terms", "--follow"])?, "", dir)?
@@ -1870,7 +1813,6 @@ test "browser: a followed tab gets the script and the clock when it loads again"
     }
 }
 
-/// Names, roles and test ids that look alike, in cards, a table, a shadow root and an iframe. A click logs `id`.
 const PARTED: str = r##"<title>t</title><main><h1>Shop</h1>
 <div><div><h2>Cart</h2></div><p>2 items</p><button id=cart>Pay</button><label>Email <input id=mail></label></div>
 <div><div><h2>Order summary</h2><p>Total 12</p></div><p>Ships today</p><button id=sum data-testid=pay>Pay</button><label>Email <input id=bill placeholder="Your address"></label></div>
@@ -1882,10 +1824,9 @@ const PARTED: str = r##"<title>t</title><main><h1>Shop</h1>
 host.attachShadow({mode:"open"}).innerHTML="<section><h3>Deep</h3><button id=deep data-testid=in-shadow>Pay</button></section>"</script>
 <iframe name=f srcdoc="<h2>Inner</h2><section><h3>Order summary</h3><button data-testid=pay onclick='parent.log.push(`frame`)'>Pay</button></section>" width=300 height=150></iframe>"##
 
-/// Runs each command on `PARTED` and gives what it clicked or filled, or its error.
 fn seek_all(mut c: Chrome, dir: str, cases: Vec<Vec<str>>) -> Vec<str> needs { World } fails { Fail } {
     try { std.sys.write_text("$dir/page.html", PARTED)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
-    let _ = open(mut c, "$dir/page.html", "", [], dir)?
+    let _ = open(mut c, "$dir/page.html", "", .None, dir)?
     let out: Vec<str> = []
     for words in cases {
         let _ = c.eval_top("log=[];mail.value=bill.value='';document.querySelectorAll('[type=file]').forEach(e=>e.value='');0")?
@@ -1907,7 +1848,6 @@ test "browser: elements are found by role, label, placeholder, test id, exact te
         let root = tmp.path()
         let dir = "$root/b"
         let cases: Vec<(Vec<str>, str)> = [
-            // Plain text stays loose, and other words before "=" mean nothing.
             (["click", "goo"], "google"),
             (["click", "role=none"], "can't find"),
             (["click", "text=role=none"], "P"),
@@ -1971,9 +1911,9 @@ test "browser: elements are found by role, label, placeholder, test id, exact te
 }
 
 test "recorded events become batch commands that tokenize back" {
-    assert word("plain") == "plain"
-    assert word("") == "\"\""
-    assert word("a b") == "\"a b\""
+    assert BatchCodec.encode("plain") == "plain"
+    assert BatchCodec.encode("") == "\"\""
+    assert BatchCodec.encode("a b") == "\"a b\""
     assert rec_line(event("{\"k\":\"click\",\"loc\":\"Pay\",\"nth\":0}")?) == "click Pay"
     assert rec_line(event("{\"k\":\"dblclick\",\"loc\":\"Pay\",\"nth\":2}")?) == "dblclick Pay --nth 3"
     assert rec_line(event("{\"k\":\"rightclick\",\"loc\":\"Pay\",\"nth\":0}")?) == "rightclick Pay"
@@ -1983,9 +1923,9 @@ test "recorded events become batch commands that tokenize back" {
     assert rec_line(event("{\"k\":\"drag\",\"loc\":\"Card\",\"toloc\":\"Slot\",\"nth\":0,\"tonth\":0}")?) == "drag Card Slot"
     assert rec_line(event("{\"k\":\"hover\",\"loc\":\"Pay\",\"nth\":0}")?) == ""
     let typed = rec_line(event(r##"{"k":"type","loc":"label=Mail","nth":0,"val":"a \"b\"\nc"}"##)?)
-    let toks = split_line(typed)
+    let toks = BatchCodec.decode(typed)
     assert toks.len() == 3 && toks[0] == "type" && toks[1] == "label=Mail" && toks[2] == "a \"b\" c"
-    let clicked = split_line(rec_line(event("{\"k\":\"click\",\"loc\":\"Go away\",\"nth\":1}")?))
+    let clicked = BatchCodec.decode(rec_line(event("{\"k\":\"click\",\"loc\":\"Go away\",\"nth\":1}")?))
     assert clicked.len() == 4 && clicked[1] == "Go away" && clicked[2] == "--nth" && clicked[3] == "2"
     let picked = rec_line(event("{\"k\":\"select\",\"loc\":\"label=Size\",\"nth\":0,\"val\":\"Large\"}")?)
     assert picked == "select label=Size Large"
@@ -1998,11 +1938,9 @@ test "recorded events become batch commands that tokenize back" {
 
 const LOCPAGE: str = r##"<button data-testid=pay id=a>Pay now</button><button id=b>Pay now</button><button id=c>Pay now</button><label for=m>Mail</label><input id=m><span id=x role=button aria-label="Close dialog">x</span><div id=only>Unique words here</div><script>window.log=[];addEventListener("click",e=>{const t=e.composedPath()[0];log.push(t.id||t.tagName)},true)</script>"##
 
-/// What `best_locator` picks for each element on `LOCPAGE`, whether the outline is there, what the
-/// picked locator clicks, and whether `locator clear` and a miss behave.
 fn locator_all(mut c: Chrome, dir: str) -> Vec<str> needs { World } fails { Fail } {
     try { std.sys.write_text("$dir/page.html", LOCPAGE)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
-    let _ = open(mut c, "$dir/page.html", "", [], dir)?
+    let _ = open(mut c, "$dir/page.html", "", .None, dir)?
     let out: Vec<str> = []
     let asks: Vec<str> = ["css=#a", "css=#b", "css=#m", "css=#x", "css=#only"]
     for q in asks {
@@ -2058,15 +1996,12 @@ const REC1: str = r##"<label for=m>Mail</label><input id=m><label>Agree <input t
 
 const REC2: str = r##"<button id=fin>Finish</button><script>fin.onclick=()=>window.done="finished"</script>"##
 
-/// Uses REC1 and REC2 as a person would (real input, a delayed navigation so the first page can be
-/// drained first), and gives the recorded commands. Also checks that the recording loop stops on
-/// its stop file and takes its listeners out.
 fn recorded_lines(bin: str, dir: str) -> Vec<str> needs { World, std.r#test.Asserts } fails { Fail } {
     let c = start(bin, dir)?
     defer Chrome.hang_up(move c)
     try { std.sys.write_text("$dir/page1.html", REC1)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write page1" } }
     try { std.sys.write_text("$dir/page2.html", REC2)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write page2" } }
-    let _ = open(mut c, "$dir/page1.html", "", [], dir)?
+    let _ = open(mut c, "$dir/page1.html", "", .None, dir)?
     record_install(mut c)?
     let steps: Vec<Vec<str>> = [["click", "Mail"], ["type", "Mail", "a@b.c"], ["click", "Agree"], ["select", "Size", "Large"], ["click", "Go"], ["click", "Next"]]
     for s in steps { act_attached(mut c, parse(s)?, "1280x800", dir)? }
@@ -2094,24 +2029,23 @@ fn recorded_lines(bin: str, dir: str) -> Vec<str> needs { World, std.r#test.Asse
         j = j + 1
     }
     try { std.sys.write_text("$dir/record.stop", "1")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the stop file" } }
-    let extra: Vec<str> = []
-    record_loop(mut c, dir, mut extra, false)
-    assert extra.len() == 1 && extra[0].contains("page2")
+    let extra = RecordOutput { live: false }
+    record_loop(mut c, dir, mut extra)
+    assert extra.lines.len() == 1 && extra.lines[0].contains("page2")
     let off = try { c.eval_top("window.__orlok_rec_off?1:0")? } catch { Fail { .. } => std.json.Value.Null }
     assert (off.as_f64() ?? 1.0) == 0.0
     let _ = try c.call("Browser.close", "{}")
     move out
 }
 
-/// Replays recorded commands on a fresh browser and gives `window.done` at the end.
 fn replay_lines(bin: str, dir: str, lines: Vec<str>) -> str needs { World } fails { Fail } {
     let c = start(bin, dir)?
     defer Chrome.hang_up(move c)
     try { std.sys.write_text("$dir/page1.html", REC1)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write page1" } }
     try { std.sys.write_text("$dir/page2.html", REC2)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write page2" } }
-    let _ = open(mut c, "$dir/page1.html", "", [], dir)?
+    let _ = open(mut c, "$dir/page1.html", "", .None, dir)?
     for line in lines {
-        act_attached(mut c, parse(split_line(line))?, "1280x800", dir)?
+        act_attached(mut c, parse(BatchCodec.decode(line))?, "1280x800", dir)?
     }
     let said = try { c.eval_top("window.done")? } catch { Fail { .. } => std.json.Value.Null }
     let _ = try c.call("Browser.close", "{}")
@@ -2152,7 +2086,6 @@ test "browser: record prints batch-ready commands for what a person does, and re
     }
 }
 
-/// The reference `eN` of the `n`th `see` line containing `needle`, or "" when there is none.
 fn ref_for_nth(look: str, needle: str, n: u64) -> str {
     let seen = 0u64
     for line in look.split("\n") {
@@ -2164,7 +2097,6 @@ fn ref_for_nth(look: str, needle: str, n: u64) -> str {
     ""
 }
 
-/// A shop page for references: two buttons called Go, a paragraph, fields, an image and an iframe.
 const REFERRED: str = r##"<h1>Shop</h1><h4>Details</h4><p>2 items</p><div>Ships today</div>
 <button id=first>Go</button><button id=second>Go</button>
 <label>Email <input id=mail></label><label>Agree <input type=checkbox id=agree></label>
@@ -2174,10 +2106,9 @@ const REFERRED: str = r##"<h1>Shop</h1><h4>Details</h4><p>2 items</p><div>Ships 
 <script>window.log=[];window.pushFrame=()=>log.push("frame");
 addEventListener("click",e=>{const t=e.composedPath()[0];if(t.id)log.push(t.id)},true)</script>"##
 
-/// Runs the reference steps on `REFERRED` and gives the `see` lines plus what each step did or said.
 fn refs_walk(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
     try { std.sys.write_text("$dir/page.html", REFERRED)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
-    let _ = open(mut c, "$dir/page.html", "", [], dir)?
+    let _ = open(mut c, "$dir/page.html", "", .None, dir)?
     let code = "(()=>{$EYES$LOOK})()"
     let look = c.eval(code)?.as_str() ?? ""
     let out: Vec<str> = []
@@ -2198,7 +2129,6 @@ fn refs_walk(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
         } catch { Fail { msg } => out.push(move msg) }
     }
     out.push(c.eval_top("[...log,mail.value,agree.checked,scrollY>0].join()")?.as_str() ?? "")
-    // Reading by reference, and a reference reused inside its own frame.
     let first_go = ref_for_nth(look, "[button] Go", 1)
     let para = ref_for_nth(look, "[text] 2 items", 1)
     try {
@@ -2211,7 +2141,6 @@ fn refs_walk(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
     act_attached(mut c, parse(["click", ref_for_nth(inner, "[button] Pay", 1)])?, "1280x800", dir)?
     act_attached(mut c, parse(["frame", "top"])?, "1280x800", dir)?
     out.push(c.eval_top("log.join()")?.as_str() ?? "")
-    // Stale once the element is removed, once it is replaced by a lookalike, and once it never existed.
     let _ = c.eval_top("document.querySelector('#second').remove();0")?
     try {
         act_attached(mut c, parse(["click", second_go.clone()])?, "1280x800", dir)?
@@ -2283,7 +2212,6 @@ fn tiny_png(w: u64, h: u64, payload: u8) -> Vec<u8> {
     out.into_vec()
 }
 
-/// The (type, data) of every chunk in a PNG, for checking what the encoder wrote.
 fn chunks_of(b: [u8]) -> Vec<(str, Vec<u8>)> {
     let out: Vec<(str, Vec<u8>)> = []
     let at = 8u64
@@ -2309,11 +2237,9 @@ test "an animated PNG carries each frame with its delay, in sequence" {
     assert u32_be(cs[2].1, 0) == 0
     assert u32_be(cs[4].1, 0) == 1
     assert u32_be(cs[6].1, 0) == 3
-    // Delays: 250ms, 450ms, then the last frame again as the one before.
     assert u32_be(cs[2].1, 20) == 250 * 65536 + 1000
     assert u32_be(cs[4].1, 20) == 450 * 65536 + 1000
     assert u32_be(cs[6].1, 20) == 450 * 65536 + 1000
-    // The second frame's byte rides in its fdAT, after the sequence number.
     assert cs[5].1[4] == 66u8
     assert cs[7].1[4] == 67u8
     let wrong: Vec<(u64, Vec<u8>)> = [(0u64, tiny_png(2, 3, 65u8)), (100u64, tiny_png(3, 3, 66u8))]
@@ -2335,16 +2261,15 @@ test "trace html holds its steps without letting them break out of the script" {
 }
 
 test "frame delays" {
-    let frames: Vec<(u64, str)> = [(1000u64, "a"), (1250u64, "b"), (1700u64, "c")]
+    let frames: Vec<VideoFrame> = [VideoFrame { at_ms: 1000u64, path: "a" }, VideoFrame { at_ms: 1250u64, path: "b" }, VideoFrame { at_ms: 1700u64, path: "c" }]
     assert frame_delay(frames, 0) == 250
     assert frame_delay(frames, 1) == 450
     assert frame_delay(frames, 2) == 450
-    assert frame_delay([(5u64, "a")], 0) == 100
+    assert frame_delay([VideoFrame { at_ms: 5u64, path: "a" }], 0) == 100
 }
 
 fn yes(b: bool) -> str { if b { "y" } else { "n" } }
 
-/// Records a trace over a click, a failing click and a navigation. Gives what the trace file holds.
 fn trace_flow(bin: str, dir: str) -> str needs { World } fails { Fail } {
     let c = start(bin, dir)?
     defer Chrome.hang_up(move c)
@@ -2352,7 +2277,7 @@ fn trace_flow(bin: str, dir: str) -> str needs { World } fails { Fail } {
         std.sys.write_text("$dir/page.html", "<title>One</title><button onclick=\"document.title='Two';console.log('clicked-two')\">Go</button><a href=two.html>Next</a>")?
         std.sys.write_text("$dir/two.html", "<title>Two</title>")?
     } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
-    let _ = open(mut c, "$dir/page.html", "", [], dir)?
+    let _ = open(mut c, "$dir/page.html", "", .None, dir)?
     act_attached(mut c, parse(["trace", "start"])?, "", dir)?
     act_attached(mut c, parse(["click", "Go"])?, "", dir)?
     let failed = (try act_attached(mut c, parse(["click", "Missing"])?, "", dir)).is_err()
@@ -2373,18 +2298,16 @@ test "browser: a trace holds each command with its screenshot, console and netwo
         let got = try trace_flow(bin, dir)
         let _ = try shut(dir, false)
         std.r#test.TempDir.close(move tmp)?
-        // start, click, the failed click, the navigation, stop -- text parts above; the signature is five yeses after the counts.
         assert got? == "5 y y y y y y y y"
     }
 }
 
-/// Records a short video as animated PNG and WebM where ffmpeg is, or shows both stops refuse without it.
 fn video_flow(bin: str, dir: str) -> str needs { World } fails { Fail } {
     let c = start(bin, dir)?
     defer Chrome.hang_up(move c)
     let page = "<title>Vid</title><button onclick=\"document.body.style.background='red';document.title='Red'\">Paint</button>"
     try { std.sys.write_text("$dir/page.html", page)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
-    let _ = open(mut c, "$dir/page.html", "", [], dir)?
+    let _ = open(mut c, "$dir/page.html", "", .None, dir)?
     act_attached(mut c, parse(["video", "start"])?, "", dir)?
     let again = (try act_attached(mut c, parse(["video", "start"])?, "", dir)).is_err()
     act_attached(mut c, parse(["click", "Paint"])?, "", dir)?
@@ -2441,10 +2364,9 @@ const EXPECT_PAGE: str = r##"<title>Shop</title>
 <ul id=items><li>Apple</li><li>Banana</li><li>Cherry</li></ul>
 "##
 
-/// Runs `cases` in order on one page; each outcome is "ok" or the failure message.
 fn expect_all(mut c: Chrome, dir: str, cases: Vec<Vec<str>>) -> Vec<str> needs { World } fails { Fail } {
     try { std.sys.write_text("$dir/page.html", EXPECT_PAGE)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
-    let _ = open(mut c, "$dir/page.html", "", [], dir)?
+    let _ = open(mut c, "$dir/page.html", "", .None, dir)?
     let out: Vec<str> = []
     for words in cases {
         c.state.console.notes = []
@@ -2545,8 +2467,6 @@ test "browser: expect waits and flips, reports what it found, and compares scree
     }
 }
 
-/// Runs each step as a command on an empty page of http://shop.test. Gives what each one printed, or why
-/// it failed, and then the cookies that are left.
 fn transcript(bin: str, dir: str, steps: Vec<Vec<str>>) -> Vec<str> needs { World } fails { Fail } {
     let c = start(bin, dir)?
     defer Chrome.hang_up(move c)
@@ -2557,7 +2477,7 @@ fn transcript(bin: str, dir: str, steps: Vec<Vec<str>>) -> Vec<str> needs { Worl
 
 fn transcript_in(mut c: Chrome, dir: str, steps: Vec<Vec<str>>) -> Vec<str> needs { World } fails { Fail } {
     save_routes(dir, [RouteRule { pattern: "*.test*", abort: false, status: 200, content_type: "text/html", body: "" }])?
-    let _ = open(mut c, "http://shop.test/", "", [], dir)?
+    let _ = open(mut c, "http://shop.test/", "", .None, dir)?
     let out: Vec<str> = []
     for s in steps {
         let ask = parse(s)?
@@ -2686,21 +2606,24 @@ test "test options are parsed and bad ones refused" {
 
 test "test files parse directives, comments and steps" {
     let f = parse_test_text("# a comment\n\n# name: checkout works\n# retries: 2\nopen example.com\norlok click \"Pay now\"\nexpect title Done # inline comment\n", "cart")
-    assert f.problem.is_empty()
+    assert f.problem().is_empty()
     assert f.name == "checkout works"
     assert f.has_retries && f.retries == 2
-    assert f.steps.len() == 3
-    assert f.steps[1][0] == "click" && f.steps[1][1] == "Pay now"
+    let steps = f.steps()
+    assert steps.len() == 3
+    assert steps[1][0] == "click" && steps[1][1] == "Pay now"
     let plain = parse_test_text("open example.com\n", "cart")
-    assert plain.name == "cart" && !plain.has_retries && plain.steps.len() == 1
+    assert plain.name == "cart" && !plain.has_retries && plain.step_count() == 1
     let bad_retries = parse_test_text("# retries: soon\nopen example.com\n", "cart")
-    assert bad_retries.problem.contains("bad retries") && bad_retries.problem.contains("line 1")
+    let bad_text = bad_retries.problem()
+    assert bad_text.contains("bad retries") && bad_text.contains("line 1")
     for line in ["close", "batch", "tab 2", "attach 9222", "test suite", "click Go --name bob", "open example.com --share shop", "open example.com --profile ./p", "boguscommand x"] {
         let g = parse_test_text("$line\n", "cart")
-        assert !g.problem.is_empty()
+        assert !g.problem().is_empty()
     }
     let owned = parse_test_text("open example.com\nclose\n", "cart")
-    assert owned.problem.contains("line 2") && owned.problem.contains("runner owns")
+    let owned_text = owned.problem()
+    assert owned_text.contains("line 2") && owned_text.contains("runner owns")
     assert stem_of("/a/b/login.test") == "login"
     assert stem_of("/a/b/login") == "login"
     assert rel_of("/suite", "/suite/auth/login.test") == "auth/login.test"
@@ -2759,8 +2682,6 @@ test "test files are discovered under a folder, and setup steps load" {
     }
 }
 
-/// One page and the verdicts of running two files through the worker core in two sessions
-/// of one shared Chrome: setup opens the page, the good file uses it, the bad file fails.
 fn test_files_flow(root: str) -> (TestOutcome, TestOutcome, TestOutcome, bool, bool, str) needs { World } fails { Fail, std.sys.IoError } {
     let page = "$root/page.html"
     std.sys.write_text(page.clone(), "<title>Shop</title><button id=go onclick=\"localStorage.k='yes';document.title='Done'\">Go</button>")?
@@ -2884,10 +2805,9 @@ fn spa_walk(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
     }
     let page = "<!doctype html><title>SPA</title><body><nav><a href=#1 aria-current=page>Home</a><button role=tab aria-selected=true>Overview</button><button role=tab aria-selected=false>Settings</button></nav><section aria-label=Billing><h2>Billing</h2><input aria-label=Card required aria-invalid=true><button id=drop aria-expanded=false onclick='this.setAttribute(\"aria-expanded\",\"true\");document.getElementById(\"toast\").style.display=\"block\"'>Options</button><div id=toast role=alert style=display:none>Saved!</div><button role=switch aria-checked=true>Auto-renew</button><button id=icon1 onclick='window.__clicked=(window.__clicked||\"\")+\"icon1,\"'><svg width=16 height=16><title>Close</title><path d=\"M0 0\"/></svg></button><button id=icon2 onclick='window.__clicked=(window.__clicked||\"\")+\"icon2,\"'><svg width=16 height=16><path d=\"M0 0\"/></svg></button></section>$items<button id=bottom onclick='window.__clicked=(window.__clicked||\"\")+\"bottom,\"'>Final Checkout</button></body>"
     if !write_fast("$dir/spa.html", page) { fail Fail { msg: "could not write spa.html" } }
-    let _ = open_new(mut c, "$dir/spa.html", "1280x800", [], dir, "")?
+    let _ = open_new(mut c, "$dir/spa.html", "1280x800", .None, dir, "")?
     let out1 = ""
     provide { std.sys.Stdio.Capture } {
-        // 1. --interactive skips the 224 filler paragraphs and shows ARIA states + icon buttons
         act_attached(mut c, parse(["see", "--interactive"])?, "1280x800", dir)?
         let (o, _) = captured()
         out1 = move o
@@ -2900,9 +2820,7 @@ fn spa_walk(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
     if !icon2_ref.is_empty() { act_attached(mut c, parse(["click", icon2_ref])?, "1280x800", dir)? }
     let out2 = ""
     provide { std.sys.Stdio.Capture } {
-        // 2. --in scopes see to Billing
         act_attached(mut c, parse(["see", "--in", "Billing"])?, "1280x800", dir)?
-        // 3. --find finds Final Checkout even past 200 items and assigns a clickable ref
         act_attached(mut c, parse(["see", "--find", "Final Checkout"])?, "1280x800", dir)?
         let (o, _) = captured()
         out2 = move o
@@ -2914,7 +2832,6 @@ fn spa_walk(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
     }
     if !bottom_ref.is_empty() { act_attached(mut c, parse(["click", bottom_ref])?, "1280x800", dir)? }
     let out = "$out1\n$out2"
-    // Trigger dropdown + toast, then check `see --changes`
     let changes_out = ""
     provide { std.sys.Stdio.Capture } {
         act_attached(mut c, parse(["see", "--interactive"])?, "1280x800", dir)?
@@ -2926,7 +2843,6 @@ fn spa_walk(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
         let (o2, _) = captured()
         changes_out = move o2
     }
-    // Verify nearby note on missing element
     let miss_note = ""
     let _ = try act_attached(mut c, parse(["click", "NoSuchButton"])?, "1280x800", dir)
     for n in std.mem.replace(mut c.state.console.notes, []) {
@@ -3049,7 +2965,7 @@ test "the command table carries arity and flags for every command" {
         let s = cmd_spec(name) ?? CmdSpec {}
         assert s.min_words >= 1
         assert valid_arity(name, s.min_words)
-        if s.max_words > 0 { assert !valid_arity(name, s.max_words + 1) }
+        if s.max_words is .Some(mx) { assert !valid_arity(name, mx + 1) }
         assert !valid_arity(name, 0)
     }
     let click = cmd_spec("click") ?? CmdSpec {}
@@ -3115,9 +3031,9 @@ test "tab state tracks navigation and gates replayed console noise" {
     let _ = noted(mut s, "Page.frameNavigated", event("{\"params\":{\"type\":\"BackForwardCacheRestore\",\"frame\":{\"url\":\"http://y.test/b\",\"parentId\":\"\"}}}")?)
     assert s.nav.loaded
     let noisy = event("{\"params\":{\"type\":\"error\",\"args\":[{\"value\":\"boom\"}]}}")?
-    let _ = s.apply_event("Runtime.consoleAPICalled", noisy.clone(), 7, 0)
+    let _ = s.apply_event("Runtime.consoleAPICalled", noisy.clone(), true, 0)
     assert s.console.logs.is_empty()
-    let _ = s.apply_event("Runtime.consoleAPICalled", noisy, 0, 0)
+    let _ = s.apply_event("Runtime.consoleAPICalled", noisy, false, 0)
     assert s.console.logs.len() == 1 && s.console.logs[0].starts_with("[error] boom")
     let sites = s.sites.clone()
     assert sites.len() == 2 && sites.contains("http://y.test")
@@ -3141,18 +3057,18 @@ test "tab state correlates a request from send to finish" {
 
 test "tab state answers dialogs by policy" {
     let s = TabState {}
-    let acts = s.apply_event("Page.javascriptDialogOpening", event("{\"params\":{\"message\":\"sure?\",\"type\":\"confirm\"}}")?, 0, 0)
+    let acts = s.apply_event("Page.javascriptDialogOpening", event("{\"params\":{\"message\":\"sure?\",\"type\":\"confirm\"}}")?, false, 0)
     assert acts.len() == 1
-    assert acts[0].method == "Page.handleJavaScriptDialog"
-    assert acts[0].params.contains("\"accept\":false")
+    assert acts[0].method() == "Page.handleJavaScriptDialog"
+    assert acts[0].params().contains("\"accept\":false")
     assert s.console.notes == ["dismissed a dialog: sure?"]
     s.dialog.dialog_mode = "accept"
     s.dialog.dialog_text = "yes"
-    let acts2 = s.apply_event("Page.javascriptDialogOpening", event("{\"params\":{\"message\":\"name?\",\"type\":\"prompt\"}}")?, 0, 0)
-    assert acts2[0].params.contains("\"accept\":true")
-    assert acts2[0].params.contains("\"promptText\":\"yes\"")
-    let acts3 = s.apply_event("Page.javascriptDialogOpening", event("{\"params\":{\"message\":\"\",\"type\":\"beforeunload\"}}")?, 0, 0)
-    assert acts3[0].params.contains("\"accept\":true")
+    let acts2 = s.apply_event("Page.javascriptDialogOpening", event("{\"params\":{\"message\":\"name?\",\"type\":\"prompt\"}}")?, false, 0)
+    assert acts2[0].params().contains("\"accept\":true")
+    assert acts2[0].params().contains("\"promptText\":\"yes\"")
+    let acts3 = s.apply_event("Page.javascriptDialogOpening", event("{\"params\":{\"message\":\"\",\"type\":\"beforeunload\"}}")?, false, 0)
+    assert acts3[0].params().contains("\"accept\":true")
     assert s.console.notes.len() == 2
 }
 
@@ -3160,25 +3076,25 @@ test "tab state answers fetch pauses and auth challenges" {
     let s = TabState {}
     s.net.routes = [RouteRule { pattern: "*/api*", method: "POST", status: 201, content_type: "application/json", body: "{\"mock\":true}" }]
     let paused = event("{\"params\":{\"requestId\":\"r1\",\"requestStage\":\"Request\",\"request\":{\"url\":\"http://x.test/api\",\"method\":\"POST\"}}}")?
-    let acts = s.apply_event("Fetch.requestPaused", paused.clone(), 0, 0)
+    let acts = s.apply_event("Fetch.requestPaused", paused.clone(), false, 0)
     assert acts.len() == 1
-    assert acts[0].method == "Fetch.fulfillRequest"
-    assert acts[0].params.contains("\"responseCode\":201")
-    assert acts[0].params.contains("eyJtb2NrIjp0cnVlfQ==")
+    assert acts[0].method() == "Fetch.fulfillRequest"
+    assert acts[0].params().contains("\"responseCode\":201")
+    assert acts[0].params().contains("eyJtb2NrIjp0cnVlfQ==")
     let miss = event("{\"params\":{\"requestId\":\"r2\",\"requestStage\":\"Request\",\"request\":{\"url\":\"http://x.test/other\",\"method\":\"GET\"}}}")?
-    let acts2 = s.apply_event("Fetch.requestPaused", miss, 0, 0)
-    assert acts2[0].method == "Fetch.continueRequest"
+    let acts2 = s.apply_event("Fetch.requestPaused", miss, false, 0)
+    assert acts2[0].method() == "Fetch.continueRequest"
     s.net.routes = [RouteRule { pattern: "*/api*", abort: true }]
-    let acts3 = s.apply_event("Fetch.requestPaused", paused, 0, 0)
-    assert acts3[0].method == "Fetch.failRequest"
+    let acts3 = s.apply_event("Fetch.requestPaused", paused, false, 0)
+    assert acts3[0].method() == "Fetch.failRequest"
     let _ = s.net.auth.insert("user", "u1")
     let _ = s.net.auth.insert("pass", "p1")
     let auth = event("{\"params\":{\"requestId\":\"a1\",\"authChallenge\":{\"source\":\"Server\",\"origin\":\"http://x.test\"}}}")?
-    let reply = s.apply_event("Fetch.authRequired", auth.clone(), 0, 0)
-    assert reply[0].method == "Fetch.continueWithAuth"
-    assert reply[0].params.contains("\"username\":\"u1\"")
-    let again = s.apply_event("Fetch.authRequired", auth, 0, 0)
-    assert again[0].params.contains("\"response\":\"CancelAuth\"")
+    let reply = s.apply_event("Fetch.authRequired", auth.clone(), false, 0)
+    assert reply[0].method() == "Fetch.continueWithAuth"
+    assert reply[0].params().contains("\"username\":\"u1\"")
+    let again = s.apply_event("Fetch.authRequired", auth, false, 0)
+    assert again[0].params().contains("\"response\":\"CancelAuth\"")
 }
 
 test "script helpers choose warm kit or cold source in one place" {

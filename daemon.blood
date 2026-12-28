@@ -67,15 +67,12 @@ layer SockStdio(client: std.os.Fd): std.sys.Stdio needs { std.sys.Net } {
     fn is_tty(_fd: i32) -> bool { false }
 }
 
-/// Resolves relative file arguments against the client's working directory before sending to the daemon.
 fn absolutize_args(args: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
     if !has_relative_path(args) { return args.clone() }
     let cwd = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => return args.clone() }
     absolutize_with_cwd(args, cwd)
 }
 
-/// Tries to run `args` against an already-running daemon at `$dir/orlok.sock`.
-/// Returns `.Some(exit_code)` if the daemon handled it, or `.None` to fall back to direct CDP.
 fn try_daemon(dir: str, args: Vec<str>) -> Option<u8> needs { World } {
     let sock = "$dir/orlok.sock"
     let fd = try { std.sys.Unix.connect(sock)? } catch { std.sys.IoError { .. } => return .None }
@@ -101,14 +98,11 @@ fn try_daemon(dir: str, args: Vec<str>) -> Option<u8> needs { World } {
     .None
 }
 
-/// The request bytes for `_quit`: count 1, length 5, "_quit".
-const QUIT_REQ: [u8; 13] = [0u8, 0, 0, 1, 0, 0, 0, 5, 95, 113, 117, 105, 116]
-
-/// Asks any running daemon for `dir` to shut down cleanly.
 fn stop_daemon(dir: str) needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
     let sock = "$dir/orlok.sock"
     if (try std.sys.Unix.connect(sock)) is .Ok(fd) {
-        let _ = try std.sys.Net.send(fd, QUIT_REQ)
+        let req = encode_args(["_quit"])
+        let _ = try std.sys.Net.send(fd, req.view_of())
         let buf = std.bytes.Bytes.with_capacity(16)
         let _ = try std.sys.Net.recv_upto(fd, mut buf, 16u64)
         std.sys.Net.close_quiet(move fd)
@@ -116,22 +110,17 @@ fn stop_daemon(dir: str) needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
     let _ = try std.sys.Fs.remove(sock)
 }
 
-/// Spawns the background daemon for `(dir, port, targetId, dim)` asynchronously.
 fn spawn_daemon(dir: str, port: u16, tid: str, dim: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    // A crashed daemon can leave its socket; the new one must be the one `hand_over` sees.
     let _ = try std.sys.Fs.remove("$dir/orlok.sock")
     spawn_self(["_serve", dir.clone(), "$port", tid.clone(), dim.clone()], "$dir/daemon.log")
 }
 
-/// Starts the daemon and waits until its socket exists; requests connect to it and wait for
-/// its page setup. The socket is bound before the slow setup so the command returns sooner.
 fn hand_over(dir: str, port: u16, tid: str, dim: str) needs { World } {
     spawn_daemon(dir, port, tid, dim)
     let until = std.sys.Clock.now() + PATIENCE / 2
     while !there("$dir/orlok.sock") && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.nanos(200000)) }
 }
 
-/// This program's own path, for running itself again (even from a different working directory).
 fn self_exe() -> str needs { std.sys.Fs, std.sys.Env } {
     try { std.sys.Fs.read_link("/proc/self/exe")? } catch { std.sys.IoError { .. } => {
         let raw = match std.sys.Env.arg0_bytes() {
@@ -146,7 +135,6 @@ fn self_exe() -> str needs { std.sys.Fs, std.sys.Env } {
     } }
 }
 
-/// Runs this same program again in the background.
 fn spawn_self(move args: Vec<str>, move log: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let exe = self_exe()
     if exe.is_empty() { return }
@@ -175,29 +163,48 @@ fn close_used(move used: Option<std.os.Fd>) needs { std.sys.Fs } {
     }
 }
 
-/// Removes `sock` only when it still has the captured inode of our listener, not a replaced one.
-fn drop_sock_if(sock: str, ino: u64, dev: u64) needs { std.sys.Fs } {
+linear struct Listener {
+    sock: str,
+    fd: std.os.Fd,
+    ino: u64,
+    dev: u64,
+}
+
+fn Listener.bind(sock: str) -> Listener needs { std.sys.Unix, std.sys.Fs } fails { Fail } {
+    let _ = try std.sys.Fs.remove(sock)
+    let fd = try { std.sys.Unix.listen(sock, 16i32)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not bind $sock" } }
+    let ino = 0u64
+    let dev = 0u64
     match (try std.sys.Fs.stat(sock)) {
-        .Ok(st) => if st.inode == ino && st.dev == dev { let _ = try std.sys.Fs.remove(sock) },
+        .Ok(st) => { ino = st.inode; dev = st.dev }
+        .Err(_) => {}
+    }
+    Listener { sock: sock.clone(), fd: move fd, ino: ino, dev: dev }
+}
+
+fn Listener.remove_if_owned(l: Listener) needs { std.sys.Fs } {
+    match (try std.sys.Fs.stat(l.sock)) {
+        .Ok(st) => if st.inode == l.ino && st.dev == l.dev { let _ = try std.sys.Fs.remove(l.sock) },
         .Err(_) => {}
     }
 }
 
-/// Runs the persistent Unix-socket daemon for one open Chrome tab.
+fn Listener.close_keeping_path(move l: Listener) needs { std.sys.Net } {
+    let Listener { sock, fd, ino, dev } = move l
+    std.sys.Net.close_quiet(move fd)
+    let _ = sock
+    let _ = ino
+    let _ = dev
+}
+
 fn serve(dir: str, port: u16, tid: str, dim: str) needs { World } fails { Fail } {
     let sock = "$dir/orlok.sock"
-    // Listen before the slow page setup, so `hand_over` returns as soon as the daemon exists.
-    // Connections made meanwhile queue in the kernel until the poller accepts them below.
-    let _ = try std.sys.Fs.remove(sock)
-    let listener = try { std.sys.Unix.listen(sock, 16i32)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not bind $sock" } }
-    let mine_ino = 0u64
-    let mine_dev = 0u64
-    match (try std.sys.Fs.stat(sock)) {
-        .Ok(st) => { mine_ino = st.inode; mine_dev = st.dev }
-        .Err(_) => {}
+    let listener = Listener.bind(sock)?
+    let completed = false
+    defer {
+        if !completed { listener.remove_if_owned() }
+        listener.close_keeping_path()
     }
-    errdefer drop_sock_if(sock, mine_ino, mine_dev)
-    defer std.sys.Net.close_quiet(move listener)
     let used = open_used(dir)
     defer close_used(move used)
     let c = Chrome.dial(port, "/devtools/page/$tid")?
@@ -209,7 +216,7 @@ fn serve(dir: str, port: u16, tid: str, dim: str) needs { World } fails { Fail }
         let poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not open poller" } }
     defer { let _ = try std.sys.Poll.close(mut poller) }
     try {
-        std.sys.Poll.register_fd(mut poller, listener.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register_fd(mut poller, listener.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
         std.sys.Poll.register_fd(mut poller, c.wire.fd.borrow(), std.sys.Token { raw: 2 }, std.sys.Interest.of(.Readable))?
     } catch { std.sys.IoError { .. } => fail Fail { msg: "could not register poll fds" } }
 
@@ -221,14 +228,13 @@ fn serve(dir: str, port: u16, tid: str, dim: str) needs { World } fails { Fail }
         for i in 0..n {
             let ev = evs[i]
             if ev.token.raw == 2 {
-                // Chrome sent a background event (console, network, download, route, or close).
                 if (try drain_chrome(mut c)).is_err() {
                     alive = false
                     break
                 }
                 flush_frames(mut c, dir)
             } else if ev.token.raw == 1 {
-                let client = try { std.sys.Unix.accept(listener)? } catch { std.sys.IoError { .. } => continue }
+                let client = try { std.sys.Unix.accept(listener.fd)? } catch { std.sys.IoError { .. } => continue }
                 let keep = handle_client(mut c, client, dim, dir, used)
                 std.sys.Net.close_quiet(move client)
                 if !keep {
@@ -238,30 +244,31 @@ fn serve(dir: str, port: u16, tid: str, dim: str) needs { World } fails { Fail }
             }
         }
     }
-    // The socket file stays: by now it can belong to the daemon that replaced this one.
     if !c.state.console.logs.is_empty() { flush_logs(dir, c.state.console.logs) }
     if !c.state.net.net_log.is_empty() { flush_net_log(dir, c.state.net.net_log) }
+    completed = true
 }
 
-/// Drains all currently readable CDP events from Chrome without blocking.
-fn drain_chrome(mut c: Chrome) needs { Wire } fails { Fail } {
-    let evs: Vec<std.sys.PollEvent> = Vec.with_capacity<std.sys.PollEvent>(1)
-    while true {
-        // A complete frame already in `rx` needs no socket wait. Otherwise a zero-time poll is
-        // enough to tell waiting bytes and a closed Chrome from an idle socket, and is one
-        // syscall cheaper than calling `next`, which would probe readiness and poll as well.
-        if read_frame(c.wire.rx.view_of(), c.wire.at) is .None {
-            evs.clear()
-            let ready = try { std.sys.Poll.wait(mut c.wire.poller, mut evs, .Some(0))? } catch { std.sys.IoError { .. } => fail Fail { msg: "Chrome closed the connection" } }
-            if ready == 0 { break }
-        }
-        let now = std.sys.Clock.now()
-        let .Some(m) = c.next(now)? else { break }
-        if m.get_view("id") is .None { c.note(m)? }
+fn Chrome.buffered_frame(c: Chrome) -> bool {
+    read_frame(c.wire.rx.view_of(), c.wire.at) is .Some(_)
+}
+
+fn Chrome.drain_step(mut c: Chrome) -> bool needs { Wire } fails { Fail } {
+    if !c.buffered_frame() {
+        c.wire.ready.clear()
+        let ready = try { std.sys.Poll.wait(mut c.wire.poller, mut c.wire.ready, .Some(0))? } catch { std.sys.IoError { .. } => fail Fail { msg: "Chrome closed the connection" } }
+        if ready == 0 { return false }
     }
+    let now = std.sys.Clock.now()
+    let .Some(m) = c.next(now)? else { return false }
+    if m.get_view("id") is .None { c.note(m)? }
+    true
 }
 
-/// Serves one CLI request over `client`. Returns `false` if the daemon should exit.
+fn drain_chrome(mut c: Chrome) needs { Wire } fails { Fail } {
+    while c.drain_step()? {}
+}
+
 fn handle_client(mut c: Chrome, client: std.os.Fd, dim: str, dir: str, used: Option<std.os.Fd>) -> bool needs { World } {
     let .Some(args) = read_args(client) else { return true }
     if args.len() == 1 && args[0] == "_quit" {
@@ -271,7 +278,6 @@ fn handle_client(mut c: Chrome, client: std.os.Fd, dim: str, dir: str, used: Opt
         let _ = try send_pkt(client, 88u8, [0u8])
         return false
     }
-    // Tabs opened before this command are not its doing, and another process may have told about them.
     let _ = try drain_chrome(mut c)
     if !c.state.opened.is_empty() { let _ = try to_front(mut c) }
     c.state.opened = []

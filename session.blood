@@ -1,49 +1,43 @@
 namespace orlok
 
-// Session storage and lifecycle: where a session's files live, how its Chrome
-// is reached (its own, shared, or attached) and how it ends. Formerly
-// profile.blood + shared.blood + idle.blood, plus the file helpers that were
-// scattered across page/network/state/prepare/runner.
 
-// `attached` in a session's folder says that its Chrome belongs to someone else: `attach` writes it and
-// `shut` never quits that Chrome. `kept` names the --profile folder in use, which is never deleted.
 
-/// Port and address written in `file`, if any.
-fn read_door(file: str) -> Option<(u16, str)> needs { std.sys.Fs } {
+struct Door {
+    port: u16,
+    path: str,
+}
+
+fn read_door(file: str) -> Option<Door> needs { std.sys.Fs } {
     let note = try { std.sys.Fs.read_text(file)? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
     let lines = note.lines()
     if lines.len() < 2 { return .None }
     let port = std.num.parse_u64(lines[0]) ?? 0
     if port == 0 || port > 65535 { return .None }
-    .Some((port.to_u16(), lines[1].clone()))
+    .Some(Door { port: port.to_u16(), path: lines[1].clone() })
 }
 
-/// Where the Chrome of `dir` listens when Orlok did not start it.
-fn borrowed(dir: str) -> Option<(u16, str)> needs { std.sys.Fs } { read_door("$dir/attached") }
+fn borrowed(dir: str) -> Option<Door> needs { std.sys.Fs } { read_door("$dir/attached") }
 
-/// Where the Chrome that Orlok started for `dir` listens.
-fn own_door(dir: str) -> Option<(u16, str)> needs { std.sys.Fs } {
+fn own_door(dir: str) -> Option<Door> needs { std.sys.Fs } {
     // With a kept profile, the address in the profile folder can already be another session's.
     if read_door("$dir/door") is .Some(d) { return .Some(d) }
     read_door("${chrome_of(dir)}/profile/DevToolsActivePort")
 }
 
-fn door(dir: str) -> Option<(u16, str)> needs { std.sys.Fs } {
+fn door(dir: str) -> Option<Door> needs { std.sys.Fs } {
     if borrowed(dir) is .Some(d) { return .Some(d) }
     own_door(dir)
 }
 
-/// Whether the Chrome behind `d` answers.
-fn answers(d: Option<(u16, str)>) -> bool needs { Wire } {
+fn answers(d: Option<Door>) -> bool needs { Wire } {
     let .Some(at) = d else { return false }
-    if (try Chrome.dial(at.0, at.1)) is .Ok(c) {
+    if (try Chrome.dial(at.port, at.path)) is .Ok(c) {
         Chrome.hang_up(move c)
         return true
     }
     false
 }
 
-/// An empty folder for a session. It holds cookies: nobody else on the machine gets to read it.
 fn fresh_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(std.path.parent(dir) ?? dir)?
     if there(dir) { std.sys.Fs.remove_tree(dir)? }
@@ -51,7 +45,6 @@ fn fresh_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("$dir/downloads")?
 }
 
-/// The full path of the --profile folder `raw`, created when missing.
 fn profile_path(dir: str, raw: str) -> str needs { std.sys.Fs } fails { Fail } {
     let path = try {
         let full = std.path.normalize(if raw.starts_with("/") { raw.clone() } else { "${std.sys.Fs.resolve(".")?}/$raw" })
@@ -61,27 +54,22 @@ fn profile_path(dir: str, raw: str) -> str needs { std.sys.Fs } fails { Fail } {
         }
         std.sys.Fs.resolve(full)?
     } catch { std.sys.IoError { .. } => fail Fail { msg: "could not use $raw as a profile folder" } }
-    // Orlok deletes what is in its own folder.
     let sessions = std.path.parent(dir) ?? dir
     let real = try { std.sys.Fs.resolve(sessions)? } catch { std.sys.IoError { .. } => sessions.clone() }
     if "$path/".starts_with("$real/") { fail Fail { msg: "$path is where Orlok keeps its own files; use another folder for --profile" } }
     move path
 }
 
-/// The --profile folder the session of `dir` was started with, or "".
 fn kept(dir: str) -> str needs { std.sys.Fs } {
     try { std.sys.Fs.read_text("$dir/kept")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
 }
 
-/// Whether process `pid` is a browser on the profile `path`, and not a later process with the same number.
 fn holds(pid: u64, path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
     if !running(pid) { return false }
     let line = try { std.sys.Fs.read_text("/proc/$pid/cmdline")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
     line.is_empty() || line.contains("--user-data-dir=$path")
 }
 
-/// Refuses a profile some browser has open, since two at once damage it.
-/// Until the lock returned is closed, no other Orlok can start one there.
 fn claim(path: str) -> std.os.Fd needs { World } fails { Fail } {
     let taken = "the profile $path is already in use by another browser; close that one first, or use another --profile"
     let lock = try { std.sys.Fs.open("$path/orlok.lock", .ReadWriteCreateNoFollow)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write in $path" } }
@@ -99,7 +87,6 @@ fn claim(path: str) -> std.os.Fd needs { World } fails { Fail } {
     move lock
 }
 
-/// What Chrome's own web page at `path` says.
 fn ask_http(port: u16, path: str) -> std.json.Value needs { Wire } fails { Fail } {
     let c = Chrome.reach(port)?
     defer Chrome.hang_up(move c)
@@ -126,8 +113,6 @@ fn attach_to(dir: str, word: str) needs { World } fails { Fail } {
     if !id.is_empty() { spawn_daemon(dir, port, id, dim) }
 }
 
-/// Points the session of `dir` at a Chrome that is already open, on the tab last used there.
-/// Gives its port and that tab's id and size, both empty when it has no tab.
 fn borrow(dir: str, word: str) -> (u16, str, str) needs { World } fails { Fail } {
     let n = std.num.parse_u64(word) ?? 0
     if n == 0 || n > 65535 { fail Fail { msg: "$word is not a port; try: orlok attach 9222" } }
@@ -161,11 +146,7 @@ fn borrow(dir: str, word: str) -> (u16, str, str) needs { World } fails { Fail }
     (port, "", "")
 }
 
-// Sessions opened with `--share GROUP` use one Chrome, which lives in the folder `+GROUP` beside theirs.
-// Each has its own browser context: cookies, storage, downloads and tabs the others don't see.
-// `$dir/shared` holds the Chrome's folder and the context, one per line.
 
-/// Folder of the shared Chrome that session `dir` joined, and its context there.
 fn joined(dir: str) -> Option<(str, str)> needs { std.sys.Fs } {
     let note = try { std.sys.Fs.read_text("$dir/shared")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
     let b: [u8] = note
@@ -178,17 +159,14 @@ fn joined(dir: str) -> Option<(str, str)> needs { std.sys.Fs } {
     .Some((note[0..end1].clone(), note[start2..end2].clone()))
 }
 
-/// Folder of the Chrome that session `dir` uses.
 fn chrome_of(dir: str) -> str needs { std.sys.Fs } {
     if joined(dir) is .Some(j) { j.0.clone() } else { dir.clone() }
 }
 
-/// Browser context of session `dir`, empty when it has a Chrome of its own.
 fn context_of(dir: str) -> str needs { std.sys.Fs } {
     if joined(dir) is .Some(j) { j.1.clone() } else { "" }
 }
 
-/// The folder of the shared Chrome to open session `dir` in, or empty for a Chrome of its own.
 fn pick_host(ask: Ask, dir: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { Fail } {
     let now = joined(dir)
     if ask.share.is_empty() { return if now is .Some(j) { j.0.clone() } else { "" } }
@@ -204,35 +182,53 @@ fn pick_host(ask: Ask, dir: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys
     move host
 }
 
-/// Holds the shared Chrome of `host` still: nobody else can start, join or leave it until the lock is closed.
-fn lock_host(host: str) -> std.os.Fd needs { std.sys.Fs } fails { Fail } {
-    try {
-        std.sys.Fs.make_dir_all(std.path.parent(host) ?? host)?
-        while true {
-            let fd = std.sys.Fs.open("$host.lock", .ReadWriteCreate)?
-            errdefer std.sys.Fs.close_quiet(move fd)
-            std.sys.Fs.lock(fd, .Exclusive)?
-            // The last session to leave deletes the file, and then this lock is on nothing.
-            let same = match (try std.sys.Fs.stat("$host.lock")) { .Ok(s) => s.inode == std.sys.Fs.stat_fd(fd)?.inode, .Err(_) => false }
-            if same { return move fd }
-            std.sys.Fs.close_quiet(move fd)
-        }
-    } catch { std.sys.IoError { .. } => {} }
-    fail Fail { msg: "could not lock $host.lock" }
+fn host_lock_path(host: str) -> str {
+    "${std.path.parent(host) ?? host}/.orlok.lock"
 }
 
-/// Connects to the shared Chrome of `host`, or gives none if it is not running.
+fn lock_host(host: str) -> std.os.Fd needs { std.sys.Fs } fails { Fail } {
+    let path = host_lock_path(host)
+    try { std.sys.Fs.make_dir_all(std.path.parent(host) ?? host)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not lock $path" } }
+    let fd = try { std.sys.Fs.open(path.clone(), .ReadWriteCreate)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not lock $path" } }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    try { std.sys.Fs.lock(fd, .Exclusive)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not lock $path" } }
+    move fd
+}
+
+fn owner_path(host: str, context: str) -> str { "$host/owners/$context" }
+
+fn record_owner(host: str, context: str) needs { std.sys.Fs } fails { Fail } {
+    try { std.sys.Fs.make_dir_all("$host/owners")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write in $host" } }
+    if !write_fast(owner_path(host, context), "1") { fail Fail { msg: "could not write in $host" } }
+}
+
+fn release_owner(host: str, context: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove(owner_path(host, context))
+}
+
+fn live_owner(host: str, open: Vec<str>) -> bool needs { std.sys.Fs } {
+    let dir = "$host/owners"
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return false }
+    let live = false
+    for e in entries {
+        if open.contains(e.name) {
+            live = true
+        } else {
+            let _ = try std.sys.Fs.remove("$dir/${e.name}")
+        }
+    }
+    live
+}
+
 fn dial_host(host: str) -> Option<Chrome> needs { World } fails { Fail } {
     if door(host) is .Some(d) {
-        if (try Chrome.dial(d.0, d.1)) is .Ok(c) { return .Some(move c) }
+        if (try Chrome.dial(d.port, d.path)) is .Ok(c) { return .Some(move c) }
     }
-    // A busy Chrome can miss the deadline. Taking it for dead would leave it running with nobody to close it.
     let line = try { std.sys.Fs.read_text("/proc/${pid_of(host)}/cmdline")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
     if line.contains("--user-data-dir=$host/profile") { fail Fail { msg: "Chrome is not answering" } }
     .None
 }
 
-/// Gives session `dir` its context in the shared Chrome of `host`, starting that Chrome if needed.
 fn join(dir: str, host: str) -> Chrome needs { World } fails { Fail } {
     let lock = lock_host(host)?
     defer std.sys.Fs.close_quiet(move lock)
@@ -240,19 +236,22 @@ fn join(dir: str, host: str) -> Chrome needs { World } fails { Fail } {
     let c = if move live is .Some(c) { move c } else { start_browser(find_browser()?, host, false, "1280x800", "", "")? }
     errdefer Chrome.hang_up(move c)
     c.state.context = context_of(dir)
-    if !c.state.context.is_empty() && contexts(mut c)?.contains(c.state.context) { return move c }
+    if !c.state.context.is_empty() && contexts(mut c)?.contains(c.state.context) {
+        record_owner(host, c.state.context.clone())?
+        return move c
+    }
     try { enroll(mut c, dir, host)? } catch {
         Fail { msg } => {
-            let _ = try drop_context(mut c, dir, host, true)
+            let _ = try drop_context(mut c, host, true)
             fail Fail { msg }
         }
     }
     move c
 }
 
-/// Makes a context and an empty folder for session `dir`.
 fn enroll(mut c: Chrome, dir: str, host: str) needs { World } fails { Fail } {
     c.state.context = text_of(c.call("Target.createBrowserContext", "{}")?, "browserContextId")
+    record_owner(host, c.state.context.clone())?
     try {
         if there(dir) { std.sys.Fs.remove_tree(dir)? }
         std.sys.Fs.create_dir_mode(dir, 448u32)?
@@ -261,45 +260,33 @@ fn enroll(mut c: Chrome, dir: str, host: str) needs { World } fails { Fail } {
     } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write in $dir" } }
 }
 
-/// Closes the tabs of session `dir` and, when no other session is left, the shared Chrome too.
 fn leave(dir: str, keep_downloads: bool, close_host_when_last: bool) needs { World } fails { Fail } {
     let .Some((host, context)) = joined(dir) else { return }
     let lock = lock_host(host)?
     defer std.sys.Fs.close_quiet(move lock)
-    // Closed, or closed and opened again, while this waited for the lock.
     if context_of(dir) != context { return }
     let live = dial_host(host)?
     stop_daemon(dir)
     if move live is .Some(c) {
         defer Chrome.hang_up(move c)
         c.state.context = context.clone()
-        drop_context(mut c, dir, host, close_host_when_last)?
+        drop_context(mut c, host, close_host_when_last)?
     } else if close_host_when_last {
-        // It crashed, and nobody else can start it again before the lock is closed.
         clear(host, false)?
-        let _ = try std.sys.Fs.remove("$host.lock")
-    }
+            }
     clear(dir, keep_downloads)?
 }
 
-/// Deletes the context of `c` and quits Chrome unless a session other than `dir` still has one. Needs the lock.
-fn drop_context(mut c: Chrome, dir: str, host: str, close_host_when_last: bool) needs { World } fails { Fail } {
-    let _ = try c.call("Target.disposeBrowserContext", "{\"browserContextId\":${quote(c.state.context)}}")
+fn drop_context(mut c: Chrome, host: str, close_host_when_last: bool) needs { World } fails { Fail } {
+    let context = c.state.context.clone()
+    let _ = try c.call("Target.disposeBrowserContext", "{\"browserContextId\":${quote(context.clone())}}")
+    release_owner(host, context)
     let open = contexts(mut c)?
-    let root = std.path.parent(host) ?? host
-    // A context alone proves nothing: a command killed halfway can leave one that no session knows of.
-    for e in (try { std.sys.Fs.list(root)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not read $root" } }) {
-        if "$root/${e.name}" == dir { continue }
-        if joined("$root/${e.name}") is .Some(j) {
-            if j.0 == host && open.contains(j.1) { return }
-        }
-    }
+    if live_owner(host, open) { return }
     if !close_host_when_last { return }
     shut(host, false)?
-    let _ = try std.sys.Fs.remove("$host.lock")
 }
 
-/// Browser contexts open in this Chrome, besides the one it starts with.
 fn contexts(mut c: Chrome) -> Vec<str> needs { Wire } fails { Fail } {
     let ids = dig(c.call("Target.getBrowserContexts", "{}")?, "browserContextIds")
     let out: Vec<str> = []
@@ -307,11 +294,9 @@ fn contexts(mut c: Chrome) -> Vec<str> needs { Wire } fails { Fail } {
     move out
 }
 
-/// Minutes without a command before Chrome closes by itself, unless ORLOK_IDLE says otherwise.
 const IDLE_MINUTES: u64 = 15
 const NOTHING_OPEN: str = "nothing is open (sessions end when they go unused); start with: orlok open URL"
 
-/// Process ID of the Chrome that session `dir` uses, or 0.
 fn pid_of(dir: str) -> u64 needs { std.sys.Fs } {
     std.num.parse_u64(try { std.sys.Fs.read_text("${chrome_of(dir)}/pid")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "0" }) ?? 0
 }
@@ -324,16 +309,18 @@ fn running(pid: u64) -> bool needs { std.sys.Process, std.sys.Fs } {
     !stat.contains(") Z ")
 }
 
-/// Asks `ps` whether `pid` has quit without being collected, for systems without /proc.
 fn uncollected(pid: u64) -> bool needs { std.sys.Process } {
     let ps = std.sys.Command { args: ["-o", "stat=", "-p", "$pid"], ..std.sys.command("/bin/ps") }
     let got = try { std.sys.Process.run_status(ps)? } catch { std.sys.IoError { .. } => return false }
     got.stdout.trim().starts_with("Z")
 }
 
-/// The deadline `ms` from now as 20 digits: a fixed width keeps a cached fd's writes exact
-/// without truncating, and `parse_u64` reads leading zeros as that number.
-fn stamp(ms: u64) -> [u8; 20] needs { std.sys.Clock } {
+@derive(Copy)
+struct UsedStamp {
+    bytes: [u8; 20],
+}
+
+fn UsedStamp.after(ms: u64) -> UsedStamp needs { std.sys.Clock } {
     let text = "${std.sys.Clock.now() + ms * MS}"
     let out: [u8; 20] = [48u8, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48, 48]
     let from = 20 - text.len()
@@ -343,24 +330,30 @@ fn stamp(ms: u64) -> [u8; 20] needs { std.sys.Clock } {
         out[from + i] = b[i]
         i = i + 1
     }
-    out
+    UsedStamp { bytes: out }
 }
 
-/// Notes that the browser of `dir` is in use now, and for `ms` more when a command may wait that long.
-fn touch(dir: str, ms: u64) needs { std.sys.Fs, std.sys.Clock } {
-    // Not `write_text`: it waits for the disk, which takes longer than most commands.
-    let fd = try { std.sys.Fs.open("$dir/used", .Truncate)? } catch { std.sys.IoError { .. } => return }
-    let _ = try std.sys.Fs.write_all(fd, stamp(ms))
+fn UsedStamp.write_file(s: UsedStamp, path: str) needs { std.sys.Fs } {
+    let fd = try { std.sys.Fs.open(path, .Truncate)? } catch { std.sys.IoError { .. } => return }
+    let bytes = s.bytes
+    let _ = try std.sys.Fs.write_all(fd, bytes)
     std.sys.Fs.close_quiet(move fd)
 }
 
-/// Same as `touch`, writing through a fd the daemon already holds open for `used`.
-fn touch_fd(fd: std.os.Fd, ms: u64) needs { std.sys.Fs, std.sys.Clock } {
-    // The fd was opened without O_APPEND, so skip the append check `Fs.write_at` does.
-    let _ = try std.sys.write_at_non_append_fd(fd, 0, stamp(ms))
+fn UsedStamp.overwrite_fd(s: UsedStamp, fd: std.os.Fd) needs { std.sys.Fs } {
+    let bytes = s.bytes
+    let _ = try std.sys.write_at_non_append_fd(fd, 0, bytes)
 }
 
-/// Starts the process that closes the browser of `dir` once nobody uses it.
+fn touch(dir: str, ms: u64) needs { std.sys.Fs, std.sys.Clock } {
+    UsedStamp.after(ms).write_file("$dir/used")
+}
+
+fn touch_fd(fd: std.os.Fd, ms: u64) needs { std.sys.Fs, std.sys.Clock } {
+    // The fd was opened without O_APPEND, so skip the append check `Fs.write_at` does.
+    UsedStamp.after(ms).overwrite_fd(fd)
+}
+
 fn spawn_watcher(dir: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let minutes = match std.sys.Env.var("ORLOK_IDLE") {
         .Some(v) => std.num.parse_u64(v) ?? IDLE_MINUTES,
@@ -371,51 +364,45 @@ fn spawn_watcher(dir: str) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std
     spawn_self(["_watch", dir.clone(), "${pid_of(dir)}", "${minutes * 60000}"], "$dir/watch.log")
 }
 
-/// Waits until the browser `pid` of `dir` has gone unused for `idle_ms`, then closes it.
-/// Ends early when that browser is gone, another one took its place, or the session left it.
-/// A `pid` of 0 stands for a browser Orlok did not start: the session ends and that browser stays.
-fn watch(dir: str, pid: u64, idle_ms: u64) needs { World } fails { Fail } {
+@derive(Copy, Eq)
+enum WatchMode { Attached, Owned { pid: u64 } }
+
+fn watch(dir: str, mode: WatchMode, idle_ms: u64) needs { World } fails { Fail } {
     let nap = if idle_ms < 60000 { idle_ms / 4 + 1 } else { 15000 }
     let context = context_of(dir)
     while true {
-        let alive = if pid == 0 { borrowed(dir) is .Some(_) } else { pid_of(dir) == pid && running(pid) }
+        let alive = match mode {
+            .Attached => borrowed(dir) is .Some(_),
+            .Owned { pid } => pid_of(dir) == pid && running(pid),
+        }
         if !alive || context_of(dir) != context { break }
         let used = std.num.parse_u64(try { std.sys.Fs.read_text("$dir/used")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }) ?? std.sys.Clock.now()
         if std.sys.Clock.now() >= used + idle_ms * MS {
-            // Trying again later beats leaving Chrome open for good because it was too busy to answer.
             if (try shut(dir, true)).is_ok() { return }
         }
         std.sys.Clock.sleep(std.time.millis(nap.to_i64()))
     }
 }
 
-/// How a session's Chrome is related to it: started for it alone, shared with
-/// other sessions, or attached from outside (never quit by Orlok).
 @derive(Copy, Eq)
 enum SessionMode { Own, Shared, Attached }
 
-/// The mode for a folder with an `attached` note, a `shared` note, or neither.
 fn resolve_mode(attached: bool, shared: bool) -> SessionMode {
     if attached { SessionMode.Attached } else if shared { SessionMode.Shared } else { SessionMode.Own }
 }
 
-/// The mode of session `dir`, from the notes in its folder.
 fn mode_of(dir: str) -> SessionMode needs { std.sys.Fs } {
     resolve_mode(borrowed(dir) is .Some(_), joined(dir) is .Some(_))
 }
 
-/// Folder name of the shared Chrome for `group`, beside the sessions using it.
 fn share_host_name(group: str) -> str { "+$group" }
 
-/// Folder name Chrome downloads install into, under the cache root.
 fn chrome_install_dir_name() -> str { "chrome" }
 
-/// Whether `name` is an internal cache directory rather than a user session.
 fn is_internal_dir(name: str) -> bool {
     name == chrome_install_dir_name() || name.starts_with("+") || name.starts_with("share-") || name.starts_with(".")
 }
 
-/// Switching or creating a tab starts clean: no iframe selection, nothing held.
 fn invalidate_tab_switch(dir: str) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.remove("$dir/frame")
     let _ = try std.sys.Fs.remove("$dir/held")
@@ -424,12 +411,10 @@ fn invalidate_tab_switch(dir: str) needs { std.sys.Fs } {
 fn there(path: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
 }
-/// Opens `path` for a non-durable stream write, creating it as 0600 like `write_text` does.
 fn open_write(path: str, how: std.sys.OpenHow) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), how, 384u32)?
 }
 
-/// Appends `text` to `path`, creating it when missing; I/O errors are ignored like `write_text`.
 fn append_text(path: str, text: str) needs { std.sys.Fs } {
     if text.is_empty() { return }
     try {
@@ -440,8 +425,6 @@ fn append_text(path: str, text: str) needs { std.sys.Fs } {
     } catch { std.sys.IoError { .. } => {} }
 }
 
-/// Replaces `path` with `text` without the fsync/rename of `write_text`, for session state
-/// that is rewritten on every command. False on an I/O error.
 fn write_fast(path: str, text: str) -> bool needs { std.sys.Fs } {
     let b: [u8] = text
     write_bytes_fast(path, b)
@@ -481,7 +464,6 @@ fn save_str_map(path: str, map: Map<str, str>) needs { std.sys.Fs } fails { Fail
     body = "$body}"
     if !write_fast(path, body) { fail Fail { msg: "could not write $path" } }
 }
-/// A file of `dir`, or "" when it was never written.
 fn note_of(dir: str, name: str) -> str needs { std.sys.Fs } {
     try { std.sys.Fs.read_text("$dir/$name")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
 }
