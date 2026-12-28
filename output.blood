@@ -1,40 +1,5 @@
 namespace orlok
 
-/// `--json` before `--` asks for one JSON object instead of the usual text. The scan
-/// follows `parse`: the value of a value-taking option is never the switch, and what
-/// follows `--` is literal. Scanning raw arguments also catches parse failures.
-fn wants_json(args: Vec<str>) -> bool {
-    let i = 0u64
-    while i < args.len() {
-        let a = args[i]
-        if a == "--" { return false }
-        if a == "--json" { return true }
-        if a.starts_with("--") && takes_value(a) {
-            i = i + 2
-            continue
-        }
-        i = i + 1
-    }
-    false
-}
-
-/// The command word in raw arguments, for error envelopes before parsing succeeds.
-fn first_word(args: Vec<str>) -> str {
-    let i = 0u64
-    while i < args.len() {
-        let a = args[i]
-        if a == "--" {
-            return if i + 1 < args.len() { args[i + 1].clone() } else { "" }
-        }
-        if a.starts_with("--") {
-            if takes_value(a) { i = i + 2 } else { i = i + 1 }
-            continue
-        }
-        return a.clone()
-    }
-    ""
-}
-
 /// Captured stdout minus the one trailing newline every `say` adds.
 fn drop_trailing_newline(s: str) -> str {
     if s.ends_with("\n") { s[0..s.len() - 1].clone() } else { s.clone() }

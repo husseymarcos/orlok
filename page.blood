@@ -218,7 +218,7 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
     if !ask.share.is_empty() { let _ = pick_host(ask, dir)? }
     if cmd == "test" { return handle_test(ask)? }
     // Ultra-fast path: proxy to the persistent Unix-socket daemon BEFORE touching any files on disk.
-    let use_daemon = cmd != "close" && cmd != "downloads" && cmd != "tabs" && cmd != "tab" && cmd != "batch" && cmd != "record" && cmd != "test" && !ask.follow && !(cmd == "open" && ask.headed)
+    let use_daemon = cmd_daemon_ok(cmd) && !ask.follow && !(cmd == "open" && ask.headed)
     if use_daemon {
         if try_daemon(dir, raw_args) is .Some(code) { return code }
     }
@@ -422,13 +422,10 @@ fn act_attached(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fai
     got?
 }
 
-/// Commands whose pointer, buttons or keys can change, or that read them.
-const USES_HELD: Vec<str> = ["click", "dblclick", "rightclick", "hover", "drag", "drop", "check", "uncheck", "type", "press", "keydown", "keyup", "mousemove", "mousedown", "mouseup", "mousewheel"]
-
 fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails { Fail } {
     let cmd = ask.words[0].clone()
     c.state.frame.part = ask.part.clone()
-    if !c.state.frame.part.is_empty() && ask.el.is_empty() && cmd != "see" && (ask.words.len() < 2 || !TAKES_TEXT.contains(cmd)) { fail Fail { msg: "--in works with commands that take TEXT and with --el" } }
+    if !c.state.frame.part.is_empty() && ask.el.is_empty() && cmd != "see" && (ask.words.len() < 2 || !cmd_takes_text(cmd)) { fail Fail { msg: "--in works with commands that take TEXT and with --el" } }
     let arg = if ask.words.len() > 1 { ask.words[1].clone() } else { "" }
     let shot = ask.shot.clone()
     if ask.follow && cmd != "click" && cmd != "dblclick" && cmd != "press" { fail Fail { msg: "--follow works with click, dblclick and press" } }
@@ -509,7 +506,7 @@ fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails {
         if needs_nav { c.state.frame.frame_sel = ""; c.state.frame.frame_known = true }
     }
     let need_paint = !shot.is_empty()
-    let uses_held = USES_HELD.contains(cmd)
+    let uses_held = cmd_uses_held(cmd)
     let before = ""
     if uses_held {
         c.state.held = load_held(dir)

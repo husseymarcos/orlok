@@ -67,121 +67,11 @@ layer SockStdio(client: std.os.Fd): std.sys.Stdio needs { std.sys.Net } {
     fn is_tty(_fd: i32) -> bool { false }
 }
 
-/// Whether `a` names a command or option whose arguments may hold a relative path.
-fn cwd_word(a: str) -> bool {
-    a == "shot" || a == "--shot" || a == "--diff" || a == "pdf" || a == "state" || a == "upload" || a == "--path" || a == "script" || a == "trace" || a == "video" || a == "expect" || a == "network"
-}
-
-/// Whether `absolutize_args` would change anything: it gives the caller a clone-free path
-/// when every path is already absolute or no path argument is present.
-fn needs_cwd(args: Vec<str>) -> bool {
-    let maybe = false
-    for a in args { if cwd_word(a) { maybe = true; break } }
-    if !maybe { return false }
-    let pos: Vec<u64> = []
-    let i = 0u64
-    let after_dd = false
-    while i < args.len() {
-        let a = args[i]
-        if !after_dd && a == "--" {
-            after_dd = true
-            i = i + 1
-            continue
-        }
-        if !after_dd && a.starts_with("--") && takes_value(a) {
-            if i + 1 < args.len() {
-                let v = args[i + 1]
-                if (a == "--shot" || a == "--diff" || a == "--path") && !v.starts_with("/") { return true }
-            }
-            i = i + 2
-            continue
-        }
-        if !after_dd && a.starts_with("--") {
-            i = i + 1
-            continue
-        }
-        pos.push(i)
-        i = i + 1
-    }
-    if pos.is_empty() { return false }
-    let cmd = args[pos[0]]
-    if cmd == "expect" && pos.len() >= 3 && args[pos[1]] == "shot" {
-        return !args[pos[2]].starts_with("/")
-    }
-    if (cmd == "shot" || cmd == "pdf") && pos.len() >= 2 { return !args[pos[1]].starts_with("/") }
-    if cmd == "state" && pos.len() >= 3 { return !args[pos[2]].starts_with("/") }
-    if cmd == "script" && pos.len() >= 3 { return args[pos[2]].ends_with(".js") && !args[pos[2]].starts_with("/") }
-    if (cmd == "trace" || cmd == "video" || cmd == "network") && pos.len() >= 3 { return !args[pos[2]].starts_with("/") }
-    if cmd == "upload" && pos.len() >= 3 { return true }
-    false
-}
-
 /// Resolves relative file arguments against the client's working directory before sending to the daemon.
 fn absolutize_args(args: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
-    if !needs_cwd(args) { return args.clone() }
+    if !has_relative_path(args) { return args.clone() }
     let cwd = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => return args.clone() }
-    let out: Vec<str> = Vec.with_capacity<str>(args.len())
-    let pos: Vec<u64> = Vec.with_capacity<u64>(8)
-    let cmd = ""
-    let i = 0u64
-    let after_dd = false
-    while i < args.len() {
-        let a = args[i].clone()
-        if !after_dd && a == "--" {
-            after_dd = true
-            out.push(move a)
-            i = i + 1
-            continue
-        }
-        if !after_dd && a.starts_with("--") && takes_value(a) {
-            out.push(a.clone())
-            i = i + 1
-            if i < args.len() {
-                let v = args[i].clone()
-                if (a == "--shot" || a == "--diff" || a == "--path") && !v.starts_with("/") { out.push("$cwd/$v") } else { out.push(move v) }
-            }
-            i = i + 1
-            continue
-        }
-        if !after_dd && a.starts_with("--") {
-            out.push(move a)
-            i = i + 1
-            continue
-        }
-        if cmd.is_empty() { cmd = a.clone() }
-        pos.push(out.len())
-        out.push(move a)
-        i = i + 1
-    }
-    if cmd == "expect" && pos.len() >= 3 && out[pos[1]] == "shot" {
-        let idx = pos[2]
-        if !out[idx].starts_with("/") { out[idx] = "$cwd/${out[idx]}" }
-    }
-    if (cmd == "shot" || cmd == "pdf") && pos.len() >= 2 {
-        let idx = pos[1]
-        if !out[idx].starts_with("/") { out[idx] = "$cwd/${out[idx]}" }
-    } else if cmd == "state" && pos.len() >= 3 {
-        let idx = pos[2]
-        if !out[idx].starts_with("/") { out[idx] = "$cwd/${out[idx]}" }
-    } else if cmd == "script" && pos.len() >= 3 {
-        let idx = pos[2]
-        if out[idx].ends_with(".js") && !out[idx].starts_with("/") { out[idx] = "$cwd/${out[idx]}" }
-    } else if (cmd == "trace" || cmd == "video" || cmd == "network") && pos.len() >= 3 {
-        let idx = pos[2]
-        if !out[idx].starts_with("/") { out[idx] = "$cwd/${out[idx]}" }
-    } else if cmd == "upload" && pos.len() >= 3 {
-        let idx = pos[2]
-        let joined = ""
-        for raw in out[idx].split(",") {
-            let p = raw.trim()
-            if p.is_empty() { continue }
-            let abs = if p.starts_with("/") { move p } else { "$cwd/$p" }
-            if !joined.is_empty() { joined = "$joined," }
-            joined = "$joined$abs"
-        }
-        out[idx] = move joined
-    }
-    move out
+    absolutize_with_cwd(args, cwd)
 }
 
 /// Tries to run `args` against an already-running daemon at `$dir/orlok.sock`.
@@ -190,7 +80,7 @@ fn try_daemon(dir: str, args: Vec<str>) -> Option<u8> needs { World } {
     let sock = "$dir/orlok.sock"
     let fd = try { std.sys.Unix.connect(sock)? } catch { std.sys.IoError { .. } => return .None }
     defer std.sys.Net.close_quiet(move fd)
-    let req = if needs_cwd(args) { encode_args(absolutize_args(args)) } else { encode_args(args) }
+    let req = encode_args(absolutize_args(args))
     try { std.sys.Net.send(fd, req.view_of())? } catch { std.sys.IoError { .. } => return .None }
     let buf = std.bytes.Bytes.with_capacity(256)
     let at = 0u64

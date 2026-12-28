@@ -272,53 +272,9 @@ fn junit_report(suite: str, outcomes: Vec<TestOutcome>) -> str {
     "${head}${suit}${body}  </testsuite>\n</testsuites>\n"
 }
 
-/// Whether this step names a relative file path (which resolves against the test file's own
-/// folder, so such a file runs in a worker whose working directory is that folder).
-fn relative_path_in(tokens: Vec<str>) -> bool {
-    let pos: Vec<str> = []
-    let i = 0u64
-    let after_dd = false
-    while i < tokens.len() {
-        let a = tokens[i].clone()
-        if !after_dd && a == "--" {
-            after_dd = true
-            i = i + 1
-            continue
-        }
-        if !after_dd && a.starts_with("--") && takes_value(a) {
-            if i + 1 < tokens.len() {
-                let v = tokens[i + 1]
-                if (a == "--shot" || a == "--diff" || a == "--path") && !v.starts_with("/") { return true }
-            }
-            i = i + 2
-            continue
-        }
-        if !after_dd && a.starts_with("--") {
-            i = i + 1
-            continue
-        }
-        pos.push(a)
-        i = i + 1
-    }
-    if pos.is_empty() { return false }
-    let cmd = pos[0].clone()
-    if cmd == "expect" && pos.len() >= 3 && pos[1] == "shot" { return !pos[2].starts_with("/") }
-    if (cmd == "shot" || cmd == "pdf") && pos.len() >= 2 { return !pos[1].starts_with("/") }
-    if cmd == "state" && pos.len() >= 3 { return !pos[2].starts_with("/") }
-    if cmd == "script" && pos.len() >= 3 { return pos[2].ends_with(".js") && !pos[2].starts_with("/") }
-    if (cmd == "trace" || cmd == "video" || cmd == "network") && pos.len() >= 3 { return !pos[2].starts_with("/") }
-    if cmd == "upload" && pos.len() >= 3 {
-        for part in pos[2].split(",") {
-            let p = part.trim()
-            if !p.is_empty() && !p.starts_with("/") { return true }
-        }
-    }
-    false
-}
-
 fn needs_workdir(setup_steps: Vec<Vec<str>>, steps: Vec<Vec<str>>) -> bool {
-    for s in setup_steps { if relative_path_in(s.clone()) { return true } }
-    for s in steps { if relative_path_in(s.clone()) { return true } }
+    for s in setup_steps { if has_relative_path(s.clone()) { return true } }
+    for s in steps { if has_relative_path(s.clone()) { return true } }
     false
 }
 
