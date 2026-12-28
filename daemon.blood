@@ -67,6 +67,12 @@ layer SockStdio(client: std.os.Fd): std.sys.Stdio needs { std.sys.Net } {
     fn is_tty(_fd: i32) -> bool { false }
 }
 
+layer SockOutSink(client: std.os.Fd): OutputSink needs { std.sys.Net } {
+    fn text(s: str) { let _ = try send_pkt(client, 79u8, std.bytes.of_str("$s\n")) }
+    fn payload(p: OutPayload) { let _ = try send_pkt(client, 80u8, std.bytes.of_str(std.json.encode(p))) }
+    fn deposit(p: OutPayload) { let _ = try send_pkt(client, 80u8, std.bytes.of_str(std.json.encode(p))) }
+}
+
 fn absolutize_args(args: Vec<str>) -> Vec<str> needs { std.sys.Fs } {
     if !has_relative_path(args) { return args.clone() }
     let cwd = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => return args.clone() }
@@ -90,6 +96,13 @@ fn try_daemon(dir: str, args: Vec<str>) -> Option<u8> needs { World } {
             let _ = try std.sys.Stdio.write_out(buf.view_of()[pd..pd + ln])
         } else if tag == 69u8 {
             let _ = try std.sys.Stdio.write_err_bytes(buf.view_of()[pd..pd + ln])
+        } else if tag == 80u8 {
+            let raw = bytes_to_str(buf.view_of()[pd..pd + ln])
+            let parsed: Result<OutPayload, std.json.Bad> = try std.json.decode<OutPayload>(raw)
+            match parsed {
+                .Ok(p) => OutputSink.deposit(p),
+                .Err(_) => {}
+            }
         } else if tag == 88u8 {
             let code = if ln > 0 { buf.view_of()[pd] } else { 0u8 }
             return .Some(code)
@@ -272,7 +285,7 @@ fn handle_client(mut c: Chrome, client: std.os.Fd, dim: str, dir: str, used: Opt
     c.state.opened = []
     let code = 0u8
     let keep = true
-    provide { SockStdio(client) } {
+    provide { SockStdio(client), SockOutSink(client) } {
         try {
             let ask = parse(args)?
             if used is .Some(fd) { touch_fd(fd, ask.timeout_ms) } else { touch(dir, ask.timeout_ms) }

@@ -1,6 +1,6 @@
 namespace orlok
 
-bundle World = { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Stdio }
+bundle World = { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Process, std.sys.Env, std.sys.Stdio, OutputSink }
 
 fn home(name: str) -> str needs { std.sys.Env } fails { Fail } {
     let .Some(h) = std.sys.home_dir() else { fail Fail { msg: "HOME is not set" } }
@@ -139,7 +139,7 @@ fn attach(mut c: Chrome, target: str) needs { Wire } fails { Fail } {
     enable_async(mut c)?
 }
 
-fn say_download(dir: str, file: str) needs { std.sys.Fs, std.sys.Stdio } {
+fn say_download(dir: str, file: str) needs { std.sys.Fs, OutputSink } {
     say(if borrowed(dir) is .Some(_) { "downloaded $file to that browser's own folder" } else { "downloaded $dir/downloads/$file" })
 }
 
@@ -611,7 +611,8 @@ fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails {
         if !c.warm && has_emulation(dir) { apply_emulation(mut c, dir)? }
         let code = js_look(c, ask.find, ask.interactive, ask.changes)
         let out = c.eval(code)?.as_str() ?? ""
-        say(out)
+        say(out.clone())
+        OutputSink.payload(see_payload(out))
     } else if cmd == "url" {
         say(c.eval("location.href")?.as_str() ?? "")
     } else if cmd == "title" {

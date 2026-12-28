@@ -457,7 +457,7 @@ struct RecordOutput {
     live: bool = false,
 }
 
-fn RecordOutput.push(mut o: RecordOutput, line: str) needs { std.sys.Stdio } {
+fn RecordOutput.push(mut o: RecordOutput, line: str) needs { OutputSink } {
     o.lines.push(line.clone())
     if o.live { say(line) }
 }

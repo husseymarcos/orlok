@@ -471,8 +471,8 @@ fn full_url(s: str) -> str {
     "https://$s"
 }
 
-fn say(s: str) needs { std.sys.Stdio } {
-    try { std.sys.Stdio.write_out(std.bytes.of_str("$s\n"))? } catch { std.sys.IoError { .. } => return }
+fn say(s: str) needs { OutputSink } {
+    OutputSink.text(s)
 }
 
 fn execute_cli(raw: Vec<str>) -> u8 needs { World } fails { Fail } {
@@ -507,7 +507,7 @@ fn execute_cli(raw: Vec<str>) -> u8 needs { World } fails { Fail } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         try {
             let raw = std.os.args()
             if raw.len() == 5 && raw[0] == "_serve" {

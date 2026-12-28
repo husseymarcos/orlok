@@ -385,6 +385,32 @@ fn flush_logs(dir: str, logs: Vec<str>) needs { std.sys.Fs } {
     append_text("$dir/console.log", bytes_str(mut out))
 }
 
+fn console_entries(text: str) -> Vec<ConsoleOut> {
+    let out: Vec<ConsoleOut> = []
+    for ln in text.lines() {
+        if ln.starts_with("  ") {
+            if !out.is_empty() {
+                let last = out.len() - 1
+                let joined = "${out[last].text}\n${ln[2..ln.len()].clone()}"
+                out[last].text = move joined
+            }
+            continue
+        }
+        if ln.is_empty() { continue }
+        if ln.starts_with("[") {
+            let close = find_byte(ln.clone(), 93u8)
+            if close > 1 {
+                let cu = close.to_u64()
+                let msg_at = if cu + 1 < ln.len() && ln.byte(cu + 1) == 32u8 { cu + 2 } else { cu + 1 }
+                out.push(ConsoleOut { level: ln[1..cu].clone(), text: ln[msg_at..ln.len()].clone() })
+                continue
+            }
+        }
+        out.push(ConsoleOut { level: "log", text: ln.clone() })
+    }
+    move out
+}
+
 fn handle_console(ask: Ask, dir: str) needs { World } fails { Fail } {
     if ask.words.len() == 2 && ask.words[1] == "clear" {
         let _ = try std.sys.Fs.remove("$dir/console.log")
@@ -394,8 +420,14 @@ fn handle_console(ask: Ask, dir: str) needs { World } fails { Fail } {
     let level = if ask.words.len() == 2 { ask.words[1].clone() } else { "" }
     if !level.is_empty() && level != "error" && level != "warning" { fail Fail { msg: "console takes error, warning or clear, not $level" } }
     let text = try { std.sys.Fs.read_text("$dir/console.log")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    let all = console_entries(text.clone())
     let shown = if level.is_empty() { move text } else { only_level(text, level) }
     if !shown.is_empty() { say(shown.trim()) } else if level.is_empty() { say("(no console messages)") } else { say("(no console ${level}s)") }
+    let entries: Vec<ConsoleOut> = []
+    for e in all {
+        if level.is_empty() || e.level == level || (level == "error" && e.level == "assert") { entries.push(e.clone()) }
+    }
+    OutputSink.payload(OutPayload { kind: "console", console: move entries })
 }
 
 fn only_level(text: str, level: str) -> str {

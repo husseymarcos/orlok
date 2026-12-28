@@ -32,7 +32,7 @@ test "options" {
     assert parse(["click", "Pay", "--in", "Order summary"])?.part == "Order summary"
     assert parse(["see", "--find", "Go"])?.find == "Go"
     assert ascii_lower("Go Éx") == "go Éx"
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         assert absolutize_args(["upload", "--in", "Form", "Photo", "/a.png"])[4] == "/a.png"
     }
     let raw = parse(["type", "Note", "--", "--phone"])?
@@ -76,9 +76,9 @@ test "json is a flag, and a word after --" {
 }
 
 test "json envelopes" {
-    assert envelope(true, "url", 0, "https://x.test/", "", []) == "{\"ok\":true,\"command\":\"url\",\"exit\":0,\"result\":{\"text\":\"https://x.test/\"},\"notes\":[]}"
-    assert envelope(false, "click", 1, "", "can't find \"Save\" on the page", ["a note"]) == "{\"ok\":false,\"command\":\"click\",\"exit\":1,\"error\":{\"message\":\"can't find \\\"Save\\\" on the page\"},\"notes\":[\"a note\"]}"
-    let partial = envelope(false, "click", 1, "clicked Go  (https://x.test/)", "bad.png should end in .png or .jpg", [])
+    assert envelope(true, "url", 0, "https://x.test/", "", [], .None) == "{\"ok\":true,\"command\":\"url\",\"exit\":0,\"result\":{\"text\":\"https://x.test/\"},\"notes\":[]}"
+    assert envelope(false, "click", 1, "", "can't find \"Save\" on the page", ["a note"], .None) == "{\"ok\":false,\"command\":\"click\",\"exit\":1,\"error\":{\"message\":\"can't find \\\"Save\\\" on the page\"},\"notes\":[\"a note\"]}"
+    let partial = envelope(false, "click", 1, "clicked Go  (https://x.test/)", "bad.png should end in .png or .jpg", [], .None)
     let v = std.json.decode_value_bytes(std.bytes.of_str(partial), 50)?
     assert text_of(v, "error.text") == "clicked Go  (https://x.test/)"
     assert text_of(v, "error.message") == "bad.png should end in .png or .jpg"
@@ -156,7 +156,7 @@ test "expect options are parsed and bad ones refused" {
     assert valid_arity("expect", 4)
     assert !valid_arity("expect", 2)
     assert !valid_arity("expect", 5)
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let abs = absolutize_args(["expect", "shot", "base.png", "--diff", "d.png"])
         assert abs[2].ends_with("/base.png")
         assert abs[4].ends_with("/d.png")
@@ -400,7 +400,7 @@ test "a new page forgets the requests of the last one, a frame does not" {
 }
 
 test "a browser that quits at once is reported right away" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let tmp = std.r#test.TempDir.new()?
         let began = std.sys.Clock.now()
         let root = tmp.path()
@@ -420,7 +420,7 @@ test "a browser that quits at once is reported right away" {
 }
 
 test "the daemon notices that Chrome is gone" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let door = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port: 0u16 }, std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move door)
         let port = std.sys.Net.local_port(door)?
@@ -479,7 +479,7 @@ fn browser() -> str needs { std.sys.Env, std.r#test.Asserts } {
 
 @tag("browser")
 test "browser: a request that never ends holds a page for STUCK, not PATIENCE" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let mute = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port: 0u16 }, std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move mute)
@@ -492,7 +492,7 @@ test "browser: a request that never ends holds a page for STUCK, not PATIENCE" {
 
 @tag("browser")
 test "browser: fields are named by all their labels" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let html = "<label for=a>Mail</label><label for=a>Address</label><input id=a><label>Agree <input type=checkbox></label><button>Go</button>"
         let (said, _) = visit(bin, html, "(()=>{$EYES return [...document.querySelectorAll('input,button')].map(e=>names(e).join('+')).join('|')})()")?
@@ -540,7 +540,7 @@ fn walk_shadows(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
 
 @tag("browser")
 test "browser: elements in open shadow roots are found and used" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let tmp = std.r#test.TempDir.new()?
         let root = tmp.path()
@@ -568,23 +568,23 @@ fn json_steps(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
     let _ = open(mut c, "$dir/page.html", "", .None, dir)?
     let url_text = ""
     let url_err = ""
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Stdio.Capture, StdoutOutSink } {
         act_attached(mut c, parse(["url", "--json"])?, "1280x800", dir)?
         let (o, e) = captured()
         url_text = move o
         url_err = move e
     }
-    let v = try { std.json.decode_value_bytes(std.bytes.of_str(envelope(true, "url", 0, drop_trailing_newline(url_text), "", url_err.lines())), 50)? } catch { std.json.Bad { .. } => std.json.Value.Null }
+    let v = try { std.json.decode_value_bytes(std.bytes.of_str(envelope(true, "url", 0, drop_trailing_newline(url_text), "", url_err.lines(), .None)), 50)? } catch { std.json.Bad { .. } => std.json.Value.Null }
     let url_ok = text_of(v, "result.text").ends_with("/page.html")
     let missed = ""
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Stdio.Capture, StdoutOutSink } {
         missed = try {
             act_attached(mut c, parse(["click", "Missing", "--json"])?, "1280x800", dir)?
             ""
         } catch { Fail { msg } => move msg }
     }
     let go_err = ""
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Stdio.Capture, StdoutOutSink } {
         act_attached(mut c, parse(["click", "Go", "--json"])?, "1280x800", dir)?
         for n in std.mem.replace(mut c.state.console.notes, []) { std.sys.Stdio.eprintln(n) }
         let (_, e) = captured()
@@ -595,7 +595,7 @@ fn json_steps(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
 
 @tag("browser")
 test "browser: json wraps the usual text, failure and notes" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let tmp = std.r#test.TempDir.new()?
         let root = tmp.path()
@@ -622,7 +622,7 @@ m.onmousedown=()=>add("down");onmouseup=()=>add("up");
 
 @tag("browser")
 test "browser: drag carries the page's own data to the drop, and the mouse works after it" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let (said, _) = visit_after(bin, DRAG_PAGE, [["drag", "Dragme", "Dropzone"], ["click", "Mouse"]], "log.join()")?
         assert said == "start,over,drop:hi:own,end,down,up"
@@ -631,7 +631,7 @@ test "browser: drag carries the page's own data to the drop, and the mouse works
 
 @tag("browser")
 test "browser: drag moves a slider with the mouse" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let (said, _) = visit_after(bin, DRAG_PAGE, [["drag", "Slider", "Edge"]], "r.value+log.join()")?
         assert said == "100up"
@@ -640,7 +640,7 @@ test "browser: drag moves a slider with the mouse" {
 
 @tag("browser")
 test "browser: drop brings files and data from outside" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let tmp = std.r#test.TempDir.new()?
         let root = tmp.path()
@@ -699,7 +699,7 @@ for(const t of["mousemove","mousedown","mouseup","click"])c.addEventListener(t,e
 
 @tag("browser")
 test "browser: a held key reaches the commands after it" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let steps: Vec<Vec<str>> = [["keydown", "Shift"], ["keydown", "w"], ["keydown", "w"], ["keyup", "w"], ["click", "css=#c"], ["keyup", "Shift"], ["press", "Space"]]
         let said = commands(bin, CANVAS, steps, "log.join()")?
@@ -709,7 +709,7 @@ test "browser: a held key reaches the commands after it" {
 
 @tag("browser")
 test "browser: a held button and the pointer stay for the commands after them" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let steps: Vec<Vec<str>> = [["mousemove", "50", "60"], ["mousedown"], ["mousemove", "80", "90"], ["mouseup"], ["mousedown", "right"], ["mouseup", "right"]]
         let said = commands(bin, CANVAS, steps, "log.join()")?
@@ -719,7 +719,7 @@ test "browser: a held button and the pointer stay for the commands after them" {
 
 @tag("browser")
 test "browser: the wheel scrolls what is under the pointer" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let said = commands(bin, CANVAS, [["mousemove", "50", "250"], ["mousewheel", "0", "120"]], "box.scrollTop+' '+scrollY")?
         assert said == "120 0"
@@ -728,7 +728,7 @@ test "browser: the wheel scrolls what is under the pointer" {
 
 @tag("browser")
 test "browser: inside a frame, points count from the frame's own corner" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let html = "<iframe style='margin:30px;border:5px solid' srcdoc='<script>onmousedown=e=>parent.at=e.clientX+\" \"+e.clientY</script>'></iframe>"
         let said = commands(bin, html, [["frame", "1"], ["mousemove", "10", "20"], ["mousedown", "left"]], "window.at||''")?
@@ -738,7 +738,7 @@ test "browser: inside a frame, points count from the frame's own corner" {
 
 @tag("browser")
 test "browser: typing without a field goes to what has focus" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let said = commands(bin, CANVAS, [["click", "Name"], ["type", "Hi (5.) é"]], "i.value+log.length")?
         assert said == "Hi (5.) é16"
@@ -758,7 +758,7 @@ fn time_new(bin: str, dir: str, url: str) -> u64 needs { World } fails { Fail } 
 
 @tag("browser")
 test "browser: a new tab does not miss the end of a quick page" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         for url in ["about:blank", "about:version"] {
             let tmp = std.r#test.TempDir.new()?
@@ -799,7 +799,7 @@ fn aims(bin: str, dir: str, html: str, cases: Vec<str>) -> Vec<str> needs { Worl
 
 @tag("browser")
 test "browser: a moving element is pressed where it stops, a still one without waiting for a frame" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let html = "<style>body{margin:0}button{position:absolute;left:0;top:50px;width:20px;height:20px;padding:0;overflow:hidden}.on{transform:translateX(400px);transition:transform .3s}i{position:absolute;top:200px;width:9px;height:9px;animation:r 1s infinite}@keyframes r{to{transform:rotate(1turn)}}</style><button id=b>Go</button><i></i><script>var frames=0,raf=requestAnimationFrame.bind(window);window.requestAnimationFrame=f=>{frames++;return raf(f)};function slide(){const from=performance.now();(function f(){const p=Math.min((performance.now()-from)/300,1);b.style.left=p*200+'px';if(p<1)raf(f)})()}</script>"
         let tmp = std.r#test.TempDir.new()?
@@ -831,7 +831,7 @@ fn outlive(bin: str, dir: str, idle_ms: u64, busy_ms: u64) -> (u64, bool, bool) 
 
 @tag("browser")
 test "browser: an unused browser closes, a waiting command holds it, downloads stay" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let tmp = std.r#test.TempDir.new()?
         let root = tmp.path()
@@ -860,7 +860,7 @@ fn spared(bin: str, dir: str) -> bool needs { World } fails { Fail } {
 
 @tag("browser")
 test "browser: a watcher leaves a browser that is not its own" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let tmp = std.r#test.TempDir.new()?
         let root = tmp.path()
@@ -914,7 +914,7 @@ fn missed_links(bin: str, dir: str) -> u64 needs { World } fails { Fail } {
 
 @tag("browser")
 test "browser: a click on a link waits for the next page" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let tmp = std.r#test.TempDir.new()?
         let root = tmp.path()
@@ -959,7 +959,7 @@ fn click_away(bin: str, dir: str, rel: str) -> (u64, u64, str, str) needs { Worl
 
 @tag("browser")
 test "browser: a click tells which tab it opened and can follow it" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         for rel in ["noopener", "opener"] {
             let tmp = std.r#test.TempDir.new()?
@@ -1021,7 +1021,7 @@ fn phone_steps(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
 
 @tag("browser")
 test "browser: a device sets density, layout, touch and size, and reset undoes all of it" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let html = "<button style='position:absolute;left:800px;top:900px' onclick='window.kept=devicePixelRatio'>Far</button>"
         assert with_page(bin, html, "phone")? == "980,393,3,5,true,3 1179 393|500,3|1280,1280,1,0,false,3"
@@ -1046,7 +1046,7 @@ fn pref_steps(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
 
 @tag("browser")
 test "browser: preferences, locale and permissions add up until reset" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         assert with_page(bin, "<h1>Hi</h1>", "prefs")? == "true|1 1 1 1 es-AR 0,5 granted denied|true|as before"
     }
@@ -1066,7 +1066,7 @@ fn follow_steps(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
 
 @tag("browser")
 test "browser: a followed tab keeps the device and its size, and reset still undoes it" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let said = with_page(bin, "<a href=two.html target=_blank>Terms</a>", "follow")?
         assert said == "Two 393x852 true|980,393,3,5,true,|1280,1280,1,0,false,"
@@ -1091,7 +1091,7 @@ fn shot_sizes(bin: str, dir: str) -> (u64, u64, u64, u64) needs { World } fails 
 
 @tag("browser")
 test "browser: the page and its screenshot have the requested size" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let tmp = std.r#test.TempDir.new()?
         let root = tmp.path()
@@ -1138,7 +1138,7 @@ fn carry_in(mut c: Chrome, dir: str, state: std.json.Value) -> (str, u64, u64, s
 
 @tag("browser")
 test "browser: state reaches sites that are not open yet, and every visited site is saved" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let state = event("[{\"origin\":\"http://one.test\",\"localStorage\":[{\"name\":\"who\",\"value\":\"a\\\"1\"},{\"name\":\"k\",\"value\":\"v\"}]},{\"origin\":\"http://two.test:81\",\"localStorage\":[{\"name\":\"who\",\"value\":\"b2\"}]}]")?
         let tmp = std.r#test.TempDir.new()?
@@ -1269,7 +1269,7 @@ test "epoch times become ISO 8601" {
 }
 
 test "an entry survives the file, and reads back as detail, HAR and replay rules" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let tmp = std.r#test.TempDir.new()?
         let root = tmp.path()
         let e = NetEntry {
@@ -1375,7 +1375,7 @@ fn serve_api(ch: std.sync.Channel<u64>, want: u64, body: str) -> u64 needs { std
 
 @tag("browser")
 test "browser: routes mock by method, change a real response, and delay it" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, StdoutOutSink, std.tasks.PoolTasks } {
         let bin = browser()
         let ch = std.sync.Channel.new<u64>(1)
         let said = ""
@@ -1467,7 +1467,7 @@ fn net_in(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
 
 @tag("browser")
 test "browser: network detail, HAR replay, waiting for a response, and route remove" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let tmp = std.r#test.TempDir.new()?
         let root = tmp.path()
@@ -1484,7 +1484,7 @@ test "browser: network detail, HAR replay, waiting for a response, and route rem
 
 @tag("browser")
 test "browser: failed requests are shown with their address" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let tmp = std.r#test.TempDir.new()?
         let root = tmp.path()
@@ -1549,7 +1549,7 @@ fn two_share(root: str) -> (str, str, str, bool, bool) needs { World } fails { F
 
 @tag("browser")
 test "browser: sessions share a Chrome without seeing each other, and the last one closes it" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let _ = browser()
         let tmp = std.r#test.TempDir.new()?
         let root = tmp.path()
@@ -1579,7 +1579,7 @@ layer Settings(bin: str, no_sandbox: bool): std.sys.Env {
 
 fn come_or_go(bin: str, no_sandbox: bool, root: str, step: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Process, std.sys.Stdio } {
     let dir = "$root/${step.split(" ")[1]}"
-    provide { std.sys.Unix.Live, Settings(bin.clone(), no_sandbox) } {
+    provide { std.sys.Unix.Live, Settings(bin.clone(), no_sandbox), StdoutOutSink } {
         if step.starts_with("close") { return (try shut(dir, false)).is_ok() }
         match (try join(dir, "$root/+g")) {
             .Ok(c) => {
@@ -1601,7 +1601,7 @@ fn has_place(root: str, name: str) -> bool needs { World } {
 
 @tag("browser")
 test "browser: sessions that open and close at the same moment never lose or leave a Chrome" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, StdoutOutSink, std.tasks.PoolTasks } {
         let bin = browser()
         let tmp = std.r#test.TempDir.new()?
         let root = tmp.path()
@@ -1651,7 +1651,7 @@ fn harm(theirs: str, mine: str) -> str needs { World } fails { Fail, std.sys.IoE
 
 @tag("browser")
 test "browser: no end of an attached session quits that browser" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let tmp = std.r#test.TempDir.new()?
         let root = tmp.path()
@@ -1715,7 +1715,7 @@ fn keep(bin: str, root: str, p: str) -> str needs { World } fails { Fail, std.sy
 
 @tag("browser")
 test "browser: a profile keeps its login however the session ends" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let tmp = std.r#test.TempDir.new()?
         let root = tmp.path()
@@ -1727,7 +1727,7 @@ test "browser: a profile keeps its login however the session ends" {
 }
 
 test "a profile can't be where Orlok deletes files" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let tmp = std.r#test.TempDir.new()?
         let root = tmp.path()
         let _ = try std.sys.Fs.make_dir_all("$root/s/a")
@@ -1801,7 +1801,7 @@ fn prepared_pages(bin: str, dir: str) -> Vec<str> needs { World } fails { Fail }
 
 @tag("browser")
 test "browser: a script and a frozen clock are there before the page's own scripts" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let tmp = std.r#test.TempDir.new()?
         let root = tmp.path()
@@ -1884,7 +1884,7 @@ fn proxied(bin: str, dir: str, port: u16) -> str needs { World } fails { Fail } 
 
 @tag("browser")
 test "browser: logins for a site and a proxy are answered, also next to a route" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, StdoutOutSink, std.tasks.PoolTasks } {
         let bin = browser()
         let door = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port: 0u16 }, std.sys.ListenOptions {})?
         defer std.sys.Net.close_quiet(move door)
@@ -1945,7 +1945,7 @@ fn self_signed(bin: str, root: str) -> (bool, bool) needs { World } fails { Fail
 
 @tag("browser")
 test "browser: a self-signed certificate is refused until --insecure" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let tmp = std.r#test.TempDir.new()?
         let root = tmp.path()
@@ -1969,7 +1969,7 @@ fn kept_steps(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
 
 @tag("browser")
 test "browser: a followed tab gets the script and the clock when it loads again" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         assert with_page(bin, "<a href=two.html target=_blank>Terms</a>", "kept")? == "Two mine 2030-01-01T00:00:00.000Z"
     }
@@ -2004,7 +2004,7 @@ fn seek_all(mut c: Chrome, dir: str, cases: Vec<Vec<str>>) -> Vec<str> needs { W
 
 @tag("browser")
 test "browser: elements are found by role, label, placeholder, test id, exact text and pattern, in one part of the page" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let tmp = std.r#test.TempDir.new()?
         let root = tmp.path()
@@ -2122,7 +2122,7 @@ fn locator_all(mut c: Chrome, dir: str) -> Vec<str> needs { World } fails { Fail
 
 @tag("browser")
 test "browser: locator prints the best way to refer to an element and highlights it" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let tmp = std.r#test.TempDir.new()?
         let root = tmp.path()
@@ -2216,7 +2216,7 @@ fn replay_lines(bin: str, dir: str, lines: Vec<str>) -> str needs { World } fail
 
 @tag("browser")
 test "browser: record prints batch-ready commands for what a person does, and replaying them does the same" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let tmp = std.r#test.TempDir.new()?
         let root = tmp.path()
@@ -2323,7 +2323,7 @@ fn refs_walk(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
 
 @tag("browser")
 test "browser: see references work everywhere, list iframes and text, and go stale" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let tmp = std.r#test.TempDir.new()?
         let root = tmp.path()
@@ -2452,7 +2452,7 @@ fn trace_flow(bin: str, dir: str) -> str needs { World } fails { Fail } {
 
 @tag("browser")
 test "browser: a trace holds each command with its screenshot, console and network" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let tmp = std.r#test.TempDir.new()?
         let root = tmp.path()
@@ -2496,7 +2496,7 @@ fn video_flow(bin: str, dir: str) -> str needs { World } fails { Fail } {
 
 @tag("browser")
 test "browser: a video holds the page changing over time" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let tmp = std.r#test.TempDir.new()?
         let root = tmp.path()
@@ -2542,7 +2542,7 @@ fn expect_all(mut c: Chrome, dir: str, cases: Vec<Vec<str>>) -> Vec<str> needs {
 
 @tag("browser")
 test "browser: expect waits and flips, reports what it found, and compares screenshots" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let tmp = std.r#test.TempDir.new()?
         let root = tmp.path()
@@ -2643,7 +2643,7 @@ fn transcript_in(mut c: Chrome, dir: str, steps: Vec<Vec<str>>) -> Vec<str> need
     let out: Vec<str> = []
     for s in steps {
         let ask = parse(s)?
-        provide { std.sys.Stdio.Capture } {
+        provide { std.sys.Stdio.Capture, StdoutOutSink } {
             let ran = try act_attached(mut c, ask, "1280x800", dir)
             let said = try { std.sys.Stdio.Capture.stdout_text()? } catch { std.Malformed { .. } => "" }
             out.push(match move ran { .Ok(_) => said.trim(), .Err(e) => "! ${e.msg}" })
@@ -2668,7 +2668,7 @@ fn transcript_of(bin: str, steps: Vec<Vec<str>>) -> Vec<str> needs { World } fai
 
 @tag("browser")
 test "browser: cookies are read, filtered and deleted by name and domain" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let said = transcript_of(bin, [
             ["cookies", "set", "sid", "one"],
@@ -2702,7 +2702,7 @@ test "browser: cookies are read, filtered and deleted by name and domain" {
 
 @tag("browser")
 test "browser: a cookie keeps HttpOnly, Secure, SameSite and expiry" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let said = transcript_of(bin, [
             ["cookies", "set", "plain", "1"],
@@ -2720,7 +2720,7 @@ test "browser: a cookie keeps HttpOnly, Secure, SameSite and expiry" {
 
 @tag("browser")
 test "browser: one storage item is deleted, from the store asked for" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let said = transcript_of(bin, [
             ["storage", "set", "a", "1"],
@@ -2816,7 +2816,7 @@ test "grep and shard pick from the sorted files" {
 }
 
 test "test files are discovered under a folder, and setup steps load" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let tmp = std.r#test.TempDir.new()?
         let root = tmp.path()
         let _ = try std.sys.Fs.make_dir_all("$root/auth")
@@ -2863,7 +2863,7 @@ fn test_files_flow(root: str) -> (TestOutcome, TestOutcome, TestOutcome, bool, b
 
 @tag("browser")
 test "browser: test files run in their own sessions, retry, and keep failure artifacts" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let _ = browser()
         let tmp = std.r#test.TempDir.new()?
         let root = tmp.path()
@@ -2937,27 +2937,130 @@ test "help, version, and agent flags parse cleanly" {
 }
 
 test "typed json includes structured items, tabs, network, and console entries" {
-    let see_env = envelope(true, "see", 0, "https://app.test\nShop\ne1 # Cart\ne2 [button] Pay\n  e3 [field] Email = a@b.c", "", [])
+    let see_text = "https://app.test\nShop\ne1 # Cart\ne2 [button] Pay\n  e3 [field] Email = a@b.c"
+    let see_env = envelope(true, "see", 0, see_text, "", [], .Some(see_payload(see_text)))
     let sv = std.json.decode_value_bytes(std.bytes.of_str(see_env), 50)?
     assert text_of(sv, "result.url") == "https://app.test"
     assert text_of(sv, "result.title") == "Shop"
     let items = dig(sv, "result.items")
     assert text_of(at_index(items, 0).unwrap_or(std.json.Value.Null), "ref") == "e1"
     assert text_of(at_index(items, 0).unwrap_or(std.json.Value.Null), "kind") == "heading"
+    assert text_of(at_index(items, 0).unwrap_or(std.json.Value.Null), "text") == "Cart"
     assert text_of(at_index(items, 1).unwrap_or(std.json.Value.Null), "kind") == "button"
+    assert text_of(at_index(items, 1).unwrap_or(std.json.Value.Null), "text") == "Pay"
     assert text_of(at_index(items, 2).unwrap_or(std.json.Value.Null), "kind") == "field"
+    assert num_of(at_index(items, 2).unwrap_or(std.json.Value.Null), "depth") == 1.0
+    let changed = see_payload("+ e2 [button] New\n- e3 [link] Old\nplain words")
+    assert changed.items.len() == 1 && changed.items[0].ref_ == "e2"
 
-    let net_env = envelope(true, "network", 0, "1 GET 200 https://app.test/api\n2 POST 500 https://app.test/pay", "", [])
+    let net_payload = OutPayload { kind: "network", entries: [NetOut { index: 1, method: "GET", status: "200", url: "https://app.test/api" }, NetOut { index: 2, method: "POST", status: "500", url: "https://app.test/pay" }] }
+    let net_env = envelope(true, "network", 0, "1 GET 200 https://app.test/api\n2 POST 500 https://app.test/pay", "", [], .Some(net_payload))
     let nv = std.json.decode_value_bytes(std.bytes.of_str(net_env), 50)?
     let nentries = dig(nv, "result.entries")
     assert text_of(at_index(nentries, 1).unwrap_or(std.json.Value.Null), "method") == "POST"
     assert text_of(at_index(nentries, 1).unwrap_or(std.json.Value.Null), "status") == "500"
+    assert text_of(at_index(nentries, 1).unwrap_or(std.json.Value.Null), "url") == "https://app.test/pay"
 
-    let tab_env = envelope(true, "tabs", 0, "* 1  https://app.test  Shop\n  2  https://app.test/2  Two", "", [])
+    let tab_payload = OutPayload { kind: "tabs", tabs: [TabOut { index: 1, active: true, url: "https://app.test", title: "Shop" }, TabOut { index: 2, active: false, url: "https://app.test/2", title: "Two  Words" }] }
+    let tab_env = envelope(true, "tabs", 0, "* 1  https://app.test  Shop", "", [], .Some(tab_payload))
     let tv = std.json.decode_value_bytes(std.bytes.of_str(tab_env), 50)?
     let tabs = dig(tv, "result.tabs")
     assert text_of(at_index(tabs, 0).unwrap_or(std.json.Value.Null), "url") == "https://app.test"
-    assert text_of(at_index(tabs, 1).unwrap_or(std.json.Value.Null), "title") == "Two"
+    assert text_of(at_index(tabs, 1).unwrap_or(std.json.Value.Null), "title") == "Two  Words"
+
+    let mismatched = envelope(true, "url", 0, "https://x.test/", "", [], .Some(OutPayload { kind: "tabs", tabs: [TabOut { index: 1, url: "https://x.test/" }] }))
+    let mv = std.json.decode_value_bytes(std.bytes.of_str(mismatched), 50)?
+    assert dig(mv, "result.tabs") is std.json.Value.Null
+}
+
+test "console entries keep clean levels and group their continuation lines" {
+    let entries = console_entries("[error] boom\n  stack line 1\n  stack line 2\n[log] hello\nplain saved\n[warning] careful\n  w2\n[assert] bad state")
+    assert entries.len() == 5
+    assert entries[0].level == "error"
+    assert entries[0].text == "boom\nstack line 1\nstack line 2"
+    assert entries[1].level == "log" && entries[1].text == "hello"
+    assert entries[2].level == "log" && entries[2].text == "plain saved"
+    assert entries[3].level == "warning" && entries[3].text == "careful\nw2"
+    assert entries[4].level == "assert"
+    let payload = OutPayload { kind: "console", console: entries }
+    let env = envelope(true, "console", 0, "[error] boom", "", [], .Some(payload))
+    let v = std.json.decode_value_bytes(std.bytes.of_str(env), 50)?
+    let first = at_index(dig(v, "result.entries"), 0).unwrap_or(std.json.Value.Null)
+    assert text_of(first, "level") == "error"
+    assert text_of(first, "text") == "boom\nstack line 1\nstack line 2"
+}
+
+test "failed network log lines keep their exact status and address" {
+    let failed = parse_net_log_line("GET FAILED (net::ERR_FAILED) https://x.test/a b?x=1", 3) ?? NetOut {}
+    assert failed.index == 3 && failed.method == "GET"
+    assert failed.status == "FAILED (net::ERR_FAILED)"
+    assert failed.url == "https://x.test/a b?x=1"
+    let ok = parse_net_log_line("POST 201 https://x.test/pay", 4) ?? NetOut {}
+    assert ok.status == "201" && ok.url == "https://x.test/pay"
+    assert parse_net_log_line("garbage", 1) is .None
+    assert parse_net_log_line("GET FAILED (oops", 1) is .None
+}
+
+test "a structured error payload fills the error envelope" {
+    let payloads: Vec<OutPayload> = [OutPayload { kind: "error", message: "boom", notes: ["note one", "note two"] }]
+    let .Some(ep) = find_error_payload(payloads) else { fail Fail { msg: "no error payload" } }
+    let env = envelope(false, "click", 1, "", ep.message.clone(), ep.notes.clone(), .None)
+    let v = std.json.decode_value_bytes(std.bytes.of_str(env), 50)?
+    assert text_of(v, "error.message") == "boom"
+    let notes = dig(v, "notes")
+    assert at_index(notes, 0).unwrap_or(std.json.Value.Null).as_str() == .Some("note one")
+    assert at_index(notes, 1).unwrap_or(std.json.Value.Null).as_str() == .Some("note two")
+    let tabs_only: Vec<OutPayload> = [OutPayload { kind: "tabs" }]
+    assert find_error_payload(tabs_only) is .None
+}
+
+test "console and network handlers emit payloads a json envelope can carry" {
+    provide { std.sys.Host, StdoutOutSink } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        let _ = try std.sys.write_text("$dir/console.log", "[error] boom\n  detail\n[log] hi\n")
+        let _ = try std.sys.write_text("$dir/network.json", "[{\"method\":\"GET\",\"url\":\"https://x.test/fail\",\"status\":0,\"failed\":true,\"error\":\"net::ERR_FAILED\",\"done\":true}]")
+        let payloads: Vec<OutPayload> = []
+        provide { std.sys.Stdio.Capture, JsonOutSink } {
+            handle_console(parse(["console"])?, dir.clone())?
+            handle_console(parse(["console", "error"])?, dir.clone())?
+            handle_network_list(dir.clone())
+            payloads = OutputSinkControl.payloads()
+        }
+        assert payloads.len() == 3
+        let con_all = find_result_payload(payloads.clone(), "console") ?? OutPayload {}
+        assert con_all.console.len() == 1
+        assert con_all.console[0].level == "error" && con_all.console[0].text == "boom\ndetail"
+        let env = envelope(true, "console", 0, "x", "", [], .Some(con_all))
+        let v = std.json.decode_value_bytes(std.bytes.of_str(env), 50)?
+        assert text_of(at_index(dig(v, "result.entries"), 0).unwrap_or(std.json.Value.Null), "level") == "error"
+        let net = find_result_payload(payloads, "network") ?? OutPayload {}
+        assert net.entries.len() == 1
+        assert net.entries[0].status == "FAILED (net::ERR_FAILED)"
+        assert net.entries[0].url == "https://x.test/fail"
+    }
+}
+
+test "tabs with two spaces in a title survive the structured seam" {
+    provide { std.sys.Host, StdoutOutSink } {
+        let c = Chrome.scripted()?
+        errdefer Chrome.hang_up(move c)
+        c.on("Target.getTargets", "{\"targetInfos\":[{\"targetId\":\"t1\",\"type\":\"page\",\"url\":\"https://x.test/\",\"title\":\"My  Title\"}]}")
+        let payloads: Vec<OutPayload> = []
+        provide { std.sys.Stdio.Capture, JsonOutSink } {
+            list_tabs(mut c, "t1")?
+            payloads = OutputSinkControl.payloads()
+        }
+        let tabs_payload = find_result_payload(payloads, "tabs") ?? OutPayload {}
+        assert tabs_payload.tabs.len() == 1
+        assert tabs_payload.tabs[0].title == "My  Title"
+        assert tabs_payload.tabs[0].active
+        let env = envelope(true, "tabs", 0, "* 1  https://x.test/  My  Title", "", [], .Some(tabs_payload))
+        let v = std.json.decode_value_bytes(std.bytes.of_str(env), 50)?
+        assert text_of(at_index(dig(v, "result.tabs"), 0).unwrap_or(std.json.Value.Null), "title") == "My  Title"
+        Chrome.hang_up(move c)
+    }
 }
 
 fn spa_walk(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
@@ -2969,7 +3072,7 @@ fn spa_walk(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
     if !write_fast("$dir/spa.html", page) { fail Fail { msg: "could not write spa.html" } }
     let _ = open_new(mut c, "$dir/spa.html", "1280x800", .None, dir, "")?
     let out1 = ""
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Stdio.Capture, StdoutOutSink } {
         act_attached(mut c, parse(["see", "--interactive"])?, "1280x800", dir)?
         let (o, _) = captured()
         out1 = move o
@@ -2981,7 +3084,7 @@ fn spa_walk(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
     }
     if !icon2_ref.is_empty() { act_attached(mut c, parse(["click", icon2_ref])?, "1280x800", dir)? }
     let out2 = ""
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Stdio.Capture, StdoutOutSink } {
         act_attached(mut c, parse(["see", "--in", "Billing"])?, "1280x800", dir)?
         act_attached(mut c, parse(["see", "--find", "Final Checkout"])?, "1280x800", dir)?
         let (o, _) = captured()
@@ -2995,12 +3098,12 @@ fn spa_walk(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
     if !bottom_ref.is_empty() { act_attached(mut c, parse(["click", bottom_ref])?, "1280x800", dir)? }
     let out = "$out1\n$out2"
     let changes_out = ""
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Stdio.Capture, StdoutOutSink } {
         act_attached(mut c, parse(["see", "--interactive"])?, "1280x800", dir)?
         act_attached(mut c, parse(["click", "Options"])?, "1280x800", dir)?
         let _ = captured()
     }
-    provide { std.sys.Stdio.Capture } {
+    provide { std.sys.Stdio.Capture, StdoutOutSink } {
         act_attached(mut c, parse(["see", "--interactive", "--changes"])?, "1280x800", dir)?
         let (o2, _) = captured()
         changes_out = move o2
@@ -3016,7 +3119,7 @@ fn spa_walk(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
 
 @tag("browser")
 test "browser: see handles large SPAs, --interactive, --in, --find past 200, --changes, icon buttons, and ARIA states" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let tmp = std.r#test.TempDir.new()?
         let root = tmp.path()
@@ -3061,7 +3164,7 @@ test "session mode resolves from the notes in the folder" {
     assert resolve_mode(false, true) == SessionMode.Shared
     assert resolve_mode(true, false) == SessionMode.Attached
     assert resolve_mode(true, true) == SessionMode.Attached
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let tmp = std.r#test.TempDir.new()?
         let dir = "${tmp.path()}/s"
         let _ = try std.sys.Fs.make_dir_all(dir)
@@ -3086,7 +3189,7 @@ test "internal directories and share host naming" {
 }
 
 test "switching tabs clears the frame and what was held, keeps the tab" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let tmp = std.r#test.TempDir.new()?
         let dir = "${tmp.path()}/s"
         let _ = try std.sys.Fs.make_dir_all(dir)
@@ -3102,7 +3205,7 @@ test "switching tabs clears the frame and what was held, keeps the tab" {
 }
 
 test "leaving a shared session can keep its Chrome host" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let tmp = std.r#test.TempDir.new()?
         let dir = "${tmp.path()}/s1"
         let host = "${tmp.path()}/+g"
@@ -3285,7 +3388,7 @@ test "script helpers choose warm kit or cold source in one place" {
 }
 
 test "a scripted Chrome answers calls and records what was sent" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let c = Chrome.scripted()?
         errdefer Chrome.hang_up(move c)
         c.on("Runtime.evaluate", "{\"result\":{\"type\":\"string\",\"value\":\"hi\"}}")
@@ -3302,7 +3405,7 @@ test "a scripted Chrome answers calls and records what was sent" {
 }
 
 test "settle through a scripted Chrome reads the page address, and notes events on the way" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let c = Chrome.scripted()?
         errdefer Chrome.hang_up(move c)
         c.queue("{\"method\":\"Runtime.consoleAPICalled\",\"params\":{\"type\":\"log\",\"args\":[{\"value\":\"hello\"}]}}")
@@ -3321,7 +3424,7 @@ fn fast_find_budget(mut c: Chrome) {
 }
 
 test "find through a scripted Chrome retries, survives a stale context, and reports covered" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let c = Chrome.scripted()?
         errdefer Chrome.hang_up(move c)
         fast_find_budget(mut c)
@@ -3345,7 +3448,7 @@ test "find through a scripted Chrome retries, survives a stale context, and repo
 }
 
 test "expect through a scripted Chrome waits for the verdict, then reports it" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let c = Chrome.scripted()?
         errdefer Chrome.hang_up(move c)
         let ask = parse(["expect", "Save", "visible", "--timeout", "5000"])?
@@ -3362,7 +3465,7 @@ test "expect through a scripted Chrome waits for the verdict, then reports it" {
 }
 
 test "finish_bodies through a scripted Chrome stores the body it asked for" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let c = Chrome.scripted()?
         errdefer Chrome.hang_up(move c)
         c.state.net.entries.push(NetEntry { method: "GET", url: "https://x.test/a", status: 200, done: true, encoded_len: 5 })
@@ -3378,7 +3481,7 @@ test "finish_bodies through a scripted Chrome stores the body it asked for" {
 }
 
 test "following an opened tab through scripted Chromes lands on the new page" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let c = Chrome.scripted()?
         errdefer Chrome.hang_up(move c)
         let tmp = std.r#test.TempDir.new()?
@@ -3398,7 +3501,7 @@ test "following an opened tab through scripted Chromes lands on the new page" {
 }
 
 test "iframe points and boxes translate by the frame origin, at the top by their top points" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let c = Chrome.scripted()?
         errdefer Chrome.hang_up(move c)
         let hit = event("{\"coords\":{\"point\":{\"x\":5,\"y\":6},\"topPoint\":{\"x\":50,\"y\":60},\"rect\":{\"x\":1,\"y\":2,\"width\":30,\"height\":40},\"topRect\":{\"x\":10,\"y\":20,\"width\":99,\"height\":88}}}")?
@@ -3427,7 +3530,7 @@ test "iframe points and boxes translate by the frame origin, at the top by their
 }
 
 test "typing, held keys, and mouse buttons move held state and send matching events" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let c = Chrome.scripted()?
         errdefer Chrome.hang_up(move c)
         type_keys(mut c, "aé")?
