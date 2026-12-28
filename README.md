@@ -22,6 +22,26 @@ orlok network 3                      # what failed, if anything
 orlok shot cart.png
 ```
 
+## Quick start
+
+**1. Install** (macOS Apple silicon, Linux x86_64 — or see [binaries & building from source](#install)):
+
+```sh
+brew install husseymarcos/tap/orlok
+orlok install   # optional: downloads chrome-headless-shell if no Chrome is installed
+orlok doctor
+```
+
+**2. Wire it into your agent** (Claude Code, Codex, OpenCode, Cursor, etc.) — copy [skills/orlok/SKILL.md](skills/orlok/SKILL.md) into your agent's skills directory, or add this to `AGENTS.md` / `CLAUDE.md`:
+
+```markdown
+- Use `orlok` to inspect and verify web pages (`orlok open URL`, `orlok see --interactive`,
+  `orlok click e5`, `orlok see --changes`, `orlok console error`, `orlok network`, `orlok close`).
+- Run `orlok <cmd> --help` for flags and `orlok doctor` if Chrome fails to start.
+```
+
+## How it works
+
 Chrome stays open between commands, so the page, the login and the form you were filling in are
 still there. Each command is short and returns in a few milliseconds, so the agent can change its
 mind after every step instead of sending a blind script; `batch` sends several commands over one
@@ -277,16 +297,6 @@ macOS (Apple silicon) are also on the [releases page](https://github.com/husseym
 
 ```sh
 curl -fsSL https://github.com/husseymarcos/orlok/releases/latest/download/orlok-linux-x86_64.tar.gz | tar -xz orlok   # or orlok-linux-arm64, orlok-macos-arm64
-```
-
-### Wire it into your agent
-
-Copy [skills/orlok/SKILL.md](skills/orlok/SKILL.md) into your agent's skills directory, or add this to your `AGENTS.md` / `CLAUDE.md`:
-
-```markdown
-- Use `orlok` to inspect and verify web pages (`orlok open URL`, `orlok see --interactive`,
-  `orlok click e5`, `orlok see --changes`, `orlok console error`, `orlok network`, `orlok close`).
-- Run `orlok <cmd> --help` for flags and `orlok doctor` if Chrome fails to start.
 ```
 
 To build it yourself, install [Blood](https://blood-lang.org) 0.0.19+:
