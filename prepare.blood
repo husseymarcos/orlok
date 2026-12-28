@@ -351,7 +351,7 @@ fn handle_dialog(ask: Ask, dir: str) needs { World } fails { Fail } {
     if ask.words.len() < 2 { fail Fail { msg: "usage: orlok dialog accept|dismiss|prompt TEXT|reset" } }
     let sub = ask.words[1].clone()
     if sub == "reset" {
-        let _ = try std.sys.Fs.remove("$dir/dialog.json")
+        clear_dialog(dir)
         say("dialog reset (dismiss)")
         return
     }
@@ -365,12 +365,38 @@ fn handle_dialog(ask: Ask, dir: str) needs { World } fails { Fail } {
     } else {
         fail Fail { msg: "usage: orlok dialog accept|dismiss|prompt TEXT|reset" }
     }
-    save_str_map("$dir/dialog.json", map)?
+    save_dialog_map(dir, map)?
     say("dialog $sub")
 }
 
+fn emulate_path(dir: str) -> str { "$dir/emulate.json" }
+
+fn has_emulation(dir: str) -> bool needs { std.sys.Fs } { there(emulate_path(dir)) }
+
+fn load_emulation_map(dir: str) -> Map<str, str> needs { std.sys.Fs } { load_str_map(emulate_path(dir)) }
+
+fn save_emulation_map(dir: str, map: Map<str, str>) needs { std.sys.Fs } fails { Fail } { save_str_map(emulate_path(dir), map)? }
+
+fn clear_emulation(dir: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(emulate_path(dir)) }
+
+fn headers_path(dir: str) -> str { "$dir/headers.json" }
+
+fn load_headers_map(dir: str) -> Map<str, str> needs { std.sys.Fs } { load_str_map(headers_path(dir)) }
+
+fn save_headers_map(dir: str, map: Map<str, str>) needs { std.sys.Fs } fails { Fail } { save_str_map(headers_path(dir), map)? }
+
+fn clear_headers(dir: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(headers_path(dir)) }
+
+fn dialog_path(dir: str) -> str { "$dir/dialog.json" }
+
+fn load_dialog_map(dir: str) -> Map<str, str> needs { std.sys.Fs } { load_str_map(dialog_path(dir)) }
+
+fn save_dialog_map(dir: str, map: Map<str, str>) needs { std.sys.Fs } fails { Fail } { save_str_map(dialog_path(dir), map)? }
+
+fn clear_dialog(dir: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(dialog_path(dir)) }
+
 fn load_dialog_policy(mut c: Chrome, dir: str) needs { std.sys.Fs } {
-    let map = load_str_map("$dir/dialog.json")
+    let map = load_dialog_map(dir)
     let m = map.get("mode") ?? ""
     if !m.is_empty() { c.state.dialog.dialog_mode = move m }
     let t = map.get("text") ?? ""

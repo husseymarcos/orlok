@@ -25,26 +25,8 @@ fn read_after(path: str, from: u64) -> str needs { std.sys.Fs } {
     }
 }
 
-fn flush_pending(mut c: Chrome, dir: str) needs { World } {
-    let _ = try drain_chrome(mut c)
-    if !c.state.console.logs.is_empty() {
-        flush_logs(dir, c.state.console.logs)
-        c.state.console.logs = []
-    }
-    if !c.state.net.net_log.is_empty() {
-        flush_net_log(dir, c.state.net.net_log)
-        c.state.net.net_log = []
-    }
-}
-
 fn trace_on(dir: str) -> bool needs { std.sys.Fs } {
     there("$dir/trace.json")
-}
-
-fn abspath(file: str) -> str needs { std.sys.Fs } {
-    if file.starts_with("/") { return file.clone() }
-    let cwd = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => return file.clone() }
-    "$cwd/$file"
 }
 
 fn shot_jpeg(mut c: Chrome) -> Vec<u8> needs { World } fails { Fail } {
@@ -57,7 +39,7 @@ fn record_step(mut c: Chrome, dir: str, cmd: str, ok: bool, why: str) needs { Wo
     let started = std.num.parse_u64(meta.get("start_ms") ?? "0") ?? now_ms()
     let con_from = std.num.parse_u64(meta.get("con_off") ?? "0") ?? 0
     let net_from = std.num.parse_u64(meta.get("net_off") ?? "0") ?? 0
-    flush_pending(mut c, dir)
+    let _ = try flush_session(mut c, dir, false, false)
     let console = read_after("$dir/console.log", con_from)
     let network = read_after("$dir/network.log", net_from)
     let url = try { c.eval_top("location.href")?.as_str() ?? "" } catch { Fail { .. } => "" }
@@ -82,8 +64,8 @@ fn handle_trace(mut c: Chrome, ask: Ask, dir: str) needs { World } fails { Fail 
         if trace_on(dir) { fail Fail { msg: "trace is already recording; stop it first with: orlok trace stop FILE.html" } }
         let file = if ask.words.len() == 3 { ask.words[2].clone() } else { "" }
         if !file.is_empty() && !(file.ends_with(".html") || file.ends_with(".htm")) { fail Fail { msg: "$file should end in .html" } }
-        if !file.is_empty() && !c.warm { file = abspath(file) }
-        flush_pending(mut c, dir)
+        if !file.is_empty() && !c.warm { file = abs_path(file) }
+        let _ = try flush_session(mut c, dir, false, false)
         let _ = try std.sys.Fs.remove("$dir/trace-steps.jsonl")
         let meta: Map<str, str> = Map.new<str, str>()
         let _ = meta.insert("start_ms", "${now_ms()}")
@@ -273,10 +255,7 @@ fn frame_delay(frames: Vec<VideoFrame>, i: u64) -> u64 {
 }
 
 fn find_ffmpeg() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
-    let path = std.sys.Env.var("PATH") ?? ""
-    for d in path.split(":") {
-        if !d.is_empty() && there("$d/ffmpeg") { return .Some("$d/ffmpeg") }
-    }
+    if find_in_path("ffmpeg") is .Some(p) { return .Some(move p) }
     let h = std.sys.home_dir() ?? ""
     for cache in ["$h/.cache/ms-playwright", "$h/Library/Caches/ms-playwright"] {
         let found = try { std.sys.Fs.list(cache)? } catch { std.sys.IoError { .. } => [] }
@@ -355,7 +334,7 @@ fn handle_video(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fai
         if !load_str_map("$dir/video.json").is_empty() { fail Fail { msg: "video is already recording; stop it first with: orlok video stop FILE.webm" } }
         let file = if ask.words.len() == 3 { ask.words[2].clone() } else { "" }
         if !file.is_empty() && !(file.ends_with(".webm") || file.ends_with(".png")) { fail Fail { msg: "$file should end in .webm or .png" } }
-        let file = if file.is_empty() || c.warm { file } else { abspath(file) }
+        let file = if file.is_empty() || c.warm { file } else { abs_path(file) }
         clear_video(dir)
         try { std.sys.Fs.make_dir_all("$dir/video-frames")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not make $dir/video-frames" } }
         let _ = write_fast("$dir/video-times.jsonl", "")
@@ -412,64 +391,6 @@ fn handle_video(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fai
         return
     }
     fail Fail { msg: "usage: orlok video start [FILE.webm|FILE.png]|stop FILE.webm|FILE.png" }
-}
-
-fn batch_space(b: u8) -> bool { b == 32u8 || b == 9u8 || b == 13u8 }
-fn batch_quote(b: u8) -> bool { b == 34u8 || b == 39u8 }
-
-struct BatchCodec {}
-
-fn BatchCodec.needs_quotes(s: str) -> bool {
-    if s.starts_with("#") { return true }
-    let b: [u8] = s
-    for i in 0..b.len() {
-        let c = b[i]
-        if batch_space(c) || batch_quote(c) || c == 92u8 { return true }
-    }
-    false
-}
-
-fn BatchCodec.encode(s: str) -> str {
-    if s.is_empty() { return "\"\"" }
-    let flat = s.replace("\n", " ")
-    if !BatchCodec.needs_quotes(flat) { return move flat }
-    "\"${flat.replace("\\", "\\\\").replace("\"", "\\\"")}\""
-}
-
-fn BatchCodec.decode(line: str) -> Vec<str> {
-    let out: Vec<str> = []
-    let b: [u8] = line
-    let i = 0u64
-    let n = b.len()
-    while i < n {
-        while i < n && batch_space(b[i]) { i = i + 1 }
-        if i >= n || b[i] == 35u8 { break }
-        let tok = std.bytes.Bytes.new()
-        let quote_ch = 0u8
-        while i < n {
-            let ch = b[i]
-            if quote_ch != 0u8 {
-                if ch == quote_ch {
-                    quote_ch = 0u8
-                } else if ch == 92u8 && quote_ch == 34u8 && i + 1 < n {
-                    i = i + 1
-                    tok.push_byte(b[i])
-                } else {
-                    tok.push_byte(ch)
-                }
-            } else if batch_quote(ch) {
-                quote_ch = ch
-            } else if batch_space(ch) {
-                break
-            } else {
-                tok.push_byte(ch)
-            }
-            i = i + 1
-        }
-        let s = try { std.text.from_utf8_slice(tok.view_of())? } catch { std.Malformed { .. } => "" }
-        out.push(move s)
-    }
-    move out
 }
 
 fn rec_tail(nth: u64) -> str {

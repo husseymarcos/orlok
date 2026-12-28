@@ -204,14 +204,7 @@ fn bytes_str(mut out: std.bytes.Bytes) -> str {
 
 fn json_str_array(items: Vec<str>) -> str {
     let out = std.bytes.Bytes.with_capacity(2 + items.len() * 8)
-    out.push_byte(91u8)
-    let first = true
-    for it in items {
-        if !first { out.push_byte(44u8) }
-        first = false
-        push_q(mut out, it)
-    }
-    out.push_byte(93u8)
+    push_str_array_json(mut out, items)
     bytes_str(mut out)
 }
 
@@ -880,7 +873,9 @@ fn b64_decoded_len(s: str) -> u64 {
 }
 
 fn har_into(mut out: std.bytes.Bytes, entries: Vec<NetEntry>) {
-    out.push_str("{\"log\":{\"version\":\"1.2\",\"creator\":{\"name\":\"orlok\",\"version\":\"0.2.0\"},\"pages\":[{\"id\":\"page_1\",\"startedDateTime\":")
+    out.push_str("{\"log\":{\"version\":\"1.2\",\"creator\":{\"name\":\"orlok\",\"version\":")
+    push_q(mut out, VERSION)
+    out.push_str("},\"pages\":[{\"id\":\"page_1\",\"startedDateTime\":")
     let started = if entries.is_empty() { iso_from_epoch(0.0) } else { iso_from_epoch(entries[0].started_wall) }
     push_q(mut out, started)
     out.push_str(",\"title\":\"\",\"pageTimings\":{}}],\"entries\":[")

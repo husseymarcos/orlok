@@ -20,11 +20,8 @@ fn find_browser() -> str needs { std.sys.Fs, std.sys.Env } fails { Fail } {
             if there(own) { return move own }
         }
     }
-    let path = std.sys.Env.var("PATH") ?? ""
     for name in ["chrome-headless-shell", "google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "google-chrome-beta", "google-chrome-unstable", "brave-browser", "microsoft-edge"] {
-        for dir in path.split(":") {
-            if !dir.is_empty() && there("$dir/$name") { return "$dir/$name" }
-        }
+        if find_in_path(name) is .Some(p) { return move p }
     }
     for cache in ["$h/.cache/ms-playwright", "$h/Library/Caches/ms-playwright"] {
         let found = try { std.sys.Fs.list(cache)? } catch { std.sys.IoError { .. } => [] }
@@ -246,10 +243,10 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
         return 0u8
     }
     if d is .Some(info) && had is .Some(tab) {
-        if there("$dir/emulate.json") { stop_daemon(dir) }
+        if has_emulation(dir) { stop_daemon(dir) }
         if (try Chrome.dial(info.port, "/devtools/page/${tab.id}")) is .Ok(c) {
             let did = try on_tab(move c, ask, tab.size, dir)
-            if there("$dir/emulate.json") { stop_daemon(dir) }
+            if has_emulation(dir) { stop_daemon(dir) }
             if !there("$dir/orlok.sock") {
                 let now = open_tab(dir)
                 if now is .Some(next) { hand_over(dir, info.port, next.id.clone(), next.size.clone()) }
@@ -299,7 +296,7 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
     }
     keep_options(ask, dir, started)?
     let arg = ask.words[1].clone()
-    if !ask.device.is_empty() || there("$dir/emulate.json") {
+    if !ask.device.is_empty() || has_emulation(dir) {
         let dim = new_tab(mut c, if ask.device.is_empty() { ask.size.clone() } else { "" }, had, dir)?
         wait_started(mut c)?
         let .Some(info) = door(dir) else { fail Fail { msg: NOTHING_OPEN } }
@@ -506,16 +503,16 @@ fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails {
     if cmd == "open" {
         keep_options(ask, dir, false)?
         prep_active(mut c, dir, ask.header)?
-        let _ = try std.sys.Fs.remove("$dir/frame")
+        set_saved_frame(dir, "top")?
         if !ask.device.is_empty() { use_device(mut c, dir, ask.device, ask.size)? } else if !ask.size.is_empty() { resize(mut c, dir, ask.size)? }
         navigate(mut c, arg, false)?
     } else if cmd == "back" {
         prep_active(mut c, dir, ask.header)?
-        let _ = try std.sys.Fs.remove("$dir/frame")
+        set_saved_frame(dir, "top")?
         history_step(mut c, -1i64)?
     } else if cmd == "forward" {
         prep_active(mut c, dir, ask.header)?
-        let _ = try std.sys.Fs.remove("$dir/frame")
+        set_saved_frame(dir, "top")?
         history_step(mut c, 1i64)?
     } else if cmd == "reload" {
         prep_active(mut c, dir, ask.header)?
@@ -614,7 +611,7 @@ fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails {
         prep_active(mut c, dir, ask.header)?
         handle_expect(mut c, ask, dim)?
     } else if cmd == "see" {
-        if !c.warm && there("$dir/emulate.json") { apply_emulation(mut c, dir)? }
+        if !c.warm && has_emulation(dir) { apply_emulation(mut c, dir)? }
         let code = js_look(c, ask.find, ask.interactive, ask.changes)
         let out = c.eval(code)?.as_str() ?? ""
         say(out)
@@ -627,16 +624,16 @@ fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails {
     } else if cmd == "html" {
         read_dom(mut c, arg, true)?
     } else if cmd == "pdf" {
-        if !c.warm && there("$dir/emulate.json") { apply_emulation(mut c, dir)? }
+        if !c.warm && has_emulation(dir) { apply_emulation(mut c, dir)? }
         save_pdf(mut c, arg)?
     } else if cmd == "eval" {
-        if !c.warm && there("$dir/emulate.json") { apply_emulation(mut c, dir)? }
+        if !c.warm && has_emulation(dir) { apply_emulation(mut c, dir)? }
         let v = c.eval(arg)?
         say(v.as_str() ?? v.encode())
     } else if cmd == "locator" {
         handle_locator(mut c, ask)?
     } else {
-        if !c.warm && there("$dir/emulate.json") { apply_emulation(mut c, dir)? }
+        if !c.warm && has_emulation(dir) { apply_emulation(mut c, dir)? }
         shot = move arg
     }
     if ask.follow {

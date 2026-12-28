@@ -70,7 +70,7 @@ fn follow_opened(mut c: Chrome, dim: str, dir: str, paint: bool) needs { World }
     let had = open_tab(dir)
     let size = if had is .Some(tab) { tab.size.clone() } else { dim.clone() }
     save_tab(dir, id, size)?
-    let emulated = there("$dir/emulate.json")
+    let emulated = has_emulation(dir)
     if emulated { resize(mut c, dir, size)? }
     prep_active(mut c, dir, "")?
     if !emulated { resize(mut c, dir, size)? }
@@ -188,3 +188,56 @@ fn set_saved_frame(dir: str, sel: str) needs { std.sys.Fs } fails { Fail } {
     }
     try { std.sys.write_text("$dir/frame", sel)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write in $dir" } }
 }
+
+struct OpenTab {
+    id: str,
+    size: str,
+}
+
+fn open_tab(dir: str) -> Option<OpenTab> needs { std.sys.Fs } {
+    let raw = try { std.sys.Fs.read_text("$dir/tab")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    let had = raw.split(" ")
+    if had.len() != 2 { return .None }
+    .Some(OpenTab { id: had[0].clone(), size: had[1].clone() })
+}
+
+fn windowed(mut c: Chrome) -> bool needs { Wire } fails { Fail } {
+    if c.state.windowed is .Some(yes) { return yes }
+    let yes = !text_of(c.call("Browser.getVersion", "{}")?, "product").starts_with("HeadlessChrome")
+    c.state.windowed = .Some(yes)
+    yes
+}
+
+fn fit(mut c: Chrome, id: str, w: u64, h: u64) needs { Wire } fails { Fail } {
+    let win = num_of(c.call("Browser.getWindowForTarget", "{\"targetId\":${quote(id)}}")?, "windowId").to_u64()
+    if windowed(mut c)? {
+        let _ = c.call("Browser.setContentsSize", "{\"windowId\":$win,\"width\":$w,\"height\":$h}")?
+    } else {
+        let _ = c.call("Browser.setWindowBounds", "{\"windowId\":$win,\"bounds\":{\"width\":$w,\"height\":$h}}")?
+    }
+}
+
+fn create_tab(mut c: Chrome, w: u64, h: u64) -> str needs { Wire } fails { Fail } {
+    let own = !windowed(mut c)?
+    let size = if own { ",\"width\":$w,\"height\":$h" } else { "" }
+    let id = text_of(c.call("Target.createTarget", "{${in_context(c)}\"url\":\"about:blank\"$size}")?, "targetId")
+    if !own { fit(mut c, id, w, h)? }
+    move id
+}
+
+fn to_front(mut c: Chrome) needs { Wire } fails { Fail } {
+    if windowed(mut c)? { let _ = c.call("Page.bringToFront", "{}")? }
+}
+
+fn resize(mut c: Chrome, dir: str, size: str) needs { World } fails { Fail } {
+    let .Some((w, h)) = parse_size(size) else { fail Fail { msg: "$size is not a size; try 390x844" } }
+    let .Some(tab) = open_tab(dir) else { fail Fail { msg: NOTHING_OPEN } }
+    fit(mut c, tab.id, w, h)?
+    save_size(dir, tab.id, size)?
+    apply_screen(mut c, dir, load_emulation_map(dir))?
+}
+
+fn save_size(dir: str, id: str, size: str) needs { std.sys.Fs } fails { Fail } {
+    try { std.sys.write_text("$dir/tab", "$id $size")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write in $dir" } }
+}
+

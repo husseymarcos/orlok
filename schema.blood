@@ -4,6 +4,9 @@ namespace orlok
 @derive(Copy, Eq)
 enum PathRule { NoPath, FirstArgFile, ExpectShotFile, SecondArgFile, ScriptFile, StopFile, NetworkFile, UploadCsv }
 
+@derive(Copy, Eq)
+enum PrepKind { None, EmulateOnly, Full, FullPlain }
+
 struct CmdSpec {
     name: str = "",
     min_words: u64 = 0,
@@ -12,6 +15,7 @@ struct CmdSpec {
     uses_held: bool = false,
     daemon_ok: bool = false,
     path_rule: PathRule = PathRule.NoPath,
+    prep: PrepKind = PrepKind.None,
 }
 
 fn cmd_spec(name: str) -> Option<CmdSpec> {
@@ -81,6 +85,13 @@ fn cmd_spec(name: str) -> Option<CmdSpec> {
     if name == "click" || name == "dblclick" || name == "rightclick" || name == "hover" || name == "drag" || name == "drop" || name == "check" || name == "uncheck" || name == "type" || name == "press" || name == "keydown" || name == "keyup" || name == "mousemove" || name == "mousedown" || name == "mouseup" || name == "mousewheel" {
         s.uses_held = true
     }
+    if name == "open" || name == "back" || name == "forward" || name == "reload" || name == "click" || name == "dblclick" || name == "rightclick" || name == "hover" || name == "drag" || name == "drop" || name == "check" || name == "uncheck" || name == "type" || name == "select" || name == "upload" || name == "press" || name == "keydown" || name == "keyup" || name == "mousemove" || name == "mousedown" || name == "mouseup" || name == "mousewheel" || name == "wait" || name == "expect" || name == "record" {
+        s.prep = PrepKind.Full
+    } else if name == "resize" {
+        s.prep = PrepKind.FullPlain
+    } else if name == "see" || name == "pdf" || name == "eval" || name == "shot" {
+        s.prep = PrepKind.EmulateOnly
+    }
     s.daemon_ok = !(name == "close" || name == "downloads" || name == "tabs" || name == "tab" || name == "batch" || name == "record" || name == "test")
     if name == "shot" || name == "pdf" {
         s.path_rule = PathRule.FirstArgFile
@@ -129,6 +140,13 @@ fn cmd_daemon_ok(cmd: str) -> bool {
     match cmd_spec(cmd) {
         .Some(s) => s.daemon_ok,
         .None => false,
+    }
+}
+
+fn cmd_prep(cmd: str) -> PrepKind {
+    match cmd_spec(cmd) {
+        .Some(s) => s.prep,
+        .None => PrepKind.None,
     }
 }
 
@@ -192,7 +210,13 @@ fn path_flag(a: str) -> bool {
     a == "--shot" || a == "--diff" || a == "--path"
 }
 
-fn has_relative_path(args: Vec<str>) -> bool {
+struct PathHit {
+    at: u64,
+    csv: bool = false,
+}
+
+fn path_hits(args: Vec<str>) -> Vec<PathHit> {
+    let out: Vec<PathHit> = []
     let i = 0u64
     let after_dd = false
     while i < args.len() {
@@ -203,58 +227,7 @@ fn has_relative_path(args: Vec<str>) -> bool {
             continue
         }
         if !after_dd && a.starts_with("--") && takes_value(a) {
-            if i + 1 < args.len() && path_flag(a) && !args[i + 1].starts_with("/") { return true }
-            i = i + 2
-            continue
-        }
-        i = i + 1
-    }
-    let w = walk_argv(args)
-    if w.words.is_empty() { return false }
-    let spec = cmd_spec(w.words[0].clone()) ?? CmdSpec {}
-    let words = w.words
-    if spec.path_rule == PathRule.FirstArgFile {
-        return words.len() >= 2 && !words[1].starts_with("/")
-    }
-    if spec.path_rule == PathRule.ExpectShotFile {
-        return words.len() >= 3 && words[1] == "shot" && !words[2].starts_with("/")
-    }
-    if spec.path_rule == PathRule.SecondArgFile {
-        return words.len() >= 3 && !words[2].starts_with("/")
-    }
-    if spec.path_rule == PathRule.ScriptFile {
-        return words.len() >= 3 && words[2].ends_with(".js") && !words[2].starts_with("/")
-    }
-    if spec.path_rule == PathRule.StopFile {
-        return words.len() >= 3 && words[1] == "stop" && !words[2].starts_with("/")
-    }
-    if spec.path_rule == PathRule.NetworkFile {
-        return words.len() >= 3 && (words[1] == "save" || words[1] == "replay") && !words[2].starts_with("/")
-    }
-    if spec.path_rule == PathRule.UploadCsv {
-        if words.len() < 3 { return false }
-        for p in upload_paths(words[2].clone()) {
-            if !p.starts_with("/") { return true }
-        }
-    }
-    false
-}
-
-fn absolutize_with_cwd(args: Vec<str>, cwd: str) -> Vec<str> {
-    let out = args.clone()
-    let i = 0u64
-    let after_dd = false
-    while i < out.len() {
-        let a = out[i].clone()
-        if !after_dd && a == "--" {
-            after_dd = true
-            i = i + 1
-            continue
-        }
-        if !after_dd && a.starts_with("--") && takes_value(a) {
-            if i + 1 < out.len() && path_flag(a) && !out[i + 1].starts_with("/") {
-                out[i + 1] = "$cwd/${out[i + 1]}"
-            }
+            if i + 1 < args.len() && path_flag(a) { out.push(PathHit { at: i + 1 }) }
             i = i + 2
             continue
         }
@@ -265,32 +238,113 @@ fn absolutize_with_cwd(args: Vec<str>, cwd: str) -> Vec<str> {
     let spec = cmd_spec(w.words[0].clone()) ?? CmdSpec {}
     let words = w.words
     if spec.path_rule == PathRule.FirstArgFile && words.len() >= 2 {
-        let idx = w.word_at[1]
-        if !out[idx].starts_with("/") { out[idx] = "$cwd/${out[idx]}" }
+        out.push(PathHit { at: w.word_at[1] })
     } else if spec.path_rule == PathRule.ExpectShotFile && words.len() >= 3 && words[1] == "shot" {
-        let idx = w.word_at[2]
-        if !out[idx].starts_with("/") { out[idx] = "$cwd/${out[idx]}" }
+        out.push(PathHit { at: w.word_at[2] })
     } else if spec.path_rule == PathRule.SecondArgFile && words.len() >= 3 {
-        let idx = w.word_at[2]
-        if !out[idx].starts_with("/") { out[idx] = "$cwd/${out[idx]}" }
+        out.push(PathHit { at: w.word_at[2] })
     } else if spec.path_rule == PathRule.ScriptFile && words.len() >= 3 && words[2].ends_with(".js") {
-        let idx = w.word_at[2]
-        if !out[idx].starts_with("/") { out[idx] = "$cwd/${out[idx]}" }
+        out.push(PathHit { at: w.word_at[2] })
     } else if spec.path_rule == PathRule.StopFile && words.len() >= 3 && words[1] == "stop" {
-        let idx = w.word_at[2]
-        if !out[idx].starts_with("/") { out[idx] = "$cwd/${out[idx]}" }
+        out.push(PathHit { at: w.word_at[2] })
     } else if spec.path_rule == PathRule.NetworkFile && words.len() >= 3 && (words[1] == "save" || words[1] == "replay") {
-        let idx = w.word_at[2]
-        if !out[idx].starts_with("/") { out[idx] = "$cwd/${out[idx]}" }
+        out.push(PathHit { at: w.word_at[2] })
     } else if spec.path_rule == PathRule.UploadCsv && words.len() >= 3 {
-        let idx = w.word_at[2]
-        let joined = ""
-        for p in upload_paths(words[2].clone()) {
-            let abs = if p.starts_with("/") { p.clone() } else { "$cwd/$p" }
-            if !joined.is_empty() { joined = "$joined," }
-            joined = "$joined$abs"
-        }
-        out[idx] = move joined
+        out.push(PathHit { at: w.word_at[2], csv: true })
     }
     move out
 }
+
+fn hit_is_relative(value: str, csv: bool) -> bool {
+    if csv {
+        for p in upload_paths(value.clone()) {
+            if !p.starts_with("/") { return true }
+        }
+        return false
+    }
+    !value.starts_with("/")
+}
+
+fn has_relative_path(args: Vec<str>) -> bool {
+    for hit in path_hits(args.clone()) {
+        if hit_is_relative(args[hit.at].clone(), hit.csv) { return true }
+    }
+    false
+}
+
+fn absolutize_with_cwd(args: Vec<str>, cwd: str) -> Vec<str> {
+    let out = args.clone()
+    for hit in path_hits(args) {
+        if hit.csv {
+            let joined = ""
+            for p in upload_paths(out[hit.at].clone()) {
+                let abs = if p.starts_with("/") { p.clone() } else { "$cwd/$p" }
+                if !joined.is_empty() { joined = "$joined," }
+                joined = "$joined$abs"
+            }
+            out[hit.at] = move joined
+        } else if !out[hit.at].starts_with("/") {
+            out[hit.at] = "$cwd/${out[hit.at]}"
+        }
+    }
+    move out
+}
+
+fn batch_space(b: u8) -> bool { b == 32u8 || b == 9u8 || b == 13u8 }
+fn batch_quote(b: u8) -> bool { b == 34u8 || b == 39u8 }
+
+struct BatchCodec {}
+
+fn BatchCodec.needs_quotes(s: str) -> bool {
+    if s.starts_with("#") { return true }
+    let b: [u8] = s
+    for i in 0..b.len() {
+        let c = b[i]
+        if batch_space(c) || batch_quote(c) || c == 92u8 { return true }
+    }
+    false
+}
+
+fn BatchCodec.encode(s: str) -> str {
+    if s.is_empty() { return "\"\"" }
+    let flat = s.replace("\n", " ")
+    if !BatchCodec.needs_quotes(flat) { return move flat }
+    "\"${flat.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+}
+
+fn BatchCodec.decode(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = line
+    let i = 0u64
+    let n = b.len()
+    while i < n {
+        while i < n && batch_space(b[i]) { i = i + 1 }
+        if i >= n || b[i] == 35u8 { break }
+        let tok = std.bytes.Bytes.new()
+        let quote_ch = 0u8
+        while i < n {
+            let ch = b[i]
+            if quote_ch != 0u8 {
+                if ch == quote_ch {
+                    quote_ch = 0u8
+                } else if ch == 92u8 && quote_ch == 34u8 && i + 1 < n {
+                    i = i + 1
+                    tok.push_byte(b[i])
+                } else {
+                    tok.push_byte(ch)
+                }
+            } else if batch_quote(ch) {
+                quote_ch = ch
+            } else if batch_space(ch) {
+                break
+            } else {
+                tok.push_byte(ch)
+            }
+            i = i + 1
+        }
+        let s = try { std.text.from_utf8_slice(tok.view_of())? } catch { std.Malformed { .. } => "" }
+        out.push(move s)
+    }
+    move out
+}
+
