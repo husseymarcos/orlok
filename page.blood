@@ -631,7 +631,7 @@ fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails {
     } else if cmd == "see" {
         let code = js_look(c, ask.find, ask.interactive, ask.changes)
         let out = c.eval(code)?.as_str() ?? ""
-        say(out.clone())
+        say(out)
         OutputSink.payload(see_payload(out))
     } else if cmd == "url" {
         say(c.eval("location.href")?.as_str() ?? "")

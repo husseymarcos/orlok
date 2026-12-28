@@ -257,7 +257,7 @@ fn path_hits(args: Vec<str>) -> Vec<PathHit> {
 
 fn hit_is_relative(value: str, csv: bool) -> bool {
     if csv {
-        for p in upload_paths(value.clone()) {
+        for p in upload_paths(value) {
             if !p.starts_with("/") { return true }
         }
         return false
@@ -266,7 +266,7 @@ fn hit_is_relative(value: str, csv: bool) -> bool {
 }
 
 fn has_relative_path(args: Vec<str>) -> bool {
-    for hit in path_hits(args.clone()) {
+    for hit in path_hits(args) {
         if hit_is_relative(args[hit.at].clone(), hit.csv) { return true }
     }
     false

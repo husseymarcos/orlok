@@ -268,9 +268,9 @@ fn main_json(raw: Vec<str>) -> u8 needs { World } {
     let command = first_word(raw)
     if command.is_empty() && help_requested(raw) { command = "help" }
     let shown: view str = if out_text.ends_with("\n") { out_text[0..out_text.len() - 1] } else { out_text }
-    let structured_error = find_error_payload(payloads.clone())
+    let structured_error = find_error_payload(payloads)
     let (message, notes) = if structured_error is .Some(ep) {
-        (ep.message.clone(), ep.notes.clone())
+        (ep.message, ep.notes)
     } else if code == 0 {
         ("", if err_text.is_empty() { [] } else { err_text.lines() })
     } else if failure.is_empty() {
@@ -278,7 +278,7 @@ fn main_json(raw: Vec<str>) -> u8 needs { World } {
     } else {
         (failure, err_text.lines())
     }
-    let result_payload = find_result_payload(payloads, command.clone())
+    let result_payload = find_result_payload(payloads, command)
     say(envelope(code == 0, command, code, shown, message, notes, result_payload))
     code.to_u8()
 }

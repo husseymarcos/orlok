@@ -420,7 +420,7 @@ fn handle_console(ask: Ask, dir: str) needs { World } fails { Fail } {
     let level = if ask.words.len() == 2 { ask.words[1].clone() } else { "" }
     if !level.is_empty() && level != "error" && level != "warning" { fail Fail { msg: "console takes error, warning or clear, not $level" } }
     let text = try { std.sys.Fs.read_text("$dir/console.log")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
-    let all = console_entries(text.clone())
+    let all = console_entries(text)
     let shown = if level.is_empty() { move text } else { only_level(text, level) }
     if !shown.is_empty() { say(shown.trim()) } else if level.is_empty() { say("(no console messages)") } else { say("(no console ${level}s)") }
     let entries: Vec<ConsoleOut> = []
