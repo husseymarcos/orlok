@@ -2977,3 +2977,231 @@ test "browser: see handles large SPAs, --interactive, --in, --find past 200, --c
         std.r#test.assert_msg(!all.contains("Filler item 1\n"), "interactive see should skip filler text:\n$all")
     }
 }
+
+test "session mode resolves from the notes in the folder" {
+    assert resolve_mode(false, false) == SessionMode.Own
+    assert resolve_mode(false, true) == SessionMode.Shared
+    assert resolve_mode(true, false) == SessionMode.Attached
+    assert resolve_mode(true, true) == SessionMode.Attached
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        let dir = "${tmp.path()}/s"
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        assert mode_of(dir) == SessionMode.Own
+        let _ = try std.sys.write_text("$dir/shared", "/some/host\nctx1\n")
+        assert mode_of(dir) == SessionMode.Shared
+        let _ = try std.sys.write_text("$dir/attached", "9222\n/devtools/browser/x\n")
+        assert mode_of(dir) == SessionMode.Attached
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+test "internal directories and share host naming" {
+    assert is_internal_dir("chrome")
+    assert is_internal_dir("+dev")
+    assert is_internal_dir("share-old")
+    assert is_internal_dir(".hidden")
+    assert !is_internal_dir("main")
+    assert !is_internal_dir("feat-1")
+    assert share_host_name("dev") == "+dev"
+    assert chrome_install_dir_name() == "chrome"
+}
+
+test "switching tabs clears the frame and what was held, keeps the tab" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        let dir = "${tmp.path()}/s"
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        let _ = try std.sys.write_text("$dir/frame", "css=iframe")
+        let _ = try std.sys.write_text("$dir/held", "1 2 0")
+        let _ = try std.sys.write_text("$dir/tab", "abc\n1280x800")
+        invalidate_tab_switch(dir)
+        assert !there("$dir/frame")
+        assert !there("$dir/held")
+        assert there("$dir/tab")
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+test "leaving a shared session can keep its Chrome host" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new()?
+        let dir = "${tmp.path()}/s1"
+        let host = "${tmp.path()}/+g"
+        let _ = try std.sys.Fs.make_dir_all(dir.clone())
+        let _ = try std.sys.Fs.make_dir_all(host.clone())
+        let _ = try std.sys.write_text("$dir/shared", "$host\nctx1\n")
+        let _ = try leave(dir.clone(), false, false)
+        assert !there(dir.clone())
+        assert there(host.clone())
+        let _ = try std.sys.Fs.make_dir_all(dir.clone())
+        let _ = try std.sys.write_text("$dir/shared", "$host\nctx1\n")
+        let _ = try leave(dir.clone(), false, true)
+        assert !there(dir.clone())
+        assert !there(host.clone())
+        std.r#test.TempDir.close(move tmp)?
+    }
+}
+
+test "the command table carries arity and flags for every command" {
+    for name in cmd_names() {
+        assert cmd_spec(name).is_some()
+        let s = cmd_spec(name) ?? CmdSpec {}
+        assert s.min_words >= 1
+        assert valid_arity(name, s.min_words)
+        if s.max_words > 0 { assert !valid_arity(name, s.max_words + 1) }
+        assert !valid_arity(name, 0)
+    }
+    let click = cmd_spec("click") ?? CmdSpec {}
+    assert click.takes_text && click.uses_held && click.daemon_ok
+    assert (cmd_spec("shot") ?? CmdSpec {}).path_rule == PathRule.FirstArgFile
+    assert (cmd_spec("upload") ?? CmdSpec {}).path_rule == PathRule.UploadCsv
+    assert (cmd_spec("network") ?? CmdSpec {}).path_rule == PathRule.NetworkFile
+    assert !cmd_daemon_ok("close") && !cmd_daemon_ok("batch") && !cmd_daemon_ok("test") && !cmd_daemon_ok("tabs")
+    assert cmd_daemon_ok("open") && cmd_daemon_ok("click") && !cmd_daemon_ok("nosuchcmd")
+    assert cmd_takes_text("wait") && !cmd_takes_text("see") && !cmd_takes_text("nosuchcmd")
+    assert cmd_uses_held("press") && cmd_uses_held("type") && !cmd_uses_held("see")
+    assert valid_arity("wait", 1) && valid_arity("wait", 2) && !valid_arity("wait", 3)
+    assert valid_arity("storage", 4) && !valid_arity("storage", 5)
+    assert valid_arity("cookies", 5) && !valid_arity("cookies", 6)
+}
+
+test "argv walking finds words and their positions" {
+    let w = walk_argv(["--name", "x", "click", "Go", "--", "--json"])
+    assert w.words == ["click", "Go", "--json"]
+    assert w.word_at == [2u64, 3, 5]
+    let scoped = walk_argv(["--in", "Order summary", "click", "Pay", "--json"])
+    assert scoped.words == ["click", "Pay"]
+    assert first_word(["--name", "probe", "url"]) == "url"
+    assert first_word(["--json"]) == ""
+}
+
+test "relative paths are detected and absolutized from the one walker" {
+    assert has_relative_path(["shot", "a.png"])
+    assert !has_relative_path(["shot", "/tmp/a.png"])
+    assert has_relative_path(["click", "Go", "--shot", "s.png"])
+    assert has_relative_path(["upload", "Photo", "a.png"])
+    assert has_relative_path(["upload", "Photo", "/a.png,b.png"])
+    assert !has_relative_path(["upload", "Photo", "/a.png,/b.png"])
+    assert has_relative_path(["network", "save", "x.har"])
+    assert has_relative_path(["network", "replay", "x.har"])
+    assert !has_relative_path(["network", "5"])
+    assert !has_relative_path(["network", "clear"])
+    assert has_relative_path(["trace", "stop", "x.html"])
+    assert !has_relative_path(["trace", "start"])
+    assert has_relative_path(["video", "stop", "x.webm"])
+    assert has_relative_path(["script", "add", "mine.js"])
+    assert !has_relative_path(["script", "add", "css=div"])
+    assert has_relative_path(["expect", "shot", "base.png"])
+    assert !has_relative_path(["expect", "Pay", "visible"])
+    assert has_relative_path(["state", "save", "s.json"])
+    assert absolutize_with_cwd(["upload", "F", "a.png,/b.png, c.txt"], "/w") == ["upload", "F", "/w/a.png,/b.png,/w/c.txt"]
+    assert absolutize_with_cwd(["network", "5"], "/w") == ["network", "5"]
+    assert absolutize_with_cwd(["network", "save", "x.har"], "/w") == ["network", "save", "/w/x.har"]
+    assert absolutize_with_cwd(["trace", "start"], "/w") == ["trace", "start"]
+    assert absolutize_with_cwd(["click", "Go", "--shot", "s.png"], "/w")[3] == "/w/s.png"
+    assert absolutize_with_cwd(["expect", "shot", "b.png", "--diff", "d.png"], "/w") == ["expect", "shot", "/w/b.png", "--diff", "/w/d.png"]
+    assert upload_paths(" a.png,,/b.png ,") == ["a.png", "/b.png"]
+}
+
+test "tab state tracks navigation and gates replayed console noise" {
+    let s = TabState {}
+    assert s.nav.loaded
+    let _ = noted(mut s, "Page.frameNavigated", event("{\"params\":{\"frame\":{\"url\":\"http://x.test/a\",\"parentId\":\"\",\"type\":\"Document\"}}}")?)
+    assert !s.nav.loaded
+    assert s.sites.contains("http://x.test")
+    let _ = noted(mut s, "Page.loadEventFired", event("{\"params\":{}}")?)
+    assert s.nav.loaded
+    let _ = noted(mut s, "Page.frameNavigated", event("{\"params\":{\"type\":\"BackForwardCacheRestore\",\"frame\":{\"url\":\"http://y.test/b\",\"parentId\":\"\"}}}")?)
+    assert s.nav.loaded
+    let noisy = event("{\"params\":{\"type\":\"error\",\"args\":[{\"value\":\"boom\"}]}}")?
+    let _ = s.apply_event("Runtime.consoleAPICalled", noisy.clone(), 7, 0)
+    assert s.console.logs.is_empty()
+    let _ = s.apply_event("Runtime.consoleAPICalled", noisy, 0, 0)
+    assert s.console.logs.len() == 1 && s.console.logs[0].starts_with("[error] boom")
+    let sites = s.sites.clone()
+    assert sites.len() == 2 && sites.contains("http://y.test")
+}
+
+test "tab state correlates a request from send to finish" {
+    let s = TabState {}
+    sent(mut s, "a", "Fetch")?
+    let _ = noted(mut s, "Network.requestWillBeSent", event("{\"params\":{\"requestId\":\"a\",\"type\":\"Fetch\",\"timestamp\":1.0,\"wallTime\":100.0,\"request\":{\"method\":\"GET\",\"url\":\"http://x.test/a\",\"headers\":{}}}}")?)
+    assert s.net.entries.len() == 1
+    assert s.net.entries[0].method == "GET" && s.net.entries[0].status == 0
+    let _ = noted(mut s, "Network.responseReceived", event("{\"params\":{\"requestId\":\"a\",\"type\":\"Fetch\",\"response\":{\"status\":200,\"url\":\"http://x.test/a\",\"mimeType\":\"text/html\",\"headers\":{}}}}")?)
+    assert s.net.entries[0].status == 200
+    assert s.net.net_log == ["GET 200 http://x.test/a"]
+    let _ = noted(mut s, "Network.loadingFinished", event("{\"params\":{\"requestId\":\"a\",\"timestamp\":2.5,\"encodedDataLength\":123}}")?)
+    assert s.net.entries[0].done
+    assert s.net.entries[0].ended_ts == 2.5
+    assert s.net.entries[0].encoded_len == 123
+    assert s.nav.loading.is_empty()
+}
+
+test "tab state answers dialogs by policy" {
+    let s = TabState {}
+    let acts = s.apply_event("Page.javascriptDialogOpening", event("{\"params\":{\"message\":\"sure?\",\"type\":\"confirm\"}}")?, 0, 0)
+    assert acts.len() == 1
+    assert acts[0].method == "Page.handleJavaScriptDialog"
+    assert acts[0].params.contains("\"accept\":false")
+    assert s.console.notes == ["dismissed a dialog: sure?"]
+    s.dialog.dialog_mode = "accept"
+    s.dialog.dialog_text = "yes"
+    let acts2 = s.apply_event("Page.javascriptDialogOpening", event("{\"params\":{\"message\":\"name?\",\"type\":\"prompt\"}}")?, 0, 0)
+    assert acts2[0].params.contains("\"accept\":true")
+    assert acts2[0].params.contains("\"promptText\":\"yes\"")
+    let acts3 = s.apply_event("Page.javascriptDialogOpening", event("{\"params\":{\"message\":\"\",\"type\":\"beforeunload\"}}")?, 0, 0)
+    assert acts3[0].params.contains("\"accept\":true")
+    assert s.console.notes.len() == 2
+}
+
+test "tab state answers fetch pauses and auth challenges" {
+    let s = TabState {}
+    s.net.routes = [RouteRule { pattern: "*/api*", method: "POST", status: 201, content_type: "application/json", body: "{\"mock\":true}" }]
+    let paused = event("{\"params\":{\"requestId\":\"r1\",\"requestStage\":\"Request\",\"request\":{\"url\":\"http://x.test/api\",\"method\":\"POST\"}}}")?
+    let acts = s.apply_event("Fetch.requestPaused", paused.clone(), 0, 0)
+    assert acts.len() == 1
+    assert acts[0].method == "Fetch.fulfillRequest"
+    assert acts[0].params.contains("\"responseCode\":201")
+    assert acts[0].params.contains("eyJtb2NrIjp0cnVlfQ==")
+    let miss = event("{\"params\":{\"requestId\":\"r2\",\"requestStage\":\"Request\",\"request\":{\"url\":\"http://x.test/other\",\"method\":\"GET\"}}}")?
+    let acts2 = s.apply_event("Fetch.requestPaused", miss, 0, 0)
+    assert acts2[0].method == "Fetch.continueRequest"
+    s.net.routes = [RouteRule { pattern: "*/api*", abort: true }]
+    let acts3 = s.apply_event("Fetch.requestPaused", paused, 0, 0)
+    assert acts3[0].method == "Fetch.failRequest"
+    let _ = s.net.auth.insert("user", "u1")
+    let _ = s.net.auth.insert("pass", "p1")
+    let auth = event("{\"params\":{\"requestId\":\"a1\",\"authChallenge\":{\"source\":\"Server\",\"origin\":\"http://x.test\"}}}")?
+    let reply = s.apply_event("Fetch.authRequired", auth.clone(), 0, 0)
+    assert reply[0].method == "Fetch.continueWithAuth"
+    assert reply[0].params.contains("\"username\":\"u1\"")
+    let again = s.apply_event("Fetch.authRequired", auth, 0, 0)
+    assert again[0].params.contains("\"response\":\"CancelAuth\"")
+}
+
+test "script helpers choose warm kit or cold source in one place" {
+    assert js_warm_for(true, 0)
+    assert !js_warm_for(true, 7)
+    assert !js_warm_for(false, 0)
+    assert js_settle_for(true, 0, true) == "__orlok_kit.settle()"
+    assert js_settle_for(true, 0, false) == "__orlok_kit.settleFast()"
+    assert js_settle_for(false, 0, true) == SETTLED
+    assert js_find_for(true, 0, "Go", false, "", 0, false, "").starts_with("__orlok_kit.find(")
+    assert js_find_for(true, 9, "Go", false, "", 0, false, "").contains("seek(q,typing")
+    assert js_find_for(false, 0, "Go", false, "", 0, false, "").contains("seek(q,typing")
+    assert js_look_for(true, 0, "", false, "", false).starts_with("__orlok_kit.look(")
+    assert js_read_for(true, 0, "", "", false) == "__orlok_kit.read(\"\",\"\",false)"
+    assert js_read_for(false, 0, "", "", true) == "document.documentElement.outerHTML"
+    assert js_read_for(false, 0, "Go", "", false).contains("seek(")
+    assert js_expect_for(true, 0, "Go", "", 0, "visible", "").starts_with("__orlok_kit.expect(")
+    assert js_page_probe_for(true, 0, "url", "x").starts_with("__orlok_kit.page(")
+    assert js_page_probe_for(false, 0, "url", "x").contains("location.href")
+    assert js_wait_for(true, 0, "Go", "").starts_with("__orlok_kit.wait(")
+    assert js_upload_for(true, 0, "F", 0, "").starts_with("__orlok_kit.upload(")
+    assert js_upload_for(false, 0, "F", 0, "").contains("__orlok_up")
+    assert js_locator("Go", 0, "").contains("loc_try")
+    assert js_recorder().contains("__orlok_rec_q")
+    assert js_frame("css=iframe").contains("__orlok_f")
+}
