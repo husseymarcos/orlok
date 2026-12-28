@@ -550,9 +550,6 @@ fn act_body(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails {
         let src = find(mut c, arg, false, "", ask.nth, false)?
         let dst = find(mut c, ask.words[2], false, "", 0, false)?
         drag_between(mut c, src, dst)?
-        let at = c.at(dst)
-        c.state.held.x = at.x
-        c.state.held.y = at.y
         if need_paint { c.settle()? } else { c.settle_fast()? }
         say("dragged ${text_of(src, "name")} -> ${text_of(dst, "name")}")
     } else if cmd == "drop" {
@@ -793,23 +790,6 @@ fn report(mut c: Chrome, did: str, hit: std.json.Value) needs { World } fails { 
     say("$did $name  ($at)")
 }
 
-fn press_at_async(mut c: Chrome, hit: std.json.Value) needs { std.sys.Net, std.sys.Random } fails { Fail } {
-    c.clicks(hit, "left", 1)?
-}
-
-fn fill(mut c: Chrome, field: str, text: str, nth: u64, append: bool, need_paint: bool) needs { World } fails { Fail } {
-    let hit = find(mut c, field, true, text, nth, append)?
-    let how = text_of(hit, "how")
-    if how == "no option" { fail Fail { msg: "\"$field\" has no option \"$text\"" } }
-    if how == "not text" { fail Fail { msg: "\"$field\" doesn't take text; use click" } }
-    if how == "keys" {
-        if text.is_empty() { press_key_async(mut c, "Backspace")? } else { c.act("Input.insertText", "{\"text\":${quote(text)}}")? }
-    }
-    if need_paint { c.settle()? } else { c.settle_fast()? }
-    let name = text_of(hit, "name")
-    say("filled $name")
-}
-
 fn rest(ms: u64) -> u64 needs { std.sys.Clock } {
     std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
     if ms * 2 < 50 { ms * 2 } else { 50 }
@@ -901,8 +881,8 @@ fn grab(mut c: Chrome, jpg: bool, full: bool, scale: Option<u64>, el: str) -> Ve
         let px = num_of(m, "cssLayoutViewport.pageX")
         let py = num_of(m, "cssLayoutViewport.pageY")
         let (x, y, w, h) = if !el.is_empty() {
-            let (hx, hy) = if c.state.frame.context_id > 0 { (num_of(hit, "coords.rect.x") + c.state.frame.frame_x, num_of(hit, "coords.rect.y") + c.state.frame.frame_y) } else if dig(hit, "coords.topRect.x").as_f64() is .Some(_) { (num_of(hit, "coords.topRect.x"), num_of(hit, "coords.topRect.y")) } else { (num_of(hit, "coords.rect.x"), num_of(hit, "coords.rect.y")) }
-            (hx + px, hy + py, num_of(hit, "coords.rect.width"), num_of(hit, "coords.rect.height"))
+            let (hx, hy, hw, hh) = c.at_box(hit)
+            (hx + px, hy + py, hw, hh)
         } else if full {
             (0.0f64, 0.0f64, num_of(m, "cssContentSize.width"), num_of(m, "cssContentSize.height"))
         } else {

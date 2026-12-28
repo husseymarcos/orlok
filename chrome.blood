@@ -671,9 +671,10 @@ fn Chrome.post(mut c: Chrome, method: str, params: str) -> u64 needs { std.sys.N
     id
 }
 
-fn Chrome.act_into(mut c: Chrome, mut out: std.bytes.Bytes, method: str, params: str) needs { std.sys.Random } {
+fn Chrome.act_into(mut c: Chrome, mut out: std.bytes.Bytes, method: str, params: str) -> u64 needs { std.sys.Random } {
     let id = c.post_into(mut out, method, params)
     let _ = c.wire.pending_input.insert(id)
+    id
 }
 
 fn Chrome.send_out(mut c: Chrome, out: std.bytes.Bytes) needs { std.sys.Net } fails { Fail } {
