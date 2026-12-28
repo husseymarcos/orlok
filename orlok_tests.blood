@@ -326,7 +326,6 @@ fn visit_after(bin: str, html: str, steps: Vec<Vec<str>>, code: str) -> (str, u6
     let root = tmp.path()
     let dir = "$root/b"
     let got = try look_at(bin, dir, html, steps, code)
-    // Chrome may still be writing its last files.
     for _ in 0..100 {
         if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
         std.sys.Clock.sleep(std.time.millis(30))
@@ -338,7 +337,6 @@ fn visit_after(bin: str, html: str, steps: Vec<Vec<str>>, code: str) -> (str, u6
 fn look_at(bin: str, dir: str, html: str, steps: Vec<Vec<str>>, code: str) -> (str, u64) needs { World } fails { Fail } {
     let c = start(bin, dir)?
     defer Chrome.hang_up(move c)
-    // A file, because Chrome keeps data: pages from fetching local addresses.
     try { std.sys.write_text("$dir/page.html", html)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
     let began = std.sys.Clock.now()
     let opened = try open(mut c, "$dir/page.html", "", .None, dir)
@@ -887,7 +885,6 @@ fn seen_by(mut c: Chrome, code: str) -> str needs { World } fails { Fail } { c.e
 fn phone_steps(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
     let ask = parse(["open", "$dir/page.html", "--device", "iPhone 15"])?
     act_attached(mut c, ask, "", dir)?
-    // No viewport tag: a phone lays the page out at 980 and zooms out. Clicks still have to land.
     act_attached(mut c, parse(["click", "Far"])?, "", dir)?
     act_attached(mut c, parse(["shot", "$dir/a.png"])?, "", dir)?
     act_attached(mut c, parse(["shot", "$dir/b.jpg", "--full", "--scale", "1"])?, "", dir)?
@@ -916,7 +913,6 @@ test "browser: a device sets density, layout, touch and size, and reset undoes a
 const PREFS: str = "(async()=>[...['(prefers-color-scheme:dark)','(prefers-reduced-motion:reduce)','(forced-colors:active)','(prefers-contrast:more)'].map(q=>+matchMedia(q).matches),navigator.language,(0.5).toLocaleString(),(await navigator.permissions.query({name:'geolocation'})).state,(await navigator.permissions.query({name:'camera'})).state].join(' '))()"
 
 fn pref_steps(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
-    // The computer running this may itself ask for less motion, as GitHub's Macs do.
     let before = seen_by(mut c, PREFS)?
     act_attached(mut c, parse(BatchCodec.decode("emulate reduced-motion no-preference"))?, "", dir)?
     let moving = seen_by(mut c, "''+matchMedia('(prefers-reduced-motion:no-preference)').matches")?
@@ -1164,7 +1160,6 @@ fn failures(bin: str, dir: str) -> (str, str) needs { World } fails { Fail } {
     defer Chrome.hang_up(move c)
     try { std.sys.write_text("$dir/page.html", "<img src=gone.png><script>console.warn('one\\ntwo');fetch('http://127.0.0.1:1/api',{method:'POST',mode:'no-cors'}).catch(()=>{})</script>")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
     let opened = try open(mut c, "$dir/page.html", "", .None, dir)
-    // A second connection gets the old messages again, and must not repeat them.
     let tab = try { std.sys.Fs.read_text("$dir/tab")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
     let again = try attach(mut c, tab.split(" ")[0])
     let said = try c.eval("1")
@@ -1414,7 +1409,6 @@ layer Settings(bin: str, no_sandbox: bool): std.sys.Env {
 
 fn come_or_go(bin: str, no_sandbox: bool, root: str, step: str) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll, std.sys.Process, std.sys.Stdio } {
     let dir = "$root/${step.split(" ")[1]}"
-    // Threads can't be handed these services, so each one makes its own.
     provide { std.sys.Unix.Live, Settings(bin.clone(), no_sandbox) } {
         if step.starts_with("close") { return (try shut(dir, false)).is_ok() }
         match (try join(dir, "$root/+g")) {
@@ -1599,7 +1593,6 @@ test "proxy addresses, lengths of time and options that prepare a page" {
 }
 
 fn sweep(move tmp: std.r#test.TempDir, dir: str) needs { World } fails { std.sys.IoError } {
-    // Chrome writes its last files while quitting, and would bring the folder back (see shut).
     let pid = pid_of(dir)
     let until = std.sys.Clock.now() + PATIENCE
     while running(pid) && std.sys.Clock.now() < until {
@@ -1658,7 +1651,6 @@ fn guarded(door: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
     while more {
         let peer = try { std.sys.Net.accept(door)? } catch { std.sys.IoError { .. } => return }
         let buf = std.bytes.Bytes.new()
-        // Chrome also opens connections it says nothing on.
         for _ in 0..60 {
             if (try { std.sys.Net.readable(peer)? } catch { std.sys.IoError { .. } => 0 }) > 0 {
                 let _ = try std.sys.Net.recv_upto(peer, mut buf, 65536u64)

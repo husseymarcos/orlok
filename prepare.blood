@@ -33,8 +33,6 @@ fn json_of(s: str) -> std.json.Value {
     try { std.json.decode_value_bytes(s, 50)? } catch { std.json.Bad { .. } => std.json.Value.Null }
 }
 
-/// Stat data older than this is safe to trust: a rewrite gets a newer timestamp even on a
-/// filesystem with coarse timestamp ticks. Fresh files are re-read until they settle.
 const CACHE_MARGIN_NS: i64 = 50000000
 
 fn note_name(i: u64) -> str {
@@ -302,7 +300,6 @@ fn handle_auth(mut c: Chrome, ask: Ask, dir: str) needs { World } fails { Fail }
     say("will sign in as ${ask.words[1]}")
 }
 
-/// The login is not put on Chrome's command line, where other users could read it.
 fn split_proxy(s: str) -> Option<Map<str, str>> {
     let cut = s.split("://")
     if cut.len() > 2 { return .None }
@@ -331,7 +328,6 @@ fn plain(s: str) -> str {
     move out
 }
 
-/// Keeps `--insecure` and `--proxy` of an `open` for the pages after it. Only a new Chrome can get another proxy.
 fn keep_options(ask: Ask, dir: str, started: bool) needs { std.sys.Fs } fails { Fail } {
     if ask.insecure { keep_note(dir, "insecure", "1")? }
     if ask.proxy.is_empty() { return }

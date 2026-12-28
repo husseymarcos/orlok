@@ -1,6 +1,5 @@
 namespace orlok
 
-/// Anything that stops a command, already worded for the person reading it.
 pub struct Fail { msg: str }
 
 bundle Wire = { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Poll }
@@ -92,7 +91,6 @@ struct TabState {
     page: str = "",
     context: str = "",
     opened: Vec<OpenedTab> = [],
-    /// Address in the last `Page.windowOpen`; the new tab's own event has none yet.
     window_open_url: str = "",
     drag_data: str = "",
     windowed: Option<bool> = .None,
@@ -130,7 +128,6 @@ linear struct Chrome {
 }
 
 const MS: u64 = 1000000
-/// How long a command waits for an element, a page or Chrome itself.
 pub const PATIENCE: u64 = 10000000000
 const STUCK: u64 = 3000000000
 
@@ -537,7 +534,6 @@ fn track_nav(mut loading: Set<str>, method: str, m: std.json.Value) {
         if kind != "EventSource" && kind != "Ping" { let _ = loading.insert(text_of(m, "params.requestId")) }
         if kind == "Document" { let _ = loading.remove("frame ${text_of(m, "params.frameId")}") }
     } else if method == "Page.frameRequestedNavigation" {
-        // A link was followed: its request comes a moment later, and until then nothing else says so.
         if text_of(m, "params.disposition") == "currentTab" { let _ = loading.insert("frame ${text_of(m, "params.frameId")}") }
     } else if method == "Page.frameStoppedLoading" {
         let _ = loading.remove("frame ${text_of(m, "params.frameId")}")
@@ -546,7 +542,6 @@ fn track_nav(mut loading: Set<str>, method: str, m: std.json.Value) {
     } else if method == "Network.responseReceived" {
         if text_of(m, "params.response.mimeType") == "text/event-stream" { let _ = loading.remove(text_of(m, "params.requestId")) }
     } else if method == "Page.frameNavigated" && text_of(m, "params.frame.parentId").is_empty() {
-        // Requests of the page we left may never report an end. The new page's own request can still be open.
         let page = text_of(m, "params.frame.loaderId")
         let open = loading.contains(page)
         loading = Set.new<str>()
@@ -565,7 +560,6 @@ fn TabState.apply_event(mut s: TabState, method: str, m: std.json.Value, sync_wa
         s.nav.loaded = true
     } else if method == "Page.frameNavigated" {
         s.saw(text_of(m, "params.frame.url"))
-        // Pages restored by going back do not load again.
         if text_of(m, "params.frame.parentId").is_empty() && text_of(m, "params.type") != "BackForwardCacheRestore" { s.nav.loaded = false }
     } else if method == "Network.loadingFinished" {
         let rid = text_of(m, "params.requestId")
@@ -673,7 +667,6 @@ fn TabState.apply_event(mut s: TabState, method: str, m: std.json.Value, sync_wa
         if !s.context.is_empty() && text_of(m, "params.targetInfo.browserContextId") != s.context { return out }
         if text_of(m, "params.targetInfo.type") == "page" { s.saw(text_of(m, "params.targetInfo.url")) }
         if method == "Target.targetInfoChanged" { return out }
-        // Tabs that were already open are replayed before Runtime.enable's response.
         if sync_waiting || s.page.is_empty() { return out }
         if text_of(m, "params.targetInfo.openerId") == s.page {
             s.opened.push(OpenedTab { id: text_of(m, "params.targetInfo.targetId"), asked_url: s.window_open_url.clone() })
@@ -855,8 +848,6 @@ fn Chrome.settle_mode(mut c: Chrome, paint: bool) needs { Wire } fails { Fail } 
                 }
             }
         }
-        // The page can answer the check before it handles a click sent earlier, even when Chrome reports
-        // the click first. So the check is only sent once the click has landed.
         if c.wire.pending_input.len() > 0 {
             c.land()?
             continue

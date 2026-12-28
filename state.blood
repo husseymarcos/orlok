@@ -6,7 +6,6 @@ fn cookies_like(mut c: Chrome, name: str, domain: str) -> Vec<std.json.Value> ne
     let i = 0u64
     while at_index(arr, i) is .Some(ck) {
         i = i + 1
-        // Chrome puts a dot before domains that include their subdomains.
         let host = ".${text_of(ck, "domain")}"
         if (name.is_empty() || text_of(ck, "name") == name) && (domain.is_empty() || host.ends_with(".$domain")) { out.push(move ck) }
     }
@@ -357,7 +356,6 @@ fn apply_emulation(mut c: Chrome, dir: str) needs { World } fails { Fail } {
     let locale = map.get("locale") ?? ""
     if !locale.is_empty() { let _ = c.post("Emulation.setLocaleOverride", "{\"locale\":${quote(locale)}}")? }
     if !ua.is_empty() || !locale.is_empty() {
-        // "es-AR" also asks for plain "es", as browsers do.
         let base = locale.split("-")[0].clone()
         let lang = if locale.is_empty() { "" } else if base == locale { ",\"acceptLanguage\":${quote(locale)}" } else { ",\"acceptLanguage\":${quote("$locale,$base")}" }
         let _ = c.post("Emulation.setUserAgentOverride", "{\"userAgent\":${quote(ua)}$lang}")?
@@ -394,7 +392,6 @@ fn handle_console(ask: Ask, dir: str) needs { World } fails { Fail } {
     if !shown.is_empty() { say(shown.trim()) } else if level.is_empty() { say("(no console messages)") } else { say("(no console ${level}s)") }
 }
 
-/// The messages of one level, with their indented later lines. A failed `console.assert` is an error, as in Chrome.
 fn only_level(text: str, level: str) -> str {
     let out = std.bytes.Bytes.with_capacity(text.len())
     let keep = false

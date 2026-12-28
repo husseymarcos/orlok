@@ -81,7 +81,6 @@ return async(e,until)=>{
  if(!runs.length&&born<since&&flow<since&&!line.some(n=>wrote.get(n)>=since))return;
  let a=mid(e),same=0;
  while(same<2&&performance.now()<until){
-  // The timer is for hidden tabs, which draw nothing. On a busy machine a frame can take over 60 ms.
   await new Promise(r=>{requestAnimationFrame(r);setTimeout(r,300)});
   const b=mid(e);same=Math.abs(a[0]-b[0])+Math.abs(a[1]-b[1])<.1&&!runs.some(r=>r.pending)?same+1:0;a=b}
 }})();
@@ -242,7 +241,6 @@ const rec_click=ev=>{
  const e=rec_tgt(ev);if(!e||!e.tagName)return;
  if(performance.now()<rec_suppress){rec_suppress=0;return}
  if(e.matches("input[type=checkbox],input[type=radio],input[type=file],select"))return;
- // A label sends its own click to its field right after; recording both would press twice.
  const lab=e.closest?e.closest("label"):null;if(lab&&lab.control)return;
  const r=rec_loc(e,"press");
  if(ev.button===2){rec_push({k:"rightclick",loc:r.loc,nth:r.nth,_el:e});return}

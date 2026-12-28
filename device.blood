@@ -1,7 +1,6 @@
 namespace orlok
 
 const IPHONE_UA: str = "Mozilla/5.0 (iPhone; CPU iPhone OS 18_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Mobile/15E148 Safari/604.1"
-/// Safari on an iPad says it is a Mac, and Chrome on Android hides the model.
 const IPAD_UA: str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15"
 const ANDROID_UA: str = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Mobile Safari/537.36"
 
@@ -68,8 +67,6 @@ fn use_device(mut c: Chrome, dir: str, name: str, size: str) needs { World } fai
     apply_emulation(mut c, dir)?
 }
 
-/// Whether tabs share a window with a toolbar, as in Google Chrome. In chrome-headless-shell each tab
-/// is a window of its own, exactly as big as its page.
 fn windowed(mut c: Chrome) -> bool needs { Wire } fails { Fail } {
     if c.state.windowed is .Some(yes) { return yes }
     let yes = !text_of(c.call("Browser.getVersion", "{}")?, "product").starts_with("HeadlessChrome")
@@ -87,7 +84,6 @@ fn fit(mut c: Chrome, id: str, w: u64, h: u64) needs { Wire } fails { Fail } {
 }
 
 fn create_tab(mut c: Chrome, w: u64, h: u64) -> str needs { Wire } fails { Fail } {
-    // Chrome only takes a size for new windows.
     let own = !windowed(mut c)?
     let size = if own { ",\"width\":$w,\"height\":$h" } else { "" }
     let id = text_of(c.call("Target.createTarget", "{${in_context(c)}\"url\":\"about:blank\"$size}")?, "targetId")
@@ -95,7 +91,6 @@ fn create_tab(mut c: Chrome, w: u64, h: u64) -> str needs { Wire } fails { Fail 
     move id
 }
 
-/// Shows the tab of `c` again after the page opened another one over it: Chrome doesn't draw covered tabs.
 fn to_front(mut c: Chrome) needs { Wire } fails { Fail } {
     if windowed(mut c)? { let _ = c.call("Page.bringToFront", "{}")? }
 }

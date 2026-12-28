@@ -19,7 +19,6 @@ fn read_door(file: str) -> Option<Door> needs { std.sys.Fs } {
 fn borrowed(dir: str) -> Option<Door> needs { std.sys.Fs } { read_door("$dir/attached") }
 
 fn own_door(dir: str) -> Option<Door> needs { std.sys.Fs } {
-    // With a kept profile, the address in the profile folder can already be another session's.
     if read_door("$dir/door") is .Some(d) { return .Some(d) }
     read_door("${chrome_of(dir)}/profile/DevToolsActivePort")
 }
@@ -77,11 +76,9 @@ fn claim(path: str) -> std.os.Fd needs { World } fails { Fail } {
     try { std.sys.Fs.lock(lock, .ExclusiveNonBlocking)? } catch { std.sys.IoError { .. } => fail Fail { msg: taken.clone() } }
     let pid = std.num.parse_u64(try { std.sys.Fs.read_text("$path/orlok.lock")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }) ?? 0
     if holds(pid, path) { fail Fail { msg: taken.clone() } }
-    // Desktop Chrome leaves a link named after its computer and process: "host-1234".
     let link = try { std.sys.Fs.read_link("$path/SingletonLock")? } catch { std.sys.IoError { .. } => "" }
     let parts = link.split("-")
     if running(std.num.parse_u64(parts[parts.len() - 1]) ?? 0) { fail Fail { msg: taken.clone() } }
-    // chrome-headless-shell has no such link, but a port that still answers gives it away.
     if answers(read_door("$path/DevToolsActivePort")) { fail Fail { msg: move taken } }
     let _ = try std.sys.Fs.remove("$path/DevToolsActivePort")
     move lock
@@ -303,7 +300,6 @@ fn pid_of(dir: str) -> u64 needs { std.sys.Fs } {
 
 fn running(pid: u64) -> bool needs { std.sys.Process, std.sys.Fs } {
     if pid == 0 || (try std.sys.Process.kill(pid, 0i32)).is_err() { return false }
-    // Quit, but its parent has not collected it yet. That can last forever in a container.
     if std.os.target() is .MacOs { return !uncollected(pid) }
     let stat = try { std.sys.Fs.read_text("/proc/$pid/stat")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
     !stat.contains(") Z ")
@@ -350,7 +346,6 @@ fn touch(dir: str, ms: u64) needs { std.sys.Fs, std.sys.Clock } {
 }
 
 fn touch_fd(fd: std.os.Fd, ms: u64) needs { std.sys.Fs, std.sys.Clock } {
-    // The fd was opened without O_APPEND, so skip the append check `Fs.write_at` does.
     UsedStamp.after(ms).overwrite_fd(fd)
 }
 

@@ -118,9 +118,6 @@ fn extra_result_json(command: str, text: str) -> str {
     ""
 }
 
-/// The one JSON object every `--json` run prints. `text` is what the command printed
-/// (on failure, only what it printed before failing); `message` is its usual error
-/// wording without the `orlok: ` prefix; `notes` are the other stderr lines.
 fn envelope(ok: bool, command: str, code: u64, text: str, message: str, notes: Vec<str>) -> str {
     let list = "[]"
     if !notes.is_empty() {

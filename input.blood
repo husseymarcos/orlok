@@ -30,7 +30,6 @@ fn drag_mouse(mut c: Chrome, src: std.json.Value, dst: std.json.Value) needs { W
         ids.push(c.post("Input.dispatchMouseEvent", "{\"x\":${p.0},\"y\":${p.1},\"type\":\"mouseMoved\",\"button\":\"left\",\"buttons\":1}")?)
     }
     c.finish(ids)?
-    // Once the page starts an HTML5 drag, Chrome ignores the mouse and wants drag events instead.
     if c.eval("(d=>!!d?.start&&!d.start.defaultPrevented)(window.__orlok_drag)")?.as_bool() ?? false {
         let until = std.sys.Clock.now() + PATIENCE / 5
         while c.state.drag_data.is_empty() {

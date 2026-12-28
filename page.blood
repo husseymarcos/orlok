@@ -68,7 +68,6 @@ fn launch(bin: str, dir: str, headed: bool, size: str, profile: str, proxy: str)
     if !headed {
         args.push("--headless")
         args.push("--window-size=${size.replace("x", ",")}")
-        // Google Chrome says the screen is 800x600 otherwise. In chrome-headless-shell it is the window's size.
         args.push("--screen-info={$size}")
     }
     for f in ["--remote-debugging-port=0", "--user-data-dir=$profile", "--no-first-run", "--no-default-browser-check", "--disable-background-networking", "--disable-sync", "--disable-extensions", "--disable-component-update", "--disable-default-apps", "--disable-breakpad", "--allow-pre-commit-input", "--mute-audio", "--hide-scrollbars", "--password-store=basic", "--use-mock-keychain"] {
@@ -77,7 +76,6 @@ fn launch(bin: str, dir: str, headed: bool, size: str, profile: str, proxy: str)
     if std.sys.Env.var("ORLOK_NO_SANDBOX") is .Some(_) { args.push("--no-sandbox") }
     if !proxy.is_empty() {
         args.push("--proxy-server=$proxy")
-        // Chrome would reach this machine's own addresses directly.
         args.push("--proxy-bypass-list=<-loopback>")
     }
     args.push("about:blank")
@@ -130,7 +128,6 @@ fn enable_async(mut c: Chrome) needs { std.sys.Net, std.sys.Random } fails { Fai
     let _ = c.post("Page.enable", "{}")?
     let _ = c.post("Network.enable", "{\"maxTotalBufferSize\":50000000,\"maxResourceBufferSize\":10000000,\"maxPostDataSize\":1048576}")?
     let _ = c.post("Target.setDiscoverTargets", "{\"discover\":true,\"filter\":[{\"type\":\"page\"}]}")?
-    // Before Runtime.enable, so that waiting for its reply also covers the messages Log.enable replays.
     let _ = c.post("Log.enable", "{}")?
     let sync = c.post("Runtime.enable", "{}")?
     c.wire.sync = .Waiting { id: sync }
@@ -160,7 +157,6 @@ fn shut(dir: str, keep_downloads: bool) needs { World } fails { Fail } {
             Chrome.hang_up(move c)
         }
     }
-    // Chrome writes its last files while quitting, and would bring the folder back.
     let pid = pid_of(dir)
     let until = std.sys.Clock.now() + PATIENCE
     while running(pid) && std.sys.Clock.now() < until {
@@ -233,7 +229,6 @@ fn run(ask: Ask, raw_args: Vec<str>) -> u8 needs { World } fails { Fail } {
     if cmd == "route" { handle_route(ask, dir)?; return 0u8 }
     if cmd == "dialog" { handle_dialog(ask, dir)?; return 0u8 }
     if cmd == "video" {
-        // A video is the daemon's screencast; a one-shot connection would end it with the command.
         if try_daemon(dir, raw_args) is .Some(code) { return code }
         let .Some(info) = d else { fail Fail { msg: NOTHING_OPEN } }
         let .Some(tab) = had else { fail Fail { msg: NOTHING_OPEN } }
@@ -385,7 +380,6 @@ fn prep_active(mut c: Chrome, dir: str, one_shot_header: str) needs { World } fa
     c.state.net.requests = load_str_map("$dir/requests.json")
     enable_async(mut c)?
     c.state.context = context_of(dir)
-    // That setting is for the whole browser, so one that someone else uses keeps its own.
     if mode_of(dir) != SessionMode.Attached { let _ = c.post("Browser.setDownloadBehavior", "{${in_context(c)}\"behavior\":\"allow\",\"downloadPath\":${quote("$dir/downloads")},\"eventsEnabled\":true}")? }
     apply_headers(mut c, dir, one_shot_header)?
     apply_emulation(mut c, dir)?
@@ -693,7 +687,6 @@ fn wait_started(mut c: Chrome) needs { Wire } fails { Fail } {
 
 fn navigate_to(mut c: Chrome, to: str, fresh: bool) -> str needs { World } fails { Fail } {
     let url = full_url(to)
-    // Leaving a tab that is still starting can lose the events that say the new page has loaded.
     if fresh { wait_started(mut c)? }
     c.state.nav.loaded = false
     c.state.nav.loading = Set.new<str>()
@@ -727,9 +720,6 @@ fn new_tab(mut c: Chrome, size: str, had: Option<OpenTab>, dir: str) -> str need
     save_size(dir, id, want)?
     invalidate_tab_switch(dir)
     load_dialog_policy(mut c, dir)
-    // Reusing the tab this connection is already attached to keeps its session: a second
-    // attach (and a second round of domain enables) on the same target makes Chrome drop
-    // this navigation's loadingFinished/loadEventFired, stalling the settle for STUCK.
     let same = !c.wire.tab.is_empty() && id == c.state.page
     c.state.page = id.clone()
     if !same { attach(mut c, id)? }
@@ -893,7 +883,6 @@ fn ascii_lower(s: str) -> str {
 fn image_size(b: [u8]) -> Option<(u64, u64)> {
     if b.len() >= 24 && b[0] == 137u8 && b[1] == 80u8 && b[2] == 78u8 && b[3] == 71u8 { return .Some((u32_be(b, 16), u32_be(b, 20))) }
     if b.len() < 2 || b[0] != 255u8 || b[1] != 216u8 { return .None }
-    // A JPEG is a list of blocks: 0xFF, kind, length. Kinds 0xC0 to 0xC2 hold the size.
     let i = 2u64
     while i + 8 < b.len() && b[i] == 255u8 {
         let n = u32_be(b, i) & 65535
@@ -922,7 +911,6 @@ fn grab(mut c: Chrome, jpg: bool, full: bool, scale: Option<u64>, el: str) -> Ve
         } else {
             (px, py, num_of(m, "cssLayoutViewport.clientWidth"), num_of(m, "cssLayoutViewport.clientHeight"))
         }
-        // A phone zooms out of pages that are not made for it, and Chrome multiplies by its own density.
         let zoom = num_of(m, "cssVisualViewport.scale")
         if scale is .Some(factor) { zoom = zoom * factor.to_f64() / (c.eval_top("devicePixelRatio")?.as_f64() ?? 1.0) }
         clip = ",\"clip\":{\"x\":$x,\"y\":$y,\"width\":$w,\"height\":$h,\"scale\":$zoom}"
@@ -941,7 +929,6 @@ fn capture(mut c: Chrome, file: str, full: bool, scale: Option<u64>, dim: str, e
     say("saved $file (${pw}x$ph)")
 }
 
-/// `Fs.write` makes files only their owner can read; a screenshot is for sharing.
 fn save(file: str, data: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let fd = std.sys.Fs.open(file, .Truncate)?
     defer std.sys.Fs.close_quiet(move fd)

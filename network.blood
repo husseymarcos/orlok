@@ -419,7 +419,6 @@ fn handle_route(ask: Ask, dir: str) needs { World } fails { Fail } {
 fn apply_routes(mut c: Chrome, dir: str) needs { World } fails { Fail } {
     let rules = load_routes(dir)
     let logins = !c.state.net.auth.is_empty() || (c.state.net.proxy.get("user") ?? "") != ""
-    // Chrome only asks for a login on requests it pauses, so a login has to pause them all.
     let pats = if logins { "[{\"urlPattern\":\"*\"}" } else { "[" }
     let first = !logins
     for r in rules {
@@ -439,7 +438,6 @@ fn fetch_paused_actions(mut s: TabState, m: std.json.Value) -> Vec<CdpAction> {
     let rid = text_of(m, "params.requestId")
     let url = text_of(m, "params.request.url")
     let method = text_of(m, "params.request.method")
-    // Some Chromes leave `requestStage` empty; a response pause carries a status code.
     let at_response = if dig(m, "params.responseStatusCode") is std.json.Value.Null { text_of(m, "params.requestStage") == "Response" } else { true }
     let i = 0u64
     while i < s.net.routes.len() {
@@ -466,7 +464,6 @@ fn fetch_paused_actions(mut s: TabState, m: std.json.Value) -> Vec<CdpAction> {
         let b64 = std.enc.base64_str(std.bytes.of_str(r.body), .Standard)
         return [CdpAction.Send { method: "Fetch.fulfillRequest", params: "{\"requestId\":${quote(rid)},\"responseCode\":${r.status},\"responseHeaders\":${headers_to_json(hdrs)},\"body\":${quote(b64)}}", delay_ms: r.delay_ms }]
     }
-    // A preflight answered by method would miss its rule; answer it for the mock it precedes.
     if method == "OPTIONS" && !at_response {
         let j = 0u64
         while j < s.net.routes.len() {
@@ -515,9 +512,6 @@ fn auth_action(mut s: TabState, m: std.json.Value) -> CdpAction {
     let pass = if from_proxy { s.net.proxy.get("pass") ?? "" } else { s.net.auth.get("pass") ?? "" }
     let only = if from_proxy { "" } else { s.net.auth.get("origin") ?? "" }
     let ours = !user.is_empty() && (only.is_empty() || only == text_of(m, "params.authChallenge.origin"))
-    // Not ours: answer with empty credentials, once. Chrome fails the visit outright
-    // (net::ERR_INVALID_AUTH_CREDENTIALS) on Default or CancelAuth, cached wrong ones included,
-    // instead of showing the site's own 401 page as chrome-headless-shell does.
     let reply = if !s.net.asked.insert("$source $rid") {
         "\"response\":\"CancelAuth\""
     } else if ours {

@@ -291,7 +291,6 @@ fn find_ffmpeg() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     .None
 }
 
-/// JPEG on an image pipe is the one input every ffmpeg has, even the small build Playwright downloads.
 fn pipe_frames(ffmpeg: str, dir: str, frames: Vec<VideoFrame>, reps: Vec<u64>, args: Vec<str>) -> std.sys.Output needs { World } fails { Fail } {
     let cmd = std.sys.Command { args: args.clone(), ..std.sys.command(ffmpeg) }
     let kid = try { std.sys.spawn_stdin(cmd)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not run $ffmpeg" } }

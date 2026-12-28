@@ -70,8 +70,6 @@ fn follow_opened(mut c: Chrome, dim: str, dir: str, paint: bool) needs { World }
     let had = open_tab(dir)
     let size = if had is .Some(tab) { tab.size.clone() } else { dim.clone() }
     save_tab(dir, id, size)?
-    // Tabs opened by a page get Chrome's default size, not the one in use. The window comes before
-    // the emulated screen, which would otherwise keep Chrome from resizing it.
     let emulated = there("$dir/emulate.json")
     if emulated { resize(mut c, dir, size)? }
     prep_active(mut c, dir, "")?
