@@ -1,11 +1,9 @@
 namespace orlok
 
-/// Captured stdout minus the one trailing newline every `say` adds.
 fn drop_trailing_newline(s: str) -> str {
     if s.ends_with("\n") { s[0..s.len() - 1].clone() } else { s.clone() }
 }
 
-/// Splits daemon stderr (`orlok: MESSAGE` after any notes) into the message and the notes.
 fn split_error(err: str) -> (str, Vec<str>) {
     let lines = err.lines()
     let at = lines.len()
@@ -20,7 +18,6 @@ fn split_error(err: str) -> (str, Vec<str>) {
     (lines[at][7..lines[at].len()].clone(), move notes)
 }
 
-/// Parses a single `see` line (e.g. `  e5 [button] Pay`) into a JSON object, or "" if not a ref line.
 fn see_item_json(line: str) -> str {
     let i = 0u64
     while i < line.len() && line.byte(i) == 32u8 { i = i + 1 }
@@ -55,7 +52,6 @@ fn see_item_json(line: str) -> str {
     "{\"ref\":${quote(r)},\"kind\":${quote(kind)},\"text\":${quote(label)},\"depth\":$depth}"
 }
 
-/// Typed structured JSON fields appended inside `result` for key read commands.
 fn extra_result_json(command: str, text: str) -> str {
     if command == "see" {
         let lines = text.lines()
@@ -122,9 +118,6 @@ fn extra_result_json(command: str, text: str) -> str {
     ""
 }
 
-/// The one JSON object every `--json` run prints. `text` is what the command printed
-/// (on failure, only what it printed before failing); `message` is its usual error
-/// wording without the `orlok: ` prefix; `notes` are the other stderr lines.
 fn envelope(ok: bool, command: str, code: u64, text: str, message: str, notes: Vec<str>) -> str {
     let list = "[]"
     if !notes.is_empty() {
@@ -150,7 +143,6 @@ fn feed_captured(bytes: [u8]) needs { std.sys.Stdio.CaptureControl } {
     std.sys.Stdio.Capture.feed(bytes)
 }
 
-/// Whether raw arguments ask for help as a flag (not a value, not after `--`).
 fn help_requested(args: Vec<str>) -> bool {
     let i = 0u64
     while i < args.len() {
@@ -163,9 +155,6 @@ fn help_requested(args: Vec<str>) -> bool {
     false
 }
 
-/// Runs `execute_cli` under captured stdio — handlers are unchanged, so the daemon path
-/// (forwarded packets) and the direct path land in the same buffers — then prints the
-/// envelope on the real stdout. `batch` reads stdin first and feeds it to the capture.
 fn main_json(raw: Vec<str>) -> u8 needs { World } {
     let feed = std.bytes.Bytes.new()
     if first_word(raw) == "batch" {

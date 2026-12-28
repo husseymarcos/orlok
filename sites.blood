@@ -1,6 +1,5 @@
 namespace orlok
 
-/// The origin whose localStorage a page at `url` uses, or "" for pages that have none.
 fn origin_of(url: str) -> str {
     if url.starts_with("file://") { return "file://" }
     if !url.starts_with("http://") && !url.starts_with("https://") { return "" }
@@ -10,7 +9,6 @@ fn origin_of(url: str) -> str {
     if host.is_empty() { "" } else { "${parts[0]}//$host" }
 }
 
-/// Remembers the site of `url` until `flush_sites` writes it down.
 fn TabState.saw(mut s: TabState, url: str) {
     let site = origin_of(url)
     if !site.is_empty() { let _ = s.sites.insert(move site) }
@@ -18,13 +16,11 @@ fn TabState.saw(mut s: TabState, url: str) {
 
 fn Chrome.saw(mut c: Chrome, url: str) { c.state.saw(url) }
 
-/// Sites visited since this browser started (`$dir/sites`, one per line).
 fn load_sites(dir: str) -> Vec<str> needs { std.sys.Fs } {
     let raw = try { std.sys.Fs.read_text("$dir/sites")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return [] }
     raw.lines()
 }
 
-/// Adds the sites `c` saw to `$dir/sites`.
 fn flush_sites(mut c: Chrome, dir: str) needs { std.sys.Fs } {
     if c.state.sites.len() == 0 { return }
     let all = load_sites(dir)
@@ -34,11 +30,9 @@ fn flush_sites(mut c: Chrome, dir: str) needs { std.sys.Fs } {
     if all.len() > old { let _ = try std.sys.write_text("$dir/sites", std.text.join(all, "\n")) }
 }
 
-/// Opens a hidden tab where every site is an empty page: nothing reaches the network and no script
-/// of the site runs, but its localStorage is the real one. Gives the connection and the tab.
-fn blank_tab(dir: str) -> (Chrome, str) needs { World } fails { Fail } {
+fn origin_storage_tab(dir: str) -> (Chrome, str) needs { World } fails { Fail } {
     let .Some(info) = door(dir) else { fail Fail { msg: NOTHING_OPEN } }
-    let b = Chrome.dial(info.0, info.1)?
+    let b = Chrome.dial(info.port, info.path)?
     errdefer Chrome.hang_up(move b)
     b.state.context = context_of(dir)
     let r = b.call("Target.createTarget", "{${in_context(b)}\"url\":\"about:blank\",\"background\":true}")?
@@ -55,7 +49,6 @@ fn close_blank(move b: Chrome, id: str) needs { World } {
     Chrome.hang_up(move b)
 }
 
-/// Runs `code` on the empty page of `site` in a `blank_tab`.
 fn eval_at(mut b: Chrome, site: str, code: str) -> std.json.Value needs { Wire } fails { Fail } {
     let r = b.call("Page.navigate", "{\"url\":${quote("$site/")}}")?
     let why = text_of(r, "errorText")

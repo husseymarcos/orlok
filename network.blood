@@ -1,26 +1,30 @@
 namespace orlok
 
+@derive(Eq)
+struct Header {
+    name: str,
+    value: str,
+}
+
+@derive(Eq)
+struct Replacement {
+    old: str,
+    new: str,
+}
+
 struct RouteRule {
     pattern: str = "",
     abort: bool = false,
     status: u64 = 0,
     content_type: str = "",
     body: str = "",
-    /// Only requests with this method match; "" matches every method. Stored upper case.
     method: str = "",
-    /// Response headers to set, as "Name: Value" lines.
-    resp_headers: Vec<str> = [],
-    /// Delay in ms before the request is answered or let through.
+    resp_headers: Vec<Header> = [],
     delay_ms: u64 = 0,
-    /// Let the real response happen; `replace`, `status`, `content_type` and
-    /// `resp_headers` then change it, and `delay_ms` holds it back.
     through: bool = false,
-    /// Text substitutions for a real response body, as "OLD=NEW" lines.
-    replace: Vec<str> = [],
+    replace: Vec<Replacement> = [],
 }
 
-/// One captured request and its response, in the order requests started.
-/// Wire names match the `network.json` format written since detailed capture began.
 @derive(std.Json)
 struct NetEntry {
     method: str = "",
@@ -29,24 +33,19 @@ struct NetEntry {
     failed: bool = false,
     done: bool = false,
     error: str = "",
-    /// Request and response headers as "Name: Value" lines.
     @std.Json(rename: "reqHeaders") req_headers: Vec<str> = [],
     @std.Json(rename: "respHeaders") resp_headers: Vec<str> = [],
     @std.Json(rename: "reqBody") req_body: str = "",
     @std.Json(rename: "respBody") resp_body: str = "",
-    /// The response body is base64 (binary), and `resp_body` holds it encoded.
     @std.Json(rename: "respB64") resp_b64: bool = false,
-    /// Whether the response body has been fetched (or given up on).
     @std.Json(rename: "fetched") body_fetched: bool = false,
     mime: str = "",
-    /// CDP wall clock start (epoch seconds) and monotonic start/end timestamps.
     @std.Json(rename: "wall") started_wall: f64 = 0.0,
     @std.Json(rename: "ts") started_ts: f64 = 0.0,
     @std.Json(rename: "endTs") ended_ts: f64 = 0.0,
     @std.Json(rename: "encLen") encoded_len: u64 = 0,
 }
 
-/// The fields a `network` list line needs; decoding this skips bodies and headers unread.
 @derive(std.Json)
 struct NetSummary {
     method: str = "",
@@ -56,7 +55,6 @@ struct NetSummary {
     error: str = "",
 }
 
-/// Bodies bigger than this are not fetched into entries or HAR files.
 const BODY_CAP: u64 = 1048576
 
 fn eq_ci(a: str, b: str) -> bool { std.text.upper(a) == std.text.upper(b) }
@@ -68,12 +66,10 @@ fn route_matches(r: RouteRule, url: str, method: str) -> bool {
     glob_match(r.pattern, url)
 }
 
-/// Whether a pass-through rule changes the real response (needs its body).
 fn changes_real(r: RouteRule) -> bool {
     !r.replace.is_empty() || !r.resp_headers.is_empty() || r.status != 0 || !r.content_type.is_empty()
 }
 
-/// The part of a "Name: Value" line before the colon, trimmed.
 fn header_name(line: str) -> str {
     let b: [u8] = line
     let i = 0u64
@@ -84,7 +80,6 @@ fn header_name(line: str) -> str {
     line.trim()
 }
 
-/// The part of a "Name: Value" line after the colon, trimmed.
 fn header_value(line: str) -> str {
     let b: [u8] = line
     let i = 0u64
@@ -97,6 +92,50 @@ fn header_value(line: str) -> str {
 
 fn bytes_to_str(b: [u8]) -> str {
     try { std.text.from_utf8_slice(b)? } catch { std.Malformed { .. } => "" }
+}
+
+fn parse_header(raw: str) -> Option<Header> {
+    if find_byte(raw.clone(), 58u8) <= 0 { return .None }
+    let name = header_name(raw.clone())
+    if name.is_empty() { return .None }
+    .Some(Header { name: name, value: header_value(raw) })
+}
+
+fn parse_headers(lines: Vec<str>) -> Vec<Header> {
+    let out: Vec<Header> = []
+    for l in lines {
+        if parse_header(l.clone()) is .Some(h) { out.push(h) }
+    }
+    move out
+}
+
+fn header_lines(headers: Vec<Header>) -> Vec<str> {
+    let out: Vec<str> = []
+    for h in headers { out.push("${h.name}: ${h.value}") }
+    move out
+}
+
+fn rule_has_header(headers: Vec<Header>, name: str) -> bool {
+    for h in headers { if eq_ci(h.name, name) { return true } }
+    false
+}
+
+fn parse_replacements(specs: Vec<str>) -> Vec<Replacement> {
+    let out: Vec<Replacement> = []
+    for spec in specs {
+        let at = find_byte(spec.clone(), 61u8)
+        if at <= 0 { continue }
+        let old = str_to(spec.clone(), at.to_u64())
+        if old.is_empty() { continue }
+        out.push(Replacement { old: old, new: str_from(spec, at.to_u64() + 1) })
+    }
+    move out
+}
+
+fn replacement_lines(specs: Vec<Replacement>) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in specs { out.push("${x.old}=${x.new}") }
+    move out
 }
 
 fn has_header(lines: Vec<str>, name: str) -> bool {
@@ -114,7 +153,6 @@ fn drop_header(lines: Vec<str>, name: str) -> Vec<str> {
     move out
 }
 
-/// Sets one header line, replacing an earlier one with the same name.
 fn set_header(lines: Vec<str>, spec: str) -> Vec<str> {
     let out = drop_header(lines, header_name(spec))
     out.push(spec.clone())
@@ -143,20 +181,15 @@ fn str_to(s: str, upto: u64) -> str {
     bytes_to_str(b[0..upto])
 }
 
-/// Applies "OLD=NEW" substitutions to a response body.
-fn replaced_text(body: str, specs: Vec<str>) -> str {
+fn replaced_text(body: str, specs: Vec<Replacement>) -> str {
     let out = body.clone()
     for spec in specs {
-        let at = find_byte(spec, 61u8)
-        if at <= 0 { continue }
-        let old = str_to(spec, at.to_u64())
-        if old.is_empty() { continue }
-        out = out.replace(old, str_from(spec, at.to_u64() + 1))
+        if spec.old.is_empty() { continue }
+        out = out.replace(spec.old, spec.new)
     }
     move out
 }
 
-/// Appends `s` as a quoted JSON string straight into `out`, without an intermediate copy.
 fn push_q(mut out: std.bytes.Bytes, s: str) {
     std.json.push_str_with(mut out, s, std.json.PutStrOptions {})
 }
@@ -193,7 +226,6 @@ fn strs_from_json(v: std.json.Value) -> Vec<str> {
     move out
 }
 
-/// Header lines from a CDP headers object (`{"Name":"Value",...}`).
 fn headers_from_obj(v: std.json.Value) -> Vec<str> {
     let out: Vec<str> = []
     match v {
@@ -208,7 +240,6 @@ fn headers_from_obj(v: std.json.Value) -> Vec<str> {
     move out
 }
 
-/// Header lines from a CDP header list (`[{"name":..,"value":..},...]`).
 fn headers_from_list(v: std.json.Value) -> Vec<str> {
     let out: Vec<str> = []
     let i = 0u64
@@ -237,7 +268,6 @@ fn headers_to_json(lines: Vec<str>) -> str {
     bytes_str(mut out)
 }
 
-/// Glob match supporting `*` wildcards (for `route` and `wait --url`).
 fn glob_match(pat: str, text: str) -> bool {
     let pb: [u8] = pat
     let tb: [u8] = text
@@ -279,10 +309,10 @@ fn load_routes(dir: str) -> Vec<RouteRule> needs { std.sys.Fs } {
             content_type: text_of(item, "contentType"),
             body: text_of(item, "body"),
             method: text_of(item, "method"),
-            resp_headers: strs_from_json(dig(item, "respHeaders")),
+            resp_headers: parse_headers(strs_from_json(dig(item, "respHeaders"))),
             delay_ms: num_of(item, "delayMs").to_u64(),
             through: dig(item, "through").as_bool() ?? false,
-            replace: strs_from_json(dig(item, "replace")),
+            replace: parse_replacements(strs_from_json(dig(item, "replace"))),
         })
         i = i + 1
     }
@@ -295,7 +325,9 @@ fn save_routes(dir: str, rules: Vec<RouteRule>) needs { std.sys.Fs } fails { Fai
     for r in rules {
         if !first { s = "$s," }
         first = false
-        s = "$s{\"pattern\":${quote(r.pattern)},\"abort\":${r.abort},\"status\":${r.status},\"contentType\":${quote(r.content_type)},\"body\":${quote(r.body)},\"method\":${quote(r.method)},\"respHeaders\":${json_str_array(r.resp_headers)},\"delayMs\":${r.delay_ms},\"through\":${r.through},\"replace\":${json_str_array(r.replace)}}"
+        let headers = header_lines(r.resp_headers.clone())
+        let replacements = replacement_lines(r.replace.clone())
+        s = "$s{\"pattern\":${quote(r.pattern)},\"abort\":${r.abort},\"status\":${r.status},\"contentType\":${quote(r.content_type)},\"body\":${quote(r.body)},\"method\":${quote(r.method)},\"respHeaders\":${json_str_array(headers)},\"delayMs\":${r.delay_ms},\"through\":${r.through},\"replace\":${json_str_array(replacements)}}"
     }
     s = "$s]"
     if !write_fast("$dir/routes.json", s) { fail Fail { msg: "could not write routes" } }
@@ -307,12 +339,11 @@ fn route_line(r: RouteRule) -> str {
     if !r.method.is_empty() { line = "$line  [${r.method}]" }
     if !r.through && !r.abort { line = "$line  (${r.content_type})" }
     if r.delay_ms > 0 { line = "$line  delay ${r.delay_ms}ms" }
-    for h in r.resp_headers { line = "$line  $h" }
-    for x in r.replace { line = "$line  replace $x" }
+    for h in r.resp_headers { line = "$line  ${h.name}: ${h.value}" }
+    for x in r.replace { line = "$line  replace ${x.old}=${x.new}" }
     move line
 }
 
-/// Drops the first rule with exactly this pattern from an owned list.
 fn without_route(move rules: Vec<RouteRule>, pattern: str) -> (Vec<RouteRule>, bool) {
     let mine = move rules
     let out: Vec<RouteRule> = []
@@ -358,7 +389,7 @@ fn handle_route(ask: Ask, dir: str) needs { World } fails { Fail } {
         if ask.abort && (!ask.replaces.is_empty() || !ask.body.is_empty()) { fail Fail { msg: "--abort takes no --body or --replace" } }
         if ask.through && !ask.body.is_empty() { fail Fail { msg: "--body replaces a response outright; with --pass use --replace OLD=NEW to change a real one" } }
         for h in ask.resp_headers {
-            if find_byte(h.clone(), 58u8) <= 0 || header_name(h.clone()).is_empty() { fail Fail { msg: "--resp-header needs Name: Value, not \"$h\"" } }
+            if parse_header(h.clone()) is .None { fail Fail { msg: "--resp-header needs Name: Value, not \"$h\"" } }
         }
         for x in ask.replaces {
             if find_byte(x.clone(), 61u8) <= 0 { fail Fail { msg: "--replace needs OLD=NEW, not \"$x\"" } }
@@ -373,10 +404,10 @@ fn handle_route(ask: Ask, dir: str) needs { World } fails { Fail } {
             content_type: move ct,
             body: ask.body.clone(),
             method: just_method(ask.method.clone()),
-            resp_headers: ask.resp_headers.clone(),
+            resp_headers: parse_headers(ask.resp_headers.clone()),
             delay_ms: ask.delay_ms,
             through: ask.through,
-            replace: ask.replaces.clone(),
+            replace: parse_replacements(ask.replaces.clone()),
         })
         save_routes(dir, rules)?
         say("added route ${ask.words[2]}")
@@ -388,7 +419,6 @@ fn handle_route(ask: Ask, dir: str) needs { World } fails { Fail } {
 fn apply_routes(mut c: Chrome, dir: str) needs { World } fails { Fail } {
     let rules = load_routes(dir)
     let logins = !c.state.net.auth.is_empty() || (c.state.net.proxy.get("user") ?? "") != ""
-    // Chrome only asks for a login on requests it pauses, so a login has to pause them all.
     let pats = if logins { "[{\"urlPattern\":\"*\"}" } else { "[" }
     let first = !logins
     for r in rules {
@@ -404,14 +434,10 @@ fn apply_routes(mut c: Chrome, dir: str) needs { World } fails { Fail } {
     let _ = c.post("Fetch.enable", "{\"patterns\":$pats,\"handleAuthRequests\":$logins}")?
 }
 
-/// The call that answers a paused fetch: mock, abort, let through, or (for a
-/// through-route changing a real response) ask for its body first. Pure over
-/// the tab state; the transport sends the action, sleeping `delay_ms` first.
 fn fetch_paused_actions(mut s: TabState, m: std.json.Value) -> Vec<CdpAction> {
     let rid = text_of(m, "params.requestId")
     let url = text_of(m, "params.request.url")
     let method = text_of(m, "params.request.method")
-    // Some Chromes leave `requestStage` empty; a response pause carries a status code.
     let at_response = if dig(m, "params.responseStatusCode") is std.json.Value.Null { text_of(m, "params.requestStage") == "Response" } else { true }
     let i = 0u64
     while i < s.net.routes.len() {
@@ -419,26 +445,25 @@ fn fetch_paused_actions(mut s: TabState, m: std.json.Value) -> Vec<CdpAction> {
         i = i + 1
         if !route_matches(r, url.clone(), method.clone()) { continue }
         if r.abort {
-            return [CdpAction { method: "Fetch.failRequest", params: "{\"requestId\":${quote(rid)},\"errorReason\":\"BlockedByClient\"}", delay_ms: r.delay_ms }]
+            return [CdpAction.Send { method: "Fetch.failRequest", params: "{\"requestId\":${quote(rid)},\"errorReason\":\"BlockedByClient\"}", delay_ms: r.delay_ms }]
         }
         if r.through {
             if !at_response {
-                return [CdpAction { method: "Fetch.continueRequest", params: "{\"requestId\":${quote(rid)}}", delay_ms: r.delay_ms }]
+                return [CdpAction.Send { method: "Fetch.continueRequest", params: "{\"requestId\":${quote(rid)}}", delay_ms: r.delay_ms }]
             }
             if !changes_real(r) || !text_of(m, "params.responseErrorReason").is_empty() {
-                return [CdpAction { method: "Fetch.continueResponse", params: "{\"requestId\":${quote(rid)}}", delay_ms: r.delay_ms }]
+                return [CdpAction.Send { method: "Fetch.continueResponse", params: "{\"requestId\":${quote(rid)}}", delay_ms: r.delay_ms }]
             }
-            return [CdpAction { method: "Fetch.getResponseBody", params: "{\"requestId\":${quote(rid)}}", delay_ms: r.delay_ms, rule: r, rid: rid.clone(), resp_headers: headers_from_list(dig(m, "params.responseHeaders")), resp_status: num_of(m, "params.responseStatusCode").to_u64(), resp_error: !text_of(m, "params.responseErrorReason").is_empty() }]
+            return [CdpAction.FetchBody { delay_ms: r.delay_ms, rule: r, rid: rid.clone(), headers: headers_from_list(dig(m, "params.responseHeaders")), status: num_of(m, "params.responseStatusCode").to_u64() }]
         }
         let hdrs: Vec<str> = []
-        if !has_header(r.resp_headers, "content-type") { hdrs.push("Content-Type: ${r.content_type}") }
-        for h in r.resp_headers { hdrs.push(h.clone()) }
+        if !rule_has_header(r.resp_headers, "content-type") { hdrs.push("Content-Type: ${r.content_type}") }
+        for h in r.resp_headers { hdrs.push("${h.name}: ${h.value}") }
         if !has_header(hdrs, "access-control-allow-origin") { hdrs.push("Access-Control-Allow-Origin: *") }
         if !has_header(hdrs, "access-control-expose-headers") { hdrs.push("Access-Control-Expose-Headers: *") }
         let b64 = std.enc.base64_str(std.bytes.of_str(r.body), .Standard)
-        return [CdpAction { method: "Fetch.fulfillRequest", params: "{\"requestId\":${quote(rid)},\"responseCode\":${r.status},\"responseHeaders\":${headers_to_json(hdrs)},\"body\":${quote(b64)}}", delay_ms: r.delay_ms }]
+        return [CdpAction.Send { method: "Fetch.fulfillRequest", params: "{\"requestId\":${quote(rid)},\"responseCode\":${r.status},\"responseHeaders\":${headers_to_json(hdrs)},\"body\":${quote(b64)}}", delay_ms: r.delay_ms }]
     }
-    // A preflight answered by method would miss its rule; answer it for the mock it precedes.
     if method == "OPTIONS" && !at_response {
         let j = 0u64
         while j < s.net.routes.len() {
@@ -446,18 +471,15 @@ fn fetch_paused_actions(mut s: TabState, m: std.json.Value) -> Vec<CdpAction> {
             j = j + 1
             if !r.abort && !r.through && glob_match(r.pattern, url.clone()) {
                 let hdrs: Vec<str> = ["Access-Control-Allow-Origin: *", "Access-Control-Allow-Methods: *", "Access-Control-Allow-Headers: *", "Access-Control-Expose-Headers: *"]
-                return [CdpAction { method: "Fetch.fulfillRequest", params: "{\"requestId\":${quote(rid)},\"responseCode\":204,\"responseHeaders\":${headers_to_json(hdrs)},\"body\":\"\"}" }]
+                return [CdpAction.Send { method: "Fetch.fulfillRequest", params: "{\"requestId\":${quote(rid)},\"responseCode\":204,\"responseHeaders\":${headers_to_json(hdrs)},\"body\":\"\"}", delay_ms: 0 }]
             }
         }
     }
     let verb = if at_response { "Fetch.continueResponse" } else { "Fetch.continueRequest" }
-    [CdpAction { method: verb, params: "{\"requestId\":${quote(rid)}}" }]
+    [CdpAction.Send { method: verb, params: "{\"requestId\":${quote(rid)}}", delay_ms: 0 }]
 }
 
-/// The fulfill call for a through-route, once its real body (`got`) has arrived.
-fn through_fulfill(a: CdpAction, got: std.json.Value) -> CdpAction {
-    let r = a.rule
-    let rid = a.rid
+fn through_fulfill(r: RouteRule, rid: str, resp_headers: Vec<str>, resp_status: u64, got: std.json.Value) -> CdpAction {
     let wire = text_of(got, "body")
     let was_b64 = dig(got, "base64Encoded").as_bool() ?? false
     let (payload, payload_len) = if was_b64 {
@@ -474,15 +496,14 @@ fn through_fulfill(a: CdpAction, got: std.json.Value) -> CdpAction {
         let n = str_len(text.clone())
         (std.enc.base64_str(std.bytes.of_str(text), .Standard), n)
     }
-    let hdrs = drop_header(a.resp_headers.clone(), "content-length")
+    let hdrs = drop_header(resp_headers.clone(), "content-length")
     let hdrs = if r.content_type.is_empty() { hdrs.clone() } else { set_header(hdrs, "Content-Type: ${r.content_type}") }
-    for h in r.resp_headers { hdrs = set_header(hdrs, h.clone()) }
+    for h in r.resp_headers { hdrs = set_header(hdrs, "${h.name}: ${h.value}") }
     let hdrs = set_header(hdrs, "Content-Length: $payload_len")
-    let code = if r.status != 0 { r.status } else { a.resp_status }
-    CdpAction { method: "Fetch.fulfillRequest", params: "{\"requestId\":${quote(rid)},\"responseCode\":$code,\"responseHeaders\":${headers_to_json(hdrs)},\"body\":${quote(payload)}}" }
+    let code = if r.status != 0 { r.status } else { resp_status }
+    CdpAction.Send { method: "Fetch.fulfillRequest", params: "{\"requestId\":${quote(rid)},\"responseCode\":$code,\"responseHeaders\":${headers_to_json(hdrs)},\"body\":${quote(payload)}}", delay_ms: 0 }
 }
 
-/// Answers a site or proxy that asks for a login, once per request: a wrong password would be asked for forever.
 fn auth_action(mut s: TabState, m: std.json.Value) -> CdpAction {
     let rid = text_of(m, "params.requestId")
     let source = text_of(m, "params.authChallenge.source")
@@ -491,9 +512,6 @@ fn auth_action(mut s: TabState, m: std.json.Value) -> CdpAction {
     let pass = if from_proxy { s.net.proxy.get("pass") ?? "" } else { s.net.auth.get("pass") ?? "" }
     let only = if from_proxy { "" } else { s.net.auth.get("origin") ?? "" }
     let ours = !user.is_empty() && (only.is_empty() || only == text_of(m, "params.authChallenge.origin"))
-    // Not ours: answer with empty credentials, once. Chrome fails the visit outright
-    // (net::ERR_INVALID_AUTH_CREDENTIALS) on Default or CancelAuth, cached wrong ones included,
-    // instead of showing the site's own 401 page as chrome-headless-shell does.
     let reply = if !s.net.asked.insert("$source $rid") {
         "\"response\":\"CancelAuth\""
     } else if ours {
@@ -501,7 +519,7 @@ fn auth_action(mut s: TabState, m: std.json.Value) -> CdpAction {
     } else {
         "\"response\":\"ProvideCredentials\",\"username\":\"\",\"password\":\"\""
     }
-    CdpAction { method: "Fetch.continueWithAuth", params: "{\"requestId\":${quote(rid)},\"authChallengeResponse\":{$reply}}" }
+    CdpAction.Send { method: "Fetch.continueWithAuth", params: "{\"requestId\":${quote(rid)},\"authChallengeResponse\":{$reply}}", delay_ms: 0 }
 }
 
 fn str_len(s: str) -> u64 {
@@ -509,7 +527,6 @@ fn str_len(s: str) -> u64 {
     b.len()
 }
 
-/// Appends captured network log lines to `$dir/network.log`.
 fn flush_net_log(dir: str, lines: Vec<str>) needs { std.sys.Fs } {
     if lines.is_empty() { return }
     let out = std.bytes.Bytes.with_capacity(lines.len() * 32)
@@ -522,7 +539,6 @@ fn flush_net_log(dir: str, lines: Vec<str>) needs { std.sys.Fs } {
 
 const NETWORK_USAGE: str = "usage: orlok network [N|clear|save FILE.har|replay FILE.har]"
 
-/// Decodes the wire shape directly into entries; a malformed file reads as no entries.
 fn load_entries(dir: str) -> Vec<NetEntry> needs { std.sys.Fs } {
     let raw = try { std.sys.Fs.read_text("$dir/network.json")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return [] }
     let parsed: Result<Vec<NetEntry>, std.json.Bad> = try std.json.decode<Vec<NetEntry>>(raw)
@@ -544,7 +560,6 @@ fn push_str_array_json(mut out: std.bytes.Bytes, items: Vec<str>) {
     out.push_byte(93u8)
 }
 
-/// Writes the entries back and gives them back, so the caller keeps owning them.
 fn save_entries(dir: str, move entries: Vec<NetEntry>) -> Vec<NetEntry> needs { std.sys.Fs } {
     let need = 2u64 + entries.len() * 256
     for e in entries {
@@ -599,24 +614,27 @@ fn save_entries(dir: str, move entries: Vec<NetEntry>) -> Vec<NetEntry> needs { 
     move entries
 }
 
-/// Which entry `mut c` should fetch bodies for: -1 all, -2 none, otherwise an index.
-fn net_fetch_index(ask: Ask) -> i64 {
-    if ask.words.len() == 3 && ask.words[1] == "save" { return -1 }
+@derive(Copy, Eq)
+enum FetchBodies { None, All, One { index: u64 } }
+
+fn net_fetch_index(ask: Ask) -> FetchBodies {
+    if ask.words.len() == 3 && ask.words[1] == "save" { return FetchBodies.All }
     if ask.words.len() == 2 {
         let n = std.num.parse_u64(ask.words[1].clone()) ?? 0
-        if n > 0 { return n.to_i64() - 1 }
+        if n > 0 { return .One { index: n - 1 } }
     }
-    -2
+    FetchBodies.None
 }
 
-/// Fetches response bodies Chrome still holds, for all entries or the one at `only`.
-/// Requests are pipelined and matched back by response id, so many bodies cost one round trip.
-fn finish_bodies(mut c: Chrome, only: i64) needs { Wire } {
-    if only == -2 { return }
-    if only >= 0 {
-        let i = only.to_u64()
-        if i >= c.state.net.entries.len() { return }
-        if !c.state.net.entries[i].done || c.state.net.entries[i].failed || c.state.net.entries[i].body_fetched || c.state.net.entries[i].status == 0 || c.state.net.entries[i].encoded_len > BODY_CAP { return }
+fn finish_bodies(mut c: Chrome, only: FetchBodies) needs { Wire } {
+    let one: Option<u64> = match only {
+        .None => return,
+        .All => .None,
+        .One { index } => .Some(index),
+    }
+    if one is .Some(index) {
+        if index >= c.state.net.entries.len() { return }
+        if !c.state.net.entries[index].done || c.state.net.entries[index].failed || c.state.net.entries[index].body_fetched || c.state.net.entries[index].status == 0 || c.state.net.entries[index].encoded_len > BODY_CAP { return }
     } else {
         let any = false
         for i in 0..c.state.net.entries.len() {
@@ -632,7 +650,7 @@ fn finish_bodies(mut c: Chrome, only: i64) needs { Wire } {
     let ids: Vec<u64> = []
     let slots: Vec<u64> = []
     for i in 0..c.state.net.entries.len() {
-        let want = only < 0 || i.to_i64() == only
+        let want = if one is .Some(index) { i == index } else { true }
         if !want { continue }
         if rids[i].is_empty() { continue }
         if !c.state.net.entries[i].done || c.state.net.entries[i].failed || c.state.net.entries[i].body_fetched || c.state.net.entries[i].status == 0 { continue }
@@ -721,7 +739,6 @@ fn floor_div(a: i64, b: i64) -> i64 {
     if a % b != 0 && (a < 0) != (b < 0) { q - 1 } else { q }
 }
 
-/// An ISO 8601 UTC time from epoch seconds, such as HAR `startedDateTime` needs.
 fn iso_from_epoch(secs: f64) -> str {
     let whole = secs.to_i64()
     let ms = ((secs - whole.to_f64()) * 1000.0).to_i64()
@@ -781,7 +798,6 @@ fn header_lookup(lines: Vec<str>, name: str) -> str {
     ""
 }
 
-/// Length of the bytes a standard base64 string decodes to; 0 when it is not valid base64.
 fn b64_decoded_len(s: str) -> u64 {
     let b: [u8] = s
     let n = b.len()
@@ -795,7 +811,6 @@ fn b64_decoded_len(s: str) -> u64 {
     (n / 4) * 3 - pad
 }
 
-/// Appends the captured session as a HAR 1.2 object to `out`.
 fn har_into(mut out: std.bytes.Bytes, entries: Vec<NetEntry>) {
     out.push_str("{\"log\":{\"version\":\"1.2\",\"creator\":{\"name\":\"orlok\",\"version\":\"0.2.0\"},\"pages\":[{\"id\":\"page_1\",\"startedDateTime\":")
     let started = if entries.is_empty() { iso_from_epoch(0.0) } else { iso_from_epoch(entries[0].started_wall) }
@@ -853,14 +868,12 @@ fn har_into(mut out: std.bytes.Bytes, entries: Vec<NetEntry>) {
     out.push_str("]}}")
 }
 
-/// The captured session as a HAR 1.2 file.
 fn har_text(entries: Vec<NetEntry>) -> str {
     let out = std.bytes.Bytes.with_capacity(256 + entries.len() * 512)
     har_into(mut out, entries)
     bytes_str(mut out)
 }
 
-/// Typed view of the HAR fields replay reads; HEAD-like extras are skipped by the decoder.
 @derive(std.Json)
 struct HarDoc { log: HarLog }
 @derive(std.Json)
@@ -908,7 +921,7 @@ fn routes_from_har_typed(doc: HarDoc) -> Vec<RouteRule> {
             content_type: move ctype,
             body,
             method: just_method(en.request.method),
-            resp_headers: move hdrs,
+            resp_headers: parse_headers(hdrs),
             delay_ms: 0,
             through: false,
             replace: [],
@@ -917,7 +930,6 @@ fn routes_from_har_typed(doc: HarDoc) -> Vec<RouteRule> {
     move out
 }
 
-/// Rules from raw HAR text via the typed view, or none when the file is not a HAR object.
 fn routes_from_har_text(raw: str) -> Option<Vec<RouteRule>> {
     let parsed: Result<HarDoc, std.json.Bad> = try std.json.decode<HarDoc>(raw)
     match parsed {
@@ -926,7 +938,6 @@ fn routes_from_har_text(raw: str) -> Option<Vec<RouteRule>> {
     }
 }
 
-/// Rules that replay every answered request in a HAR document.
 fn routes_from_har(doc: std.json.Value) -> Vec<RouteRule> {
     let out: Vec<RouteRule> = []
     let items = dig(doc, "log.entries")
@@ -959,7 +970,7 @@ fn routes_from_har(doc: std.json.Value) -> Vec<RouteRule> {
             content_type: move ctype,
             body,
             method: just_method(text_of(en, "request.method")),
-            resp_headers: move hdrs,
+            resp_headers: parse_headers(hdrs),
             delay_ms: 0,
             through: false,
             replace: [],
@@ -1017,8 +1028,6 @@ fn summary_status(s: NetSummary) -> str {
     if s.failed { "FAILED (${s.error})" } else if s.status > 0 { "${s.status}" } else { "pending" }
 }
 
-/// `network`: one line per captured request. Reads only the summary fields so large response
-/// bodies are skipped rather than copied, and falls back to the raw network log when empty.
 fn handle_network_list(dir: str) needs { World } {
     let raw = try { std.sys.Fs.read_text("$dir/network.json")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
     if !raw.is_empty() {

@@ -2,7 +2,6 @@ namespace orlok
 
 const VERSION: str = "0.3.0"
 
-/// Short, high-signal help for a single command (used by `orlok help CMD` and `orlok CMD --help`).
 fn command_help(cmd: str) -> Option<str> {
     if cmd == "open" {
         return .Some("usage: orlok open URL [--size WxH|--phone|--device NAME] [--headed] [--profile DIR] [--share GROUP] [--name NAME] [--insecure] [--proxy URL] [--header K:V] [--shot FILE]\n\nOpen URL in the session's browser (starts Chrome on first call).\nExamples:\n  orlok open localhost:3000\n  orlok open localhost:3000 --name feat --share dev\n  orlok open example.com --profile ./login --headed")
@@ -93,12 +92,11 @@ fn cache_root() -> str needs { std.sys.Env } fails { Fail } {
     "$h/.cache/orlok"
 }
 
-/// Checks if a session directory has a live browser or attached Chrome.
 fn session_state(dir: str) -> str needs { World } {
     let mode = mode_of(dir)
     if mode == SessionMode.Attached {
         if borrowed(dir) is .Some(b) {
-            let p = b.0
+            let p = b.port
             if answers(.Some(b)) { return "attached:$p" }
         }
         return ""
@@ -114,14 +112,13 @@ fn session_state(dir: str) -> str needs { World } {
 }
 
 fn session_url(dir: str) -> str needs { World } {
-    let had = open_tab(dir)
-    if had.len() != 2 { return "" }
+    let .Some(tab) = open_tab(dir) else { return "" }
     let .Some(d) = door(dir) else { return "" }
-    let tabs = try { ask_http(d.0, "/json/list")? } catch { Fail { .. } => return "" }
+    let tabs = try { ask_http(d.port, "/json/list")? } catch { Fail { .. } => return "" }
     let i = 0u64
     while at_index(tabs, i) is .Some(t) {
         i = i + 1
-        if text_of(t, "id") == had[0] { return text_of(t, "url") }
+        if text_of(t, "id") == tab.id { return text_of(t, "url") }
     }
     ""
 }
@@ -229,7 +226,6 @@ fn cft_platform() -> str needs { std.sys.Process } fails { Fail } {
     fail Fail { msg: "Google Chrome for Testing has no prebuilt chrome-headless-shell for linux/$arch; install system chromium (e.g. apt install chromium) and set ORLOK_CHROME" }
 }
 
-/// Downloads chrome-headless-shell into ~/.cache/orlok/chrome/ using curl and unzip.
 fn handle_install() needs { World } fails { Fail } {
     let .Some(curl) = find_in_path("curl") else { fail Fail { msg: "curl is required for orlok install" } }
     let .Some(unzip) = find_in_path("unzip") else { fail Fail { msg: "unzip is required for orlok install" } }

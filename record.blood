@@ -1,6 +1,5 @@
 namespace orlok
 
-/// Wall-clock time in milliseconds, for trace and video timestamps.
 fn now_ms() -> u64 needs { std.sys.Clock } {
     std.sys.Clock.now() / 1000000
 }
@@ -9,7 +8,6 @@ fn file_len(path: str) -> u64 needs { std.sys.Fs } {
     try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 }
 }
 
-/// The part of `path` after byte `from`; "" when the file is shorter (it was cleared).
 fn read_after(path: str, from: u64) -> str needs { std.sys.Fs } {
     try {
         let fd = std.sys.Fs.open(path, .Read)?
@@ -27,7 +25,6 @@ fn read_after(path: str, from: u64) -> str needs { std.sys.Fs } {
     }
 }
 
-/// Drains pending Chrome events and writes buffered console and network lines to their log files.
 fn flush_pending(mut c: Chrome, dir: str) needs { World } {
     let _ = try drain_chrome(mut c)
     if !c.state.console.logs.is_empty() {
@@ -50,14 +47,11 @@ fn abspath(file: str) -> str needs { std.sys.Fs } {
     "$cwd/$file"
 }
 
-/// A viewport screenshot as JPEG bytes, for trace steps. Smaller and faster than the PNG `shot` saves.
 fn shot_jpeg(mut c: Chrome) -> Vec<u8> needs { World } fails { Fail } {
     let r = c.call("Page.captureScreenshot", "{\"format\":\"jpeg\",\"quality\":70}")?
     try { std.enc.base64_decode_vec(std.bytes.of_str(text_of(r, "data")), .Standard)? } catch { std.Malformed { .. } => fail Fail { msg: "Chrome sent a broken image" } }
 }
 
-/// Appends one trace step and moves the console/network offsets in `$dir/trace.json` to the file ends.
-/// Console and network deltas are everything logged since the previous step.
 fn record_step(mut c: Chrome, dir: str, cmd: str, ok: bool, why: str) needs { World } {
     let meta = load_str_map("$dir/trace.json")
     let started = std.num.parse_u64(meta.get("start_ms") ?? "0") ?? now_ms()
@@ -82,8 +76,6 @@ fn record_step(mut c: Chrome, dir: str, cmd: str, ok: bool, why: str) needs { Wo
     let _ = try save_str_map("$dir/trace.json", meta)
 }
 
-/// `trace start [FILE.html]` then `trace stop [FILE.html]`: every command in between becomes a step
-/// (its screenshot, and the console and network activity since the step before) in one HTML file.
 fn handle_trace(mut c: Chrome, ask: Ask, dir: str) needs { World } fails { Fail } {
     let sub = ask.words[1].clone()
     if sub == "start" {
@@ -126,7 +118,6 @@ fn handle_trace(mut c: Chrome, ask: Ask, dir: str) needs { World } fails { Fail 
     fail Fail { msg: "usage: orlok trace start [FILE.html]|stop [FILE.html]" }
 }
 
-/// The self-contained trace viewer: `data_json` is the steps as one JSON array, embedded in the page.
 fn render_trace_html(data_json: str) -> str {
     let data = data_json.replace("</script", "<\\/script")
     let html = r##"<!doctype html>
@@ -202,14 +193,12 @@ if(steps.length)show(steps.length-1);
     move html
 }
 
-/// A frame index as six digits, for `$dir/video-frames`.
 fn pad6(n: u64) -> str {
     let s = "$n"
     while s.len() < 6 { s = "0$s" }
     move s
 }
 
-/// Writes buffered screencast frames to `$dir/video-frames` and their times to `$dir/video-times.jsonl`.
 fn flush_frames(mut c: Chrome, dir: str) needs { std.sys.Fs } {
     if c.state.video.frames.is_empty() { return }
     let meta = load_str_map("$dir/video.json")
@@ -241,16 +230,20 @@ fn flush_frames(mut c: Chrome, dir: str) needs { std.sys.Fs } {
     }
 }
 
-/// The captured frames as (time in ms, file), oldest first.
-fn load_frames(dir: str) -> Vec<(u64, str)> needs { std.sys.Fs } {
-    let out: Vec<(u64, str)> = []
+struct VideoFrame {
+    at_ms: u64,
+    path: str,
+}
+
+fn load_frames(dir: str) -> Vec<VideoFrame> needs { std.sys.Fs } {
+    let out: Vec<VideoFrame> = []
     let raw = try { std.sys.Fs.read_text("$dir/video-times.jsonl")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return move out }
     for line in raw.lines() {
         if line.is_empty() { continue }
         let parts = line.split(",")
         if parts.len() != 2 { continue }
         let path = "$dir/video-frames/f${pad6(std.num.parse_u64(parts[0]) ?? 0)}.jpg"
-        if there(path) { out.push(((std.num.parse_u64(parts[1]) ?? 0), move path)) }
+        if there(path) { out.push(VideoFrame { at_ms: std.num.parse_u64(parts[1]) ?? 0, path: move path }) }
     }
     move out
 }
@@ -262,7 +255,6 @@ fn clear_video(dir: str) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.remove_tree("$dir/video-png")
 }
 
-/// Starts the screencast if `$dir/video.json` says a recording is on (a fresh daemon resumes it).
 fn resume_video(mut c: Chrome, dir: str) needs { World } fails { Fail } {
     if c.state.video.video_on { return }
     let meta = load_str_map("$dir/video.json")
@@ -273,15 +265,13 @@ fn resume_video(mut c: Chrome, dir: str) needs { World } fails { Fail } {
     c.state.video.video_on = true
 }
 
-/// How long frame `i` stays on screen, in ms: until the next frame; the last frame as the one before.
-fn frame_delay(frames: Vec<(u64, str)>, i: u64) -> u64 {
+fn frame_delay(frames: Vec<VideoFrame>, i: u64) -> u64 {
     if frames.len() < 2 { return 100 }
     let j = if i + 1 < frames.len() { i } else { frames.len() - 2 }
-    let d = frames[j + 1].0 - frames[j].0
+    let d = frames[j + 1].at_ms - frames[j].at_ms
     if d == 0 { 10 } else { d }
 }
 
-/// `ffmpeg` in PATH or in Playwright's downloads, if there is one.
 fn find_ffmpeg() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     let path = std.sys.Env.var("PATH") ?? ""
     for d in path.split(":") {
@@ -301,15 +291,13 @@ fn find_ffmpeg() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
     .None
 }
 
-/// Feeds the frames to `ffmpeg` running `args`, each frame `reps[i]` times, and gives its output.
-/// JPEG on an image pipe is the one input every ffmpeg has, even the small build Playwright downloads.
-fn pipe_frames(ffmpeg: str, dir: str, frames: Vec<(u64, str)>, reps: Vec<u64>, args: Vec<str>) -> std.sys.Output needs { World } fails { Fail } {
+fn pipe_frames(ffmpeg: str, dir: str, frames: Vec<VideoFrame>, reps: Vec<u64>, args: Vec<str>) -> std.sys.Output needs { World } fails { Fail } {
     let cmd = std.sys.Command { args: args.clone(), ..std.sys.command(ffmpeg) }
     let kid = try { std.sys.spawn_stdin(cmd)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not run $ffmpeg" } }
     for i in 0..frames.len() {
-        let bytes = try { std.sys.Fs.read(frames[i].1.clone())? } catch { std.sys.IoError { .. } => {
+        let bytes = try { std.sys.Fs.read(frames[i].path.clone())? } catch { std.sys.IoError { .. } => {
             std.sys.PipeChild.abort(move kid)
-            fail Fail { msg: "could not read frame ${frames[i].1}" }
+            fail Fail { msg: "could not read frame ${frames[i].path}" }
         } }
         for _ in 0..reps[i] {
             let sent = true
@@ -332,8 +320,7 @@ fn pipe_frames(ffmpeg: str, dir: str, frames: Vec<(u64, str)>, reps: Vec<u64>, a
     move out
 }
 
-/// Encodes the frames as a WebM (libvpx-vp9) at 10 frames a second, each held for its measured delay.
-fn encode_webm(ffmpeg: str, dir: str, frames: Vec<(u64, str)>, file: str) -> u64 needs { World } fails { Fail } {
+fn encode_webm(ffmpeg: str, dir: str, frames: Vec<VideoFrame>, file: str) -> u64 needs { World } fails { Fail } {
     let reps: Vec<u64> = []
     for i in 0..frames.len() {
         let r = frame_delay(frames, i) / 100
@@ -344,8 +331,7 @@ fn encode_webm(ffmpeg: str, dir: str, frames: Vec<(u64, str)>, file: str) -> u64
     file_len(file)
 }
 
-/// Encodes the frames as an animated PNG: ffmpeg turns each JPEG into a PNG, `apng_bytes` joins them.
-fn encode_apng(ffmpeg: str, dir: str, frames: Vec<(u64, str)>, file: str) -> u64 needs { World } fails { Fail } {
+fn encode_apng(ffmpeg: str, dir: str, frames: Vec<VideoFrame>, file: str) -> u64 needs { World } fails { Fail } {
     let pngdir = "$dir/video-png"
     let _ = try std.sys.Fs.remove_tree(pngdir)
     try { std.sys.Fs.make_dir_all(pngdir)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not make $pngdir" } }
@@ -355,7 +341,7 @@ fn encode_apng(ffmpeg: str, dir: str, frames: Vec<(u64, str)>, file: str) -> u64
     for i in 0..frames.len() {
         let path = "$pngdir/f${pad6(i + 1)}.png"
         let bytes = try { std.sys.Fs.read(path.clone())? } catch { std.sys.IoError { .. } => fail Fail { msg: "ffmpeg did not write $path" } }
-        loaded.push((frames[i].0, move bytes))
+        loaded.push((frames[i].at_ms, move bytes))
     }
     let .Some(apng) = apng_bytes(loaded) else { fail Fail { msg: "the page changed size while recording; stop to a .webm instead (the recording is kept)" } }
     try { save(file.clone(), apng.into_vec())? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write $file" } }
@@ -363,7 +349,6 @@ fn encode_apng(ffmpeg: str, dir: str, frames: Vec<(u64, str)>, file: str) -> u64
     file_len(file)
 }
 
-/// `video start [FILE]` then `video stop FILE.webm|FILE.png`: the page screencast between them, as a video.
 fn handle_video(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fails { Fail } {
     let sub = ask.words[1].clone()
     if sub == "start" {
@@ -429,25 +414,73 @@ fn handle_video(mut c: Chrome, ask: Ask, dim: str, dir: str) needs { World } fai
     fail Fail { msg: "usage: orlok video start [FILE.webm|FILE.png]|stop FILE.webm|FILE.png" }
 }
 
-/// One batch word: quoted when it holds a space, a quote or a backslash, so `split_line` reads it back
-/// as one token. Newlines become spaces, because a batch command is one line.
-fn word(s: str) -> str {
+fn batch_space(b: u8) -> bool { b == 32u8 || b == 9u8 || b == 13u8 }
+fn batch_quote(b: u8) -> bool { b == 34u8 || b == 39u8 }
+
+struct BatchCodec {}
+
+fn BatchCodec.needs_quotes(s: str) -> bool {
+    if s.starts_with("#") { return true }
+    let b: [u8] = s
+    for i in 0..b.len() {
+        let c = b[i]
+        if batch_space(c) || batch_quote(c) || c == 92u8 { return true }
+    }
+    false
+}
+
+fn BatchCodec.encode(s: str) -> str {
     if s.is_empty() { return "\"\"" }
     let flat = s.replace("\n", " ")
-    if !flat.contains(" ") && !flat.contains("\t") && !flat.contains("\"") && !flat.contains("\\") && !flat.starts_with("#") { return move flat }
+    if !BatchCodec.needs_quotes(flat) { return move flat }
     "\"${flat.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+}
+
+fn BatchCodec.decode(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let b: [u8] = line
+    let i = 0u64
+    let n = b.len()
+    while i < n {
+        while i < n && batch_space(b[i]) { i = i + 1 }
+        if i >= n || b[i] == 35u8 { break }
+        let tok = std.bytes.Bytes.new()
+        let quote_ch = 0u8
+        while i < n {
+            let ch = b[i]
+            if quote_ch != 0u8 {
+                if ch == quote_ch {
+                    quote_ch = 0u8
+                } else if ch == 92u8 && quote_ch == 34u8 && i + 1 < n {
+                    i = i + 1
+                    tok.push_byte(b[i])
+                } else {
+                    tok.push_byte(ch)
+                }
+            } else if batch_quote(ch) {
+                quote_ch = ch
+            } else if batch_space(ch) {
+                break
+            } else {
+                tok.push_byte(ch)
+            }
+            i = i + 1
+        }
+        let s = try { std.text.from_utf8_slice(tok.view_of())? } catch { std.Malformed { .. } => "" }
+        out.push(move s)
+    }
+    move out
 }
 
 fn rec_tail(nth: u64) -> str {
     if nth > 0 { " --nth ${nth + 1}" } else { "" }
 }
 
-/// A recorded event as one batch line, or "" when it has no command.
 fn rec_line(ev: std.json.Value) -> str {
     let k = text_of(ev, "k")
-    let loc = word(text_of(ev, "loc"))
+    let loc = BatchCodec.encode(text_of(ev, "loc"))
     let tail = rec_tail(num_of(ev, "nth").to_u64())
-    let val = word(text_of(ev, "val"))
+    let val = BatchCodec.encode(text_of(ev, "val"))
     if k == "click" { "click $loc$tail" }
     else if k == "dblclick" { "dblclick $loc$tail" }
     else if k == "rightclick" { "rightclick $loc$tail" }
@@ -455,12 +488,11 @@ fn rec_line(ev: std.json.Value) -> str {
     else if k == "select" { "select $loc $val$tail" }
     else if k == "check" { "check $loc$tail" }
     else if k == "uncheck" { "uncheck $loc$tail" }
-    else if k == "drag" { "drag $loc ${word(text_of(ev, "toloc"))}$tail" }
-    else if k == "press" { "press ${word(text_of(ev, "key"))}" }
+    else if k == "drag" { "drag $loc ${BatchCodec.encode(text_of(ev, "toloc"))}$tail" }
+    else if k == "press" { "press ${BatchCodec.encode(text_of(ev, "key"))}" }
     else { "" }
 }
 
-/// Listens in the top page for what a person does there, and outlines each element as it is taken down.
 fn record_install(mut c: Chrome) needs { Wire } fails { Fail } {
     let _ = c.eval_top(js_recorder())?
 }
@@ -469,7 +501,6 @@ fn record_uninstall(mut c: Chrome) needs { Wire } fails { Fail } {
     let _ = c.eval_top("if(window.__orlok_rec_off)window.__orlok_rec_off();1")?
 }
 
-/// Takes the events queued since the last drain out of the page.
 fn record_drain(mut c: Chrome) -> Vec<std.json.Value> needs { Wire } fails { Fail } {
     let v = c.eval_top("window.__orlok_rec_q?window.__orlok_rec_q.splice(0):[]")?
     let out: Vec<std.json.Value> = []
@@ -482,7 +513,6 @@ fn record_drain(mut c: Chrome) -> Vec<std.json.Value> needs { Wire } fails { Fai
     move out
 }
 
-/// The best TEXT for the element `q` finds, which match it is, and an outline left on the page.
 fn best_locator(mut c: Chrome, q: str, nth: u64) -> (str, u64) needs { World } fails { Fail } {
     let code = js_locator(q, nth, c.state.frame.part)
     let r = c.eval(code)?
@@ -501,24 +531,32 @@ fn handle_locator(mut c: Chrome, ask: Ask) needs { World } fails { Fail } {
     say(if nth > 0 { "$loc --nth ${nth + 1}" } else { move loc })
 }
 
-/// Prints commands as a person uses the page, until the window closes, `$dir/record.stop` appears
-/// (`orlok record stop`), or Chrome goes away. A navigation no recorded action caused is an `open`;
-/// one a click caused is left to that click, so replaying does not open the page twice. Lines also
-/// land in `out`, which is how the tests read them.
-fn record_loop(mut c: Chrome, dir: str, mut out: Vec<str>, live: bool) needs { World } {
+struct RecordOutput {
+    lines: Vec<str> = [],
+    live: bool = false,
+}
+
+fn RecordOutput.push(mut o: RecordOutput, line: str) needs { std.sys.Stdio } {
+    o.lines.push(line.clone())
+    if o.live { say(line) }
+}
+
+struct RecordLoop {
+    installed: str,
+    last_url: str,
+    pending_nav: str = "",
+    ticks: u64 = 0,
+}
+
+fn record_loop(mut c: Chrome, dir: str, mut output: RecordOutput) needs { World } {
     let stop = "$dir/record.stop"
     let first = try { c.eval_top("location.href")? } catch { Fail { .. } => std.json.Value.Null }
     let home_url = first.as_str() ?? ""
     if !home_url.is_empty() && home_url != "about:blank" {
-        let line = "open ${word(home_url)}"
-        out.push(line.clone())
-        if live { say(line) }
+        output.push("open ${BatchCodec.encode(home_url)}")
     }
     if (try record_install(mut c)).is_err() { return }
-    let installed = home_url.clone()
-    let last_url = home_url.clone()
-    let pending_nav = ""
-    let ticks = 0u64
+    let state = RecordLoop { installed: home_url.clone(), last_url: home_url.clone() }
     let dead = false
     while !dead {
         let until = std.sys.Clock.now() + 60 * MS
@@ -528,7 +566,7 @@ fn record_loop(mut c: Chrome, dir: str, mut out: Vec<str>, live: bool) needs { W
                 noticed = true
                 if m.get_view("id") is .None {
                     if text_of(m, "method") == "Page.frameNavigated" && text_of(m, "params.frame.parentId").is_empty() {
-                        pending_nav = text_of(m, "params.frame.url")
+                        state.pending_nav = text_of(m, "params.frame.url")
                     }
                     let _ = try c.note(m)
                 }
@@ -538,35 +576,29 @@ fn record_loop(mut c: Chrome, dir: str, mut out: Vec<str>, live: bool) needs { W
         }
         if dead { break }
         let evs: Vec<std.json.Value> = try { record_drain(mut c)? } catch { Fail { .. } => [] }
-        let moved = !pending_nav.is_empty()
+        let moved = !state.pending_nav.is_empty()
         if moved {
-            if evs.is_empty() && pending_nav != "about:blank" && pending_nav != last_url {
-                let line = "open ${word(pending_nav)}"
-                out.push(line.clone())
-                if live { say(line) }
+            if evs.is_empty() && state.pending_nav != "about:blank" && state.pending_nav != state.last_url {
+                output.push("open ${BatchCodec.encode(state.pending_nav)}")
             }
-            last_url = pending_nav.clone()
-            pending_nav = ""
+            state.last_url = state.pending_nav.clone()
+            state.pending_nav = ""
         }
         let i = 0u64
         while i < evs.len() {
             let line = rec_line(evs[i].clone())
-            if !line.is_empty() {
-                out.push(line.clone())
-                if live { say(line) }
-            }
+            if !line.is_empty() { output.push(line) }
             i = i + 1
         }
-        // Only look at the URL when something happened; an idle poll has nothing new to install to.
         if noticed || moved || !evs.is_empty() {
             let cur = try { c.eval_top("location.href")? } catch { Fail { .. } => std.json.Value.Null }
             let cur_url = cur.as_str() ?? ""
-            if !cur_url.is_empty() && cur_url != "about:blank" && cur_url != installed {
-                if (try record_install(mut c)).is_ok() { installed = cur_url.clone() }
+            if !cur_url.is_empty() && cur_url != "about:blank" && cur_url != state.installed {
+                if (try record_install(mut c)).is_ok() { state.installed = cur_url.clone() }
             }
         }
-        ticks = ticks + 1
-        if ticks % 80 == 0 { touch(dir, 0) }
+        state.ticks = state.ticks + 1
+        if state.ticks % 80 == 0 { touch(dir, 0) }
         if there(stop) { break }
     }
     let _ = try record_uninstall(mut c)
@@ -575,8 +607,8 @@ fn record_loop(mut c: Chrome, dir: str, mut out: Vec<str>, live: bool) needs { W
 
 fn handle_record(mut c: Chrome, dir: str) needs { World } {
     let _ = try std.sys.Fs.remove("$dir/record.stop")
-    let out: Vec<str> = []
-    record_loop(mut c, dir, mut out, true)
+    let output = RecordOutput { live: true }
+    record_loop(mut c, dir, mut output)
 }
 
 fn handle_record_stop(dir: str) needs { World } fails { Fail } {

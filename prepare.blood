@@ -1,7 +1,5 @@
 namespace orlok
 
-/// Gives a window its own clock. `at` freezes the date there; otherwise it runs `shift` ms away from the real one.
-/// `by` also moves the timers the page has started since, and those that are now due fire once.
 const CLOCK: str = r##"(W,at,shift,by)=>{
 const K=Symbol.for("orlok.clock");let k=W[K];
 if(!k){
@@ -22,7 +20,6 @@ if(!k){
 }
 k.at=at;k.shift=shift;if(by)k.skip(by);return k}"##
 
-/// Works out the new clock from the saved one, sets it in the page and its frames, and returns it as JSON.
 const SET_CLOCK: str = r##"(op,arg,s)=>{
 const had=!!window[Symbol.for("orlok.clock")],real=clock(window,s.at??null,s.shift||0,0).real();
 let at=s.at??null,shift=s.shift||0,by=0;
@@ -36,117 +33,87 @@ fn json_of(s: str) -> std.json.Value {
     try { std.json.decode_value_bytes(s, 50)? } catch { std.json.Bad { .. } => std.json.Value.Null }
 }
 
-/// Stat data older than this is safe to trust: a rewrite gets a newer timestamp even on a
-/// filesystem with coarse timestamp ticks. Fresh files are re-read until they settle.
 const CACHE_MARGIN_NS: i64 = 50000000
 
 fn note_name(i: u64) -> str {
     if i == 0 { "scripts.json" } else if i == 1 { "clock.json" } else if i == 2 { "routes.json" } else if i == 3 { "auth.json" } else if i == 4 { "proxy.json" } else { "insecure" }
 }
 
-fn pad20(v: u64) -> str {
-    let digits = "$v"
-    if digits.len() >= 20 { return move digits }
-    let zeros = "00000000000000000000"
-    let pad = zeros[0..20 - digits.len()]
-    "$pad$digits"
+@derive(Copy)
+struct FileStamp {
+    modified: u64 = 0,
+    changed: u64 = 0,
+    len: u64 = 0,
+    inode: u64 = 0,
 }
 
-/// Mask of the notes that exist and their stat fingerprints, captured before reading them.
-/// `provisional` is true when a timestamp is still fresh enough that another write in the same
-/// clock tick could leave it unchanged; such a cache entry is only used to skip re-sending.
-fn fingerprint_fields(dir: str) -> (bool, bool, str, str) needs { std.sys.Fs, std.sys.Clock } {
-    let dst = try { std.sys.Fs.stat(dir)? } catch { std.sys.IoError { .. } => return (false, false, "", "") }
+fn stamp_of(st: std.sys.Stat) -> FileStamp {
+    FileStamp { modified: st.modified.ns.to_u64(), changed: st.changed.ns.to_u64(), len: st.len, inode: st.inode }
+}
+
+fn same_stamp(a: FileStamp, b: FileStamp) -> bool {
+    a.modified == b.modified && a.changed == b.changed && a.len == b.len && a.inode == b.inode
+}
+
+struct Fingerprint {
+    ok: bool = false,
+    provisional: bool = false,
+    dir: FileStamp = FileStamp {},
+    notes: Vec<Option<FileStamp>> = [],
+}
+
+struct PreparedCache {
+    valid: bool = false,
+    has_notes: bool = false,
+    provisional: bool = false,
+    hash: u64 = 0,
+    dir: FileStamp = FileStamp {},
+    notes: Vec<Option<FileStamp>> = [],
+}
+
+fn cache_fingerprint(dir: str) -> Fingerprint needs { std.sys.Fs, std.sys.Clock } {
+    let dst = try { std.sys.Fs.stat(dir)? } catch { std.sys.IoError { .. } => return Fingerprint {} }
     let now = std.sys.Clock.wall().ns
     let provisional = !settled(dst, now)
-    let mask = ""
-    let tail = "|${dst.modified.ns.to_u64()}|${dst.changed.ns.to_u64()}|${dst.len}|${dst.inode}|"
+    let notes: Vec<Option<FileStamp>> = []
     let i = 0u64
     while i < 6 {
         let p = "$dir/${note_name(i)}"
         match (try std.sys.Fs.stat(p)) {
             .Ok(st) => {
                 if !settled(st, now) { provisional = true }
-                mask = "${mask}1"
-                tail = "$tail${st.modified.ns.to_u64()}|${st.changed.ns.to_u64()}|${st.len}|${st.inode}|"
+                notes.push(.Some(stamp_of(st)))
             }
-            .Err(_) => mask = "${mask}0",
+            .Err(_) => notes.push(.None),
         }
         i = i + 1
     }
-    (true, provisional, move mask, move tail)
+    Fingerprint { ok: true, provisional: provisional, dir: stamp_of(dst), notes: move notes }
 }
 
-fn take_num(s: str, mut at: u64, delim: u8) -> Option<u64> {
-    let start = at
-    while at < s.len() && s.byte(at) != delim { at = at + 1 }
-    if at >= s.len() { return .None }
-    let v = try { std.num.parse_u64(s[start..at])? } catch { _ => return .None }
-    at = at + 1
-    .Some(v)
-}
-
-/// True when the cached fingerprint still matches the notes and is old enough to trust.
-fn cache_hit(cached: str, dir: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    // flag(1) + provisional(1) + mask(6) + hash(20) + '|' + fields
-    if cached.len() < 29 { return false }
-    if cached.byte(0) != 48u8 && cached.byte(0) != 49u8 { return false }
-    if cached.byte(1) != 48u8 { return false }
-    if cached.byte(28) != 124u8 { return false }
+fn cache_hit(cached: PreparedCache, dir: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if !cached.valid || cached.provisional || cached.notes.len() != 6 { return false }
     let now = std.sys.Clock.wall().ns
     let dst = try { std.sys.Fs.stat(dir)? } catch { std.sys.IoError { .. } => return false }
     if !settled(dst, now) { return false }
-    let at = 29u64
-    let .Some(dm) = take_num(cached, mut at, 124u8) else { return false }
-    if dm != dst.modified.ns.to_u64() { return false }
-    let .Some(dc) = take_num(cached, mut at, 124u8) else { return false }
-    if dc != dst.changed.ns.to_u64() { return false }
-    let .Some(dl) = take_num(cached, mut at, 124u8) else { return false }
-    if dl != dst.len { return false }
-    let .Some(di) = take_num(cached, mut at, 124u8) else { return false }
-    if di != dst.inode { return false }
+    if !same_stamp(cached.dir, stamp_of(dst)) { return false }
     let i = 0u64
     while i < 6 {
-        let m = cached.byte(2 + i)
-        if m != 48u8 && m != 49u8 { return false }
-        if m == 49u8 {
-            let st = try { std.sys.Fs.stat("$dir/${note_name(i)}")? } catch { std.sys.IoError { .. } => return false }
-            if !settled(st, now) { return false }
-            let .Some(fm) = take_num(cached, mut at, 124u8) else { return false }
-            if fm != st.modified.ns.to_u64() { return false }
-            let .Some(fc) = take_num(cached, mut at, 124u8) else { return false }
-            if fc != st.changed.ns.to_u64() { return false }
-            let .Some(fl) = take_num(cached, mut at, 124u8) else { return false }
-            if fl != st.len { return false }
-            let .Some(fi) = take_num(cached, mut at, 124u8) else { return false }
-            if fi != st.inode { return false }
+        match cached.notes[i] {
+            .Some(want) => {
+                let st = try { std.sys.Fs.stat("$dir/${note_name(i)}")? } catch { std.sys.IoError { .. } => return false }
+                if !settled(st, now) { return false }
+                if !same_stamp(want, stamp_of(st)) { return false }
+            }
+            .None => {}
         }
         i = i + 1
     }
-    at == cached.len()
+    true
 }
 
 fn settled(st: std.sys.Stat, now: i64) -> bool {
     now - st.modified.ns >= CACHE_MARGIN_NS && now - st.changed.ns >= CACHE_MARGIN_NS
-}
-
-fn cached_hash(cached: str) -> Option<u64> {
-    // flag(1) + provisional(1) + mask(6) + hash(20) + '|' + fields
-    if cached.len() < 29 || cached.byte(28) != 124u8 { return .None }
-    if cached.byte(0) != 48u8 && cached.byte(0) != 49u8 { return .None }
-    if cached.byte(1) != 48u8 && cached.byte(1) != 49u8 { return .None }
-    let i = 2u64
-    while i < 8 {
-        let m = cached.byte(i)
-        if m != 48u8 && m != 49u8 { return .None }
-        i = i + 1
-    }
-    try { .Some(std.num.parse_u64(cached[8..28])?) } catch { _ => .None }
-}
-
-fn cache_has_notes(c: Chrome) -> bool {
-    // The nonempty note flag from the cache, for whether Fetch may already be enabled.
-    !c.state.net.prepared.is_empty() && c.state.net.prepared.byte(0) == 49u8
 }
 
 fn content_hash(scripts: str, clock: str, routes: str, auth: str, proxy: str, insecure: str) -> u64 {
@@ -174,17 +141,12 @@ fn str_map_of(raw: str) -> Map<str, str> {
     move out
 }
 
-/// Brings the connection up to date with the saved scripts, clock, routes, logins and certificate choice.
-/// Without any of them it sends nothing. A cheap stat cache in `c.state.net.prepared` skips re-reading the
-/// notes while they are unchanged; any change in contents or metadata invalidates it.
 fn prepare(mut c: Chrome, dir: str) needs { World } fails { Fail } {
     if cache_hit(c.state.net.prepared, dir) { return }
-    let had = cache_has_notes(c)
-    let has_old = false
-    let old_hash = 0u64
-    let old = cached_hash(c.state.net.prepared)
-    if old is .Some(h) { old_hash = move h; has_old = true }
-    let (fields_ok, provisional, mask, tail) = fingerprint_fields(dir)
+    let had = c.state.net.prepared.valid && c.state.net.prepared.has_notes
+    let has_old = c.state.net.prepared.valid
+    let old_hash = c.state.net.prepared.hash
+    let fp = cache_fingerprint(dir)
     let scripts = note_of(dir, "scripts.json")
     let clock = note_of(dir, "clock.json")
     let routes = note_of(dir, "routes.json")
@@ -193,11 +155,11 @@ fn prepare(mut c: Chrome, dir: str) needs { World } fails { Fail } {
     let insecure = note_of(dir, "insecure")
     let h = content_hash(scripts, clock, routes, auth, proxy, insecure)
     let nonempty = !scripts.is_empty() || !clock.is_empty() || !routes.is_empty() || !auth.is_empty() || !proxy.is_empty() || !insecure.is_empty()
-    let flag = if nonempty { "1" } else { "0" }
-    let pflag = if provisional { "1" } else { "0" }
-    let stored = if fields_ok { "$flag$pflag$mask${pad20(h)}$tail" } else { "" }
-    // Metadata-only changes (a touch, or a new unrelated file in the directory) keep the same
-    // content hash: refresh the cache without sending anything to the page, as before.
+    let stored = if fp.ok {
+        PreparedCache { valid: true, has_notes: nonempty, provisional: fp.provisional, hash: h, dir: fp.dir, notes: fp.notes.clone() }
+    } else {
+        PreparedCache {}
+    }
     if has_old && old_hash == h {
         c.state.net.prepared = move stored
         return
@@ -213,7 +175,6 @@ fn prepare(mut c: Chrome, dir: str) needs { World } fails { Fail } {
     while true {
         let .Some(s) = at_index(all, i) else { break }
         i = i + 1
-        // Two connections can be open for a moment, and each adds the script; only the first may run it.
         run_first(mut c, "(()=>{const k=Symbol.for('orlok.script.$i');if(window[k])return;Object.defineProperty(window,k,{value:1});\n${s.as_str() ?? ""}\n})()")?
     }
     if !insecure.is_empty() { let _ = c.post("Security.setIgnoreCertificateErrors", "{\"ignore\":true}")? }
@@ -230,7 +191,6 @@ fn run_first(mut c: Chrome, code: str) needs { Wire } fails { Fail } {
     c.state.net.scripts.push(text_of(r, "identifier"))
 }
 
-/// After a change: this connection picks it up, and a daemon that still has the old settings makes way.
 fn changed(mut c: Chrome, dir: str) needs { World } fails { Fail } {
     if !c.warm { stop_daemon(dir) }
     prepare(mut c, dir)?
@@ -267,7 +227,6 @@ fn handle_script(mut c: Chrome, ask: Ask, dir: str) needs { World } fails { Fail
     say("added script ${all.len()}; it runs from the next page load")
 }
 
-/// Milliseconds in `90s`, `5m`, `2h`, `1d` or plain `250`.
 fn span(s: str) -> Option<u64> {
     for (unit, ms) in [("ms", 1u64), ("s", 1000), ("m", 60000), ("h", 3600000), ("d", 86400000)] {
         if s.ends_with(unit) {
@@ -312,7 +271,6 @@ fn handle_clock(mut c: Chrome, ask: Ask, dir: str) needs { World } fails { Fail 
     say("clock ${text_of(k, "now")}")
 }
 
-/// Never prints the password.
 fn handle_auth(mut c: Chrome, ask: Ask, dir: str) needs { World } fails { Fail } {
     let n = ask.words.len()
     if n == 1 {
@@ -342,8 +300,6 @@ fn handle_auth(mut c: Chrome, ask: Ask, dir: str) needs { World } fails { Fail }
     say("will sign in as ${ask.words[1]}")
 }
 
-/// Splits `[scheme://][user:password@]host:port` into what Chrome is started with and the login.
-/// The login is not put on Chrome's command line, where other users could read it.
 fn split_proxy(s: str) -> Option<Map<str, str>> {
     let cut = s.split("://")
     if cut.len() > 2 { return .None }
@@ -372,7 +328,6 @@ fn plain(s: str) -> str {
     move out
 }
 
-/// Keeps `--insecure` and `--proxy` of an `open` for the pages after it. Only a new Chrome can get another proxy.
 fn keep_options(ask: Ask, dir: str, started: bool) needs { std.sys.Fs } fails { Fail } {
     if ask.insecure { keep_note(dir, "insecure", "1")? }
     if ask.proxy.is_empty() { return }
@@ -383,7 +338,6 @@ fn keep_options(ask: Ask, dir: str, started: bool) needs { std.sys.Fs } fails { 
     save_str_map("$dir/proxy.json", map)?
 }
 
-/// Persisted dialog policy (`accept`, `dismiss`, or `prompt TEXT`).
 fn handle_dialog(ask: Ask, dir: str) needs { World } fails { Fail } {
     if ask.words.len() < 2 { fail Fail { msg: "usage: orlok dialog accept|dismiss|prompt TEXT|reset" } }
     let sub = ask.words[1].clone()
