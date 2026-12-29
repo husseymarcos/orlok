@@ -1000,7 +1000,7 @@ fn page_steps(bin: str, dir: str, html: str, what: str) -> str needs { World } f
     defer Chrome.hang_up(move c)
     try { std.sys.write_text("$dir/page.html", html)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
     let _ = open(mut c, "$dir/page.html", "", .None, dir)?
-    if what == "prefs" { pref_steps(mut c, dir)? } else if what == "follow" { follow_steps(mut c, dir)? } else if what == "kept" { kept_steps(mut c, dir)? } else { phone_steps(mut c, dir)? }
+    if what == "prefs" { pref_steps(mut c, dir)? } else if what == "follow" { follow_steps(mut c, dir)? } else if what == "kept" { kept_steps(mut c, dir)? } else if what == "offline" { offline_steps(mut c, dir)? } else { phone_steps(mut c, dir)? }
 }
 
 const SCREEN: str = "[innerWidth,screen.width,devicePixelRatio,navigator.maxTouchPoints,navigator.userAgent.includes('iPhone'),window.kept].join()"
@@ -1056,6 +1056,23 @@ test "browser: preferences, locale and permissions add up until reset" {
     provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         assert with_page(bin, "<h1>Hi</h1>", "prefs")? == "true|1 1 1 1 es-AR 0,5 granted denied|true|as before"
+    }
+}
+
+fn offline_steps(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
+    act_attached(mut c, parse(["emulate", "offline"])?, "", dir)?
+    let off = seen_by(mut c, "''+navigator.onLine")?
+    act_attached(mut c, parse(["emulate", "online"])?, "", dir)?
+    let on = seen_by(mut c, "''+navigator.onLine")?
+    act_attached(mut c, parse(["emulate", "reset"])?, "", dir)?
+    "$off|$on"
+}
+
+@tag("browser")
+test "browser: emulate online restores network after emulate offline" {
+    provide { std.sys.Host, StdoutOutSink } {
+        let bin = browser()
+        assert with_page(bin, "<h1>Hi</h1>", "offline")? == "false|true"
     }
 }
 
