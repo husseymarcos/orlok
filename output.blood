@@ -1,5 +1,92 @@
 namespace orlok
 
+@derive(std.Json)
+struct SeeItemOut {
+    @std.Json(rename: "ref") ref_: str = "",
+    kind: str = "",
+    text: str = "",
+    depth: u64 = 0,
+}
+
+@derive(std.Json)
+struct TabOut {
+    index: u64 = 0,
+    active: bool = false,
+    url: str = "",
+    title: str = "",
+}
+
+@derive(std.Json)
+struct NetOut {
+    index: u64 = 0,
+    method: str = "",
+    status: str = "",
+    url: str = "",
+}
+
+@derive(std.Json)
+struct ConsoleOut {
+    level: str = "",
+    text: str = "",
+}
+
+@derive(std.Json)
+struct OutPayload {
+    kind: str = "",
+    url: str = "",
+    title: str = "",
+    items: Vec<SeeItemOut> = [],
+    tabs: Vec<TabOut> = [],
+    entries: Vec<NetOut> = [],
+    console: Vec<ConsoleOut> = [],
+    message: str = "",
+    notes: Vec<str> = [],
+}
+
+shareable service OutputSinkControl {
+    fn payloads() -> Vec<OutPayload>;
+}
+
+service OutputSink default StdoutOutSink {
+    fn text(s: str);
+    fn payload(p: OutPayload);
+    fn deposit(p: OutPayload);
+}
+
+layer StdoutOutSink: OutputSink needs { std.sys.Stdio } {
+    fn text(s: str) {
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$s\n"))
+    }
+    fn payload(_p: OutPayload) {}
+    fn deposit(_p: OutPayload) {}
+}
+
+struct OutSinkState {
+    payloads: Vec<OutPayload> = [],
+}
+
+layer JsonOutSink: OutputSink, OutputSinkControl needs { std.sys.Stdio } {
+    let state: std.sync.Shared<std.sync.Mutex<OutSinkState>> = std.sync.Shared.new_mutex<OutSinkState>(OutSinkState {})
+    fn text(s: str) {
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$s\n"))
+    }
+    fn payload(p: OutPayload) {
+        std.sync.Shared.with_mutex(state, |mut st: OutSinkState| {
+            st.payloads.push(p.clone())
+        })
+    }
+    fn deposit(p: OutPayload) {
+        std.sync.Shared.with_mutex(state, |mut st: OutSinkState| {
+            st.payloads.push(p.clone())
+        })
+    }
+    fn payloads() -> Vec<OutPayload> {
+        std.sync.Shared.with_mutex(state, |mut st: OutSinkState| {
+            st.payloads.clone()
+        })
+    }
+}
+
 fn drop_trailing_newline(s: str) -> str {
     if s.ends_with("\n") { s[0..s.len() - 1].clone() } else { s.clone() }
 }
@@ -18,16 +105,16 @@ fn split_error(err: str) -> (str, Vec<str>) {
     (lines[at][7..lines[at].len()].clone(), move notes)
 }
 
-fn see_item_json(line: str) -> str {
+fn see_item_of(line: str) -> Option<SeeItemOut> {
     let i = 0u64
     while i < line.len() && line.byte(i) == 32u8 { i = i + 1 }
     let depth = i / 2
     let rest = line[i..line.len()]
-    if rest.len() < 3 || rest.byte(0) != 101u8 { return "" }
+    if rest.len() < 3 || rest.byte(0) != 101u8 { return .None }
     let sp = 1u64
     while sp < rest.len() && rest.byte(sp) >= 48u8 && rest.byte(sp) <= 57u8 { sp = sp + 1 }
-    if sp == 1 || sp >= rest.len() || rest.byte(sp) != 32u8 { return "" }
-    let r = rest[0..sp]
+    if sp == 1 || sp >= rest.len() || rest.byte(sp) != 32u8 { return .None }
+    let r = rest[0..sp].clone()
     let body = rest[sp + 1..rest.len()]
     let kind = "text"
     let label = body.clone()
@@ -49,76 +136,64 @@ fn see_item_json(line: str) -> str {
             label = body[after..body.len()].clone()
         }
     }
-    "{\"ref\":${quote(r)},\"kind\":${quote(kind)},\"text\":${quote(label)},\"depth\":$depth}"
+    .Some(SeeItemOut { ref_: r, kind: kind, text: label, depth: depth })
 }
 
-fn extra_result_json(command: str, text: str) -> str {
-    if command == "see" {
-        let lines = text.lines()
-        if lines.is_empty() { return "" }
-        let start = 0u64
-        let url_field = ""
-        let title_field = ""
-        if lines.len() >= 2 && see_item_json(lines[0]).is_empty() && !lines[0].starts_with("(") && !lines[0].starts_with("+ ") && !lines[0].starts_with("- ") && !lines[0].starts_with("url: ") && !lines[0].starts_with("title: ") {
-            url_field = ",\"url\":${quote(lines[0])}"
-            title_field = ",\"title\":${quote(lines[1])}"
-            start = 2
-        }
-        let items: Vec<str> = []
-        for idx in start..lines.len() {
-            let ln = lines[idx]
-            let item = see_item_json(if ln.starts_with("+ ") { ln[2..ln.len()].clone() } else { ln.clone() })
-            if !item.is_empty() { items.push(move item) }
-        }
-        return "$url_field$title_field,\"items\":[${std.text.join(items, ",")}]"
+fn see_payload(text: str) -> OutPayload {
+    let p = OutPayload { kind: "see" }
+    let lines = text.lines()
+    if lines.is_empty() { return move p }
+    let start = 0u64
+    if lines.len() >= 2 && see_item_of(lines[0]) is .None && !lines[0].starts_with("(") && !lines[0].starts_with("+ ") && !lines[0].starts_with("- ") && !lines[0].starts_with("url: ") && !lines[0].starts_with("title: ") {
+        p.url = lines[0].clone()
+        p.title = lines[1].clone()
+        start = 2
     }
-    if command == "tabs" {
-        let items: Vec<str> = []
-        for ln in text.lines() {
-            if ln.is_empty() || ln.starts_with("(") { continue }
-            let active = ln.starts_with("*")
-            let body = if active || ln.starts_with(" ") { ln[1..ln.len()].trim().clone() } else { ln.trim().clone() }
-            let sp = find_byte(body, 32u8)
-            if sp <= 0 { continue }
-            let idx = std.num.parse_u64(body[0..sp.to_u64()]) ?? 0
-            if idx == 0 { continue }
-            let rest = body[sp.to_u64()..body.len()].trim()
-            let parts = rest.split("  ")
-            let url = parts[0]
-            let title = if parts.len() > 1 { parts[1] } else { "" }
-            items.push("{\"index\":$idx,\"active\":$active,\"url\":${quote(url)},\"title\":${quote(title)}}")
-        }
-        return ",\"tabs\":[${std.text.join(items, ",")}]"
+    for idx in start..lines.len() {
+        let ln = lines[idx]
+        let raw = if ln.starts_with("+ ") { ln[2..ln.len()].clone() } else { ln.clone() }
+        if see_item_of(raw) is .Some(item) { p.items.push(item) }
     }
-    if command == "network" {
-        let items: Vec<str> = []
-        for ln in text.lines() {
-            let parts = ln.split(" ")
-            if parts.len() < 4 { continue }
-            let idx = std.num.parse_u64(parts[0]) ?? 0
-            if idx == 0 { continue }
-            let url = std.text.join(parts[3..parts.len()].to_vec(), " ")
-            items.push("{\"index\":$idx,\"method\":${quote(parts[1])},\"status\":${quote(parts[2])},\"url\":${quote(url)}}")
-        }
-        if !items.is_empty() { return ",\"entries\":[${std.text.join(items, ",")}]" }
-        return ""
+    move p
+}
+
+fn payload_extra(p: OutPayload) -> str {
+    if p.kind == "see" {
+        let url_field = if p.url.is_empty() { "" } else { ",\"url\":${quote(p.url)},\"title\":${quote(p.title)}" }
+        return "$url_field,\"items\":${std.json.encode(p.items)}"
     }
-    if command == "console" {
-        let items: Vec<str> = []
-        for ln in text.lines() {
-            if ln.is_empty() || ln.starts_with("(") || ln == "cleared console log" { continue }
-            let sp = find_byte(ln, 32u8)
-            let level = if sp > 0 { ln[0..sp.to_u64()].clone() } else { "log" }
-            let msg = if sp > 0 { ln[sp.to_u64() + 1..ln.len()].clone() } else { ln.clone() }
-            items.push("{\"level\":${quote(level)},\"text\":${quote(msg)}}")
-        }
-        if !items.is_empty() { return ",\"entries\":[${std.text.join(items, ",")}]" }
-        return ""
+    if p.kind == "tabs" {
+        return ",\"tabs\":${std.json.encode(p.tabs)}"
+    }
+    if p.kind == "network" {
+        let empty = p.entries.is_empty()
+        if empty { return "" }
+        return ",\"entries\":${std.json.encode(p.entries)}"
+    }
+    if p.kind == "console" {
+        let empty = p.console.is_empty()
+        if empty { return "" }
+        return ",\"entries\":${std.json.encode(p.console)}"
     }
     ""
 }
 
-fn envelope(ok: bool, command: str, code: u64, text: str, message: str, notes: Vec<str>) -> str {
+fn find_error_payload(payloads: Vec<OutPayload>) -> Option<OutPayload> {
+    for p in payloads {
+        if p.kind == "error" { return .Some(p.clone()) }
+    }
+    .None
+}
+
+fn find_result_payload(payloads: Vec<OutPayload>, command: str) -> Option<OutPayload> {
+    let found: Option<OutPayload> = .None
+    for p in payloads {
+        if p.kind == command { found = .Some(p.clone()) }
+    }
+    move found
+}
+
+fn envelope(ok: bool, command: str, code: u64, text: str, message: str, notes: Vec<str>, payload: Option<OutPayload>) -> str {
     let list = "[]"
     if !notes.is_empty() {
         let quoted: Vec<str> = []
@@ -126,7 +201,10 @@ fn envelope(ok: bool, command: str, code: u64, text: str, message: str, notes: V
         list = "[${std.text.join(quoted, ",")}]"
     }
     if ok {
-        let extra = extra_result_json(command, text)
+        let extra = match payload {
+            .Some(p) => if p.kind == command { payload_extra(p) } else { "" },
+            .None => "",
+        }
         return "{\"ok\":true,\"command\":${quote(command)},\"exit\":$code,\"result\":{\"text\":${quote(text)}$extra},\"notes\":$list}"
     }
     let partial = if text.is_empty() { "" } else { ",\"text\":${quote(text)}" }
@@ -168,11 +246,11 @@ fn main_json(raw: Vec<str>) -> u8 needs { World } {
         }
     }
     let code = 0u64
-    let command = ""
     let failure = ""
     let out_text = ""
     let err_text = ""
-    provide { std.sys.Stdio.Capture } {
+    let payloads: Vec<OutPayload> = []
+    provide { std.sys.Stdio.Capture, JsonOutSink } {
         if !feed.is_empty() { feed_captured(feed.view_of()) }
         try {
             code = execute_cli(raw)?.to_u64()
@@ -185,17 +263,22 @@ fn main_json(raw: Vec<str>) -> u8 needs { World } {
         let (o, e) = captured()
         out_text = move o
         err_text = move e
+        payloads = OutputSinkControl.payloads()
     }
-    if command.is_empty() { command = first_word(raw) }
+    let command = first_word(raw)
     if command.is_empty() && help_requested(raw) { command = "help" }
     let shown: view str = if out_text.ends_with("\n") { out_text[0..out_text.len() - 1] } else { out_text }
-    let (message, notes) = if code == 0 {
+    let structured_error = find_error_payload(payloads)
+    let (message, notes) = if structured_error is .Some(ep) {
+        (ep.message, ep.notes)
+    } else if code == 0 {
         ("", if err_text.is_empty() { [] } else { err_text.lines() })
     } else if failure.is_empty() {
         split_error(err_text)
     } else {
         (failure, err_text.lines())
     }
-    say(envelope(code == 0, command, code, shown, message, notes))
+    let result_payload = find_result_payload(payloads, command)
+    say(envelope(code == 0, command, code, shown, message, notes, result_payload))
     code.to_u8()
 }

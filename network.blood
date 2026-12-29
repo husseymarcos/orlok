@@ -204,14 +204,7 @@ fn bytes_str(mut out: std.bytes.Bytes) -> str {
 
 fn json_str_array(items: Vec<str>) -> str {
     let out = std.bytes.Bytes.with_capacity(2 + items.len() * 8)
-    out.push_byte(91u8)
-    let first = true
-    for it in items {
-        if !first { out.push_byte(44u8) }
-        first = false
-        push_q(mut out, it)
-    }
-    out.push_byte(93u8)
+    push_str_array_json(mut out, items)
     bytes_str(mut out)
 }
 
@@ -295,9 +288,44 @@ fn glob_match(pat: str, text: str) -> bool {
     pi == pb.len()
 }
 
+@derive(std.Json)
+struct RouteJson {
+    pattern: str = "",
+    abort: bool = false,
+    status: u64 = 0,
+    @std.Json(rename: "contentType") content_type: str = "",
+    body: str = "",
+    method: str = "",
+    @std.Json(rename: "respHeaders") resp_headers: Vec<str> = [],
+    @std.Json(rename: "delayMs") delay_ms: u64 = 0,
+    through: bool = false,
+    replace: Vec<str> = [],
+}
+
 fn load_routes(dir: str) -> Vec<RouteRule> needs { std.sys.Fs } {
     let out: Vec<RouteRule> = []
     let raw = try { std.sys.Fs.read_text("$dir/routes.json")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => return move out }
+    let parsed: Result<Vec<RouteJson>, std.json.Bad> = try std.json.decode<Vec<RouteJson>>(raw)
+    match parsed {
+        .Ok(v) => {
+            for j in v {
+                out.push(RouteRule {
+                    pattern: j.pattern.clone(),
+                    abort: j.abort,
+                    status: j.status,
+                    content_type: j.content_type.clone(),
+                    body: j.body.clone(),
+                    method: j.method.clone(),
+                    resp_headers: parse_headers(j.resp_headers.clone()),
+                    delay_ms: j.delay_ms,
+                    through: j.through,
+                    replace: parse_replacements(j.replace.clone()),
+                })
+            }
+            return move out
+        }
+        .Err(_) => {}
+    }
     let doc = try { std.json.decode_value_bytes(std.bytes.of_str(raw), 50)? } catch { std.json.Bad { .. } => return move out }
     let i = 0u64
     while true {
@@ -320,17 +348,42 @@ fn load_routes(dir: str) -> Vec<RouteRule> needs { std.sys.Fs } {
 }
 
 fn save_routes(dir: str, rules: Vec<RouteRule>) needs { std.sys.Fs } fails { Fail } {
-    let s = "["
+    let need = 2u64 + rules.len() * 128
+    for r in rules {
+        need = need + str_len(r.pattern) + str_len(r.content_type) + str_len(r.body) + str_len(r.method)
+        for h in r.resp_headers { need = need + str_len(h.name) + str_len(h.value) + 16 }
+        for x in r.replace { need = need + str_len(x.old) + str_len(x.new) + 8 }
+    }
+    let out = std.bytes.Bytes.with_capacity(need)
+    out.push_byte(91u8)
     let first = true
     for r in rules {
-        if !first { s = "$s," }
+        if !first { out.push_byte(44u8) }
         first = false
-        let headers = header_lines(r.resp_headers.clone())
-        let replacements = replacement_lines(r.replace.clone())
-        s = "$s{\"pattern\":${quote(r.pattern)},\"abort\":${r.abort},\"status\":${r.status},\"contentType\":${quote(r.content_type)},\"body\":${quote(r.body)},\"method\":${quote(r.method)},\"respHeaders\":${json_str_array(headers)},\"delayMs\":${r.delay_ms},\"through\":${r.through},\"replace\":${json_str_array(replacements)}}"
+        out.push_str("{\"pattern\":")
+        push_q(mut out, r.pattern)
+        out.push_str(",\"abort\":")
+        push_bool(mut out, r.abort)
+        out.push_str(",\"status\":")
+        out.push_u64(r.status)
+        out.push_str(",\"contentType\":")
+        push_q(mut out, r.content_type)
+        out.push_str(",\"body\":")
+        push_q(mut out, r.body)
+        out.push_str(",\"method\":")
+        push_q(mut out, r.method)
+        out.push_str(",\"respHeaders\":")
+        push_str_array_json(mut out, header_lines(r.resp_headers.clone()))
+        out.push_str(",\"delayMs\":")
+        out.push_u64(r.delay_ms)
+        out.push_str(",\"through\":")
+        push_bool(mut out, r.through)
+        out.push_str(",\"replace\":")
+        push_str_array_json(mut out, replacement_lines(r.replace.clone()))
+        out.push_byte(125u8)
     }
-    s = "$s]"
-    if !write_fast("$dir/routes.json", s) { fail Fail { msg: "could not write routes" } }
+    out.push_byte(93u8)
+    if !write_bytes_fast("$dir/routes.json", out.view_of()) { fail Fail { msg: "could not write routes" } }
 }
 
 fn route_line(r: RouteRule) -> str {
@@ -419,15 +472,23 @@ fn handle_route(ask: Ask, dir: str) needs { World } fails { Fail } {
 fn apply_routes(mut c: Chrome, dir: str) needs { World } fails { Fail } {
     let rules = load_routes(dir)
     let logins = !c.state.net.auth.is_empty() || (c.state.net.proxy.get("user") ?? "") != ""
-    let pats = if logins { "[{\"urlPattern\":\"*\"}" } else { "[" }
+    let need = 32u64 + rules.len() * 64
+    for r in rules { need = need + str_len(r.pattern) }
+    let pats_b = std.bytes.Bytes.with_capacity(need)
+    if logins { pats_b.push_str("[{\"urlPattern\":\"*\"}") } else { pats_b.push_byte(91u8) }
     let first = !logins
     for r in rules {
-        if !first { pats = "$pats," }
+        if !first { pats_b.push_byte(44u8) }
         first = false
         let stage = if r.through && changes_real(r) { "Response" } else { "Request" }
-        pats = "$pats{\"urlPattern\":${quote(r.pattern)},\"requestStage\":\"$stage\"}"
+        pats_b.push_str("{\"urlPattern\":")
+        push_q(mut pats_b, r.pattern)
+        pats_b.push_str(",\"requestStage\":")
+        push_q(mut pats_b, stage)
+        pats_b.push_byte(125u8)
     }
-    pats = "$pats]"
+    pats_b.push_byte(93u8)
+    let pats = bytes_str(mut pats_b)
     let none = rules.is_empty()
     c.state.net.routes = move rules
     if none && !logins { return }
@@ -812,7 +873,9 @@ fn b64_decoded_len(s: str) -> u64 {
 }
 
 fn har_into(mut out: std.bytes.Bytes, entries: Vec<NetEntry>) {
-    out.push_str("{\"log\":{\"version\":\"1.2\",\"creator\":{\"name\":\"orlok\",\"version\":\"0.2.0\"},\"pages\":[{\"id\":\"page_1\",\"startedDateTime\":")
+    out.push_str("{\"log\":{\"version\":\"1.2\",\"creator\":{\"name\":\"orlok\",\"version\":")
+    push_q(mut out, VERSION)
+    out.push_str("},\"pages\":[{\"id\":\"page_1\",\"startedDateTime\":")
     let started = if entries.is_empty() { iso_from_epoch(0.0) } else { iso_from_epoch(entries[0].started_wall) }
     push_q(mut out, started)
     out.push_str(",\"title\":\"\",\"pageTimings\":{}}],\"entries\":[")
@@ -1028,6 +1091,25 @@ fn summary_status(s: NetSummary) -> str {
     if s.failed { "FAILED (${s.error})" } else if s.status > 0 { "${s.status}" } else { "pending" }
 }
 
+fn parse_net_log_line(line: str, n: u64) -> Option<NetOut> {
+    let sp1 = find_byte(line, 32u8)
+    if sp1 <= 0 { return .None }
+    let method = line[0..sp1.to_u64()].clone()
+    let rest = line[sp1.to_u64() + 1..line.len()].trim()
+    if rest.starts_with("FAILED (") {
+        let close = find_byte(rest, 41u8)
+        if close < 0 { return .None }
+        let cu = close.to_u64()
+        let url = rest[cu + 1..rest.len()].trim()
+        if url.is_empty() { return .None }
+        return .Some(NetOut { index: n, method: method, status: rest[0..cu + 1].clone(), url: url.clone() })
+    }
+    let sp2 = find_byte(rest, 32u8)
+    if sp2 <= 0 { return .None }
+    let su = sp2.to_u64()
+    .Some(NetOut { index: n, method: method, status: rest[0..su].clone(), url: rest[su + 1..rest.len()].clone() })
+}
+
 fn handle_network_list(dir: str) needs { World } {
     let raw = try { std.sys.Fs.read_text("$dir/network.json")? } catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
     if !raw.is_empty() {
@@ -1036,6 +1118,7 @@ fn handle_network_list(dir: str) needs { World } {
             .Ok(sums) => {
                 if !sums.is_empty() {
                     let out = std.bytes.Bytes.with_capacity(sums.len() * 64)
+                    let entries: Vec<NetOut> = []
                     for i in 0..sums.len() {
                         if i > 0 { out.push_byte(10u8) }
                         out.push_u64(i + 1)
@@ -1045,21 +1128,26 @@ fn handle_network_list(dir: str) needs { World } {
                         out.push_str(summary_status(sums[i]))
                         out.push_byte(32u8)
                         out.push_str(sums[i].url)
+                        entries.push(NetOut { index: i + 1, method: sums[i].method.clone(), status: summary_status(sums[i]), url: sums[i].url.clone() })
                     }
                     say(bytes_str(mut out))
+                    OutputSink.payload(OutPayload { kind: "network", entries: move entries })
                     return
                 }
             }
             .Err(_) => {}
         }
-        let entries = load_entries(dir)
-        if !entries.is_empty() {
-            let out = std.bytes.Bytes.with_capacity(entries.len() * 64)
-            for i in 0..entries.len() {
+        let loaded = load_entries(dir)
+        if !loaded.is_empty() {
+            let out = std.bytes.Bytes.with_capacity(loaded.len() * 64)
+            let entries: Vec<NetOut> = []
+            for i in 0..loaded.len() {
                 if i > 0 { out.push_byte(10u8) }
-                out.push_str(entry_line(entries[i].clone(), i + 1))
+                out.push_str(entry_line(loaded[i].clone(), i + 1))
+                entries.push(NetOut { index: i + 1, method: loaded[i].method.clone(), status: entry_status(loaded[i].clone()), url: loaded[i].url.clone() })
             }
             say(bytes_str(mut out))
+            OutputSink.payload(OutPayload { kind: "network", entries: move entries })
             return
         }
     }
@@ -1070,6 +1158,7 @@ fn handle_network_list(dir: str) needs { World } {
     }
     let lines = text.lines()
     let out = std.bytes.Bytes.with_capacity(text.len() + lines.len() * 8)
+    let entries: Vec<NetOut> = []
     let i = 0u64
     for l in lines {
         i = i + 1
@@ -1077,6 +1166,8 @@ fn handle_network_list(dir: str) needs { World } {
         out.push_u64(i)
         out.push_byte(32u8)
         out.push_str(l)
+        if parse_net_log_line(l.clone(), i) is .Some(e) { entries.push(e) }
     }
     say(bytes_str(mut out))
+    OutputSink.payload(OutPayload { kind: "network", entries: move entries })
 }

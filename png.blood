@@ -51,9 +51,16 @@ fn write_chunk(mut out: std.bytes.Bytes, kind: str, data: [u8], table: [u64]) {
 fn adler32(data: [u8]) -> (u64, u64) {
     let a = 1u64
     let b = 0u64
-    for byte in data {
-        a = (a + byte.to_u64()) % 65521
-        b = (b + a) % 65521
+    let at = 0u64
+    while at < data.len() {
+        let end = if at + 5552 < data.len() { at + 5552 } else { data.len() }
+        while at < end {
+            a = a + data[at].to_u64()
+            b = b + a
+            at = at + 1
+        }
+        a = a % 65521
+        b = b % 65521
     }
     (a, b)
 }
@@ -254,7 +261,7 @@ fn inflate(data: [u8], expected: u64) -> Option<Vec<u8>> {
     let pos = 2u64
     let acc = 0u64
     let nbits = 0u64
-    let out: Vec<u8> = []
+    let out: Vec<u8> = Vec.with_capacity<u8>(expected)
     let done = false
     while !done {
         let bfinal = get_bits(data, mut pos, mut acc, mut nbits, 1)?
@@ -359,65 +366,138 @@ fn png_decode(data: [u8]) -> Option<Png> {
     let stride = w * channels
     let .Some(raw) = inflate(idat.view_of(), h * (stride + 1)) else { return .None }
     let rgba = std.bytes.Bytes.with_capacity(w * h * 4)
-    let prev: Vec<u8> = Vec.filled(stride, 0u8)
     for y in 0..h {
         let base = y * (stride + 1)
         let ftype = raw[base]
         if ftype > 4u8 { return .None }
-        let row = raw.slice(base + 1, base + 1 + stride)
+        let rstart = base + 1
+        let pstart = if y > 0 { base - stride } else { 0u64 }
         if ftype == 1u8 {
             let i = channels
             while i < stride {
-                row[i] = ((row[i].to_u64() + row[i - channels].to_u64()) & 255u64).to_u8()
+                raw[rstart + i] = ((raw[rstart + i].to_u64() + raw[rstart + i - channels].to_u64()) & 255u64).to_u8()
                 i = i + 1
             }
         } else if ftype == 2u8 {
-            for i in 0..stride {
-                row[i] = ((row[i].to_u64() + prev[i].to_u64()) & 255u64).to_u8()
+            let i = 0u64
+            while i < stride {
+                let p = if y > 0 { raw[pstart + i].to_u64() } else { 0 }
+                raw[rstart + i] = ((raw[rstart + i].to_u64() + p) & 255u64).to_u8()
+                i = i + 1
             }
         } else if ftype == 3u8 {
-            for i in 0..stride {
-                let a = if i >= channels { row[i - channels].to_u64() } else { 0 }
-                row[i] = ((row[i].to_u64() + (a + prev[i].to_u64()) / 2) & 255u64).to_u8()
+            let i = 0u64
+            while i < stride {
+                let a = if i >= channels { raw[rstart + i - channels].to_u64() } else { 0 }
+                let p = if y > 0 { raw[pstart + i].to_u64() } else { 0 }
+                raw[rstart + i] = ((raw[rstart + i].to_u64() + (a + p) / 2) & 255u64).to_u8()
+                i = i + 1
             }
         } else if ftype == 4u8 {
-            for i in 0..stride {
-                let a = if i >= channels { row[i - channels].to_u64() } else { 0 }
-                let c = if i >= channels { prev[i - channels].to_u64() } else { 0 }
-                row[i] = ((row[i].to_u64() + paeth(a, prev[i].to_u64(), c)) & 255u64).to_u8()
+            let i = 0u64
+            while i < stride {
+                let a = if i >= channels { raw[rstart + i - channels].to_u64() } else { 0 }
+                let p = if y > 0 { raw[pstart + i].to_u64() } else { 0 }
+                let c = if i >= channels && y > 0 { raw[pstart + i - channels].to_u64() } else { 0 }
+                raw[rstart + i] = ((raw[rstart + i].to_u64() + paeth(a, p, c)) & 255u64).to_u8()
+                i = i + 1
             }
         }
         if channels == 4 {
-            rgba.push_bytes(row.view_of())
+            rgba.push_bytes(raw.view_of()[rstart..rstart + stride])
         } else if channels == 3 {
             let x = 0u64
             while x < stride {
-                rgba.push_byte(row[x])
-                rgba.push_byte(row[x + 1])
-                rgba.push_byte(row[x + 2])
+                rgba.push_byte(raw[rstart + x])
+                rgba.push_byte(raw[rstart + x + 1])
+                rgba.push_byte(raw[rstart + x + 2])
                 rgba.push_byte(255u8)
                 x = x + 3
             }
         } else if channels == 1 {
-            for v in row {
+            let x = 0u64
+            while x < stride {
+                let v = raw[rstart + x]
                 rgba.push_byte(v)
                 rgba.push_byte(v)
                 rgba.push_byte(v)
                 rgba.push_byte(255u8)
+                x = x + 1
             }
         } else {
             let x = 0u64
             while x < stride {
-                rgba.push_byte(row[x])
-                rgba.push_byte(row[x])
-                rgba.push_byte(row[x])
-                rgba.push_byte(row[x + 1])
+                rgba.push_byte(raw[rstart + x])
+                rgba.push_byte(raw[rstart + x])
+                rgba.push_byte(raw[rstart + x])
+                rgba.push_byte(raw[rstart + x + 1])
                 x = x + 2
             }
         }
-        prev = move row
     }
     .Some(Png { w, h, rgba: std.bytes.Bytes.into_vec(move rgba) })
+}
+
+fn put_bits(mut out: std.bytes.Bytes, mut acc: u64, mut nbits: u64, v: u64, n: u64) {
+    acc = acc | (v << nbits)
+    nbits = nbits + n
+    while nbits >= 8 {
+        out.push_byte((acc & 255u64).to_u8())
+        acc = acc >> 8
+        nbits = nbits - 8
+    }
+}
+
+fn put_huff(mut out: std.bytes.Bytes, mut acc: u64, mut nbits: u64, code: u64, n: u64) {
+    put_bits(mut out, mut acc, mut nbits, reverse_low(code, n), n)
+}
+
+fn fixed_lit(sym: u64) -> (u64, u64) {
+    let code = if sym < 144 { 48u64 + sym } else if sym < 256 { 400u64 + (sym - 144) } else if sym < 280 { sym - 256 } else { 192u64 + (sym - 280) }
+    let n = if sym < 144 { 8u64 } else if sym < 256 { 9 } else if sym < 280 { 7 } else { 8 }
+    (code, n)
+}
+
+fn emit_match(mut out: std.bytes.Bytes, mut acc: u64, mut nbits: u64, length: u64, dist: u64, lbase: [u64], lext: [u64], dbase: [u64], dext: [u64]) {
+    let lsym = 285u64
+    let lebits = 0u64
+    let leval = 0u64
+    if length < 258 {
+        let li = 0u64
+        while li < 29 {
+            if length >= lbase[li] {
+                lsym = 257 + li
+                lebits = lext[li]
+                leval = length - lbase[li]
+            }
+            li = li + 1
+        }
+    }
+    let (lcode, ln) = fixed_lit(lsym)
+    put_huff(mut out, mut acc, mut nbits, lcode, ln)
+    if lebits > 0 { put_bits(mut out, mut acc, mut nbits, leval, lebits) }
+    let dsym = 0u64
+    let di = 0u64
+    while di < 30 {
+        if dist >= dbase[di] { dsym = di }
+        di = di + 1
+    }
+    put_huff(mut out, mut acc, mut nbits, dsym, 5)
+    if dext[dsym] > 0 { put_bits(mut out, mut acc, mut nbits, dist - dbase[dsym], dext[dsym]) }
+}
+
+fn match_len_at(src: [u8], at: u64, dist: u64) -> u64 {
+    let len = 0u64
+    let limit = if src.len() - at < 258 { src.len() - at } else { 258u64 }
+    while len < limit {
+        if src[at + len] != src[at + len - dist] { break }
+        len = len + 1
+    }
+    len
+}
+
+fn hash3(a: u8, b: u8, c: u8) -> u64 {
+    (((a.to_u64() << 10) ^ (b.to_u64() << 5) ^ c.to_u64()) & 32767u64)
 }
 
 fn png_encode(w: u64, h: u64, rgba: [u8]) -> Vec<u8> {
@@ -434,26 +514,62 @@ fn png_encode(w: u64, h: u64, rgba: [u8]) -> Vec<u8> {
     ihdr.push_byte(0u8)
     ihdr.push_byte(0u8)
     write_chunk(mut out, "IHDR", ihdr.view_of(), table.view_of())
-    let raw = std.bytes.Bytes.with_capacity(h * (1 + w * 4))
+    let rawb = std.bytes.Bytes.with_capacity(h * (1 + w * 4))
     for y in 0..h {
-        raw.push_byte(0u8)
-        raw.push_bytes(rgba[y * w * 4..(y + 1) * w * 4])
+        rawb.push_byte(0u8)
+        rawb.push_bytes(rgba[y * w * 4..(y + 1) * w * 4])
     }
-    let z = std.bytes.Bytes.with_capacity(raw.len() + raw.len() / 65535 * 5 + 6)
+    let raw = std.bytes.Bytes.into_vec(move rawb)
+    let rowlen = 1 + w * 4
+    let lbase: Vec<u64> = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+    let lext: Vec<u64> = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+    let dbase: Vec<u64> = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+    let dext: Vec<u64> = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+    let z = std.bytes.Bytes.with_capacity(raw.len() / 4 + 1024)
     z.push_byte(120u8)
     z.push_byte(1u8)
+    let acc = 0u64
+    let nbits = 0u64
+    put_bits(mut z, mut acc, mut nbits, 1, 1)
+    put_bits(mut z, mut acc, mut nbits, 1, 2)
+    let heads: Vec<i64> = Vec.filled(32768, -1i64)
     let at = 0u64
-    while true {
-        let left = raw.len() - at
-        let take = if left > 65535 { 65535u64 } else { left }
-        let last = at + take == raw.len()
-        z.push_byte(if last { 1u8 } else { 0u8 })
-        put_le16(mut z, take)
-        put_le16(mut z, 65535 - take)
-        z.push_bytes(raw.view_of()[at..at + take])
-        at = at + take
-        if last { break }
+    while at < raw.len() {
+        let best_len = 0u64
+        let best_dist = 0u64
+        if at + 2 < raw.len() {
+            let hh = hash3(raw[at], raw[at + 1], raw[at + 2])
+            let hpos = heads[hh]
+            heads[hh] = at.to_i64()
+            let hd = if hpos >= 0 { at - hpos.to_u64() } else { 0u64 }
+            let cand: Vec<u64> = [4u64, 1u64, rowlen, hd]
+            for dist in cand {
+                if dist == 0 || dist > at || dist > 32768 { continue }
+                let len = match_len_at(raw.view_of(), at, dist)
+                if len > best_len {
+                    best_len = len
+                    best_dist = dist
+                    if best_len == 258 { break }
+                }
+            }
+            if best_len >= 4 || (best_len == 3 && best_dist <= 1024) {
+                emit_match(mut z, mut acc, mut nbits, best_len, best_dist, lbase.view_of(), lext.view_of(), dbase.view_of(), dext.view_of())
+                at = at + best_len
+                continue
+            }
+        }
+        let (code, n) = fixed_lit(raw[at].to_u64())
+        put_huff(mut z, mut acc, mut nbits, code, n)
+        at = at + 1
     }
+    let (ecode, en) = fixed_lit(256)
+    put_huff(mut z, mut acc, mut nbits, ecode, en)
+    while nbits >= 8 {
+        z.push_byte((acc & 255u64).to_u8())
+        acc = acc >> 8
+        nbits = nbits - 8
+    }
+    if nbits > 0 { z.push_byte((acc & 255u64).to_u8()) }
     let (a, b) = adler32(raw.view_of())
     put_be32(mut z, b * 65536 + a)
     write_chunk(mut out, "IDAT", z.view_of(), table.view_of())
@@ -491,6 +607,31 @@ fn png_difference(bw: u64, bh: u64, base: [u8], cw: u64, ch: u64, shot: [u8]) ->
         }
     }
     (count, std.bytes.Bytes.into_vec(move out))
+}
+
+fn png_diff_count(bw: u64, bh: u64, base: [u8], cw: u64, ch: u64, shot: [u8]) -> u64 {
+    let count = 0u64
+    let limit = if bw < cw { bw } else { cw }
+    for y in 0..ch {
+        let x = 0u64
+        if y < bh {
+            let si = y * cw * 4
+            let bi = y * bw * 4
+            while x < limit {
+                if base[bi] != shot[si] || base[bi + 1] != shot[si + 1] || base[bi + 2] != shot[si + 2] || base[bi + 3] != shot[si + 3] {
+                    count = count + 1
+                }
+                si = si + 4
+                bi = bi + 4
+                x = x + 1
+            }
+        }
+        while x < cw {
+            count = count + 1
+            x = x + 1
+        }
+    }
+    count
 }
 
 fn crc32(data: [u8]) -> u64 {
@@ -542,13 +683,14 @@ fn apng_bytes(frames: Vec<(u64, Vec<u8>)>) -> Option<std.bytes.Bytes> {
         parsed.push(move p)
     }
     let out = std.bytes.Bytes.new()
+    let table = crc_table()
     let sig: [u8] = [137u8, 80, 78, 71, 13, 10, 26, 10]
     out.push_bytes(sig)
-    push_chunk(mut out, "IHDR", parsed[0].0)
+    write_chunk(mut out, "IHDR", parsed[0].0, table.view_of())
     let head = std.bytes.Bytes.new()
     push_u32_be(mut head, frames.len())
     push_u32_be(mut head, 0)
-    push_chunk(mut out, "acTL", head.view_of())
+    write_chunk(mut out, "acTL", head.view_of(), table.view_of())
     let seq = 0u64
     for i in 0..frames.len() {
         let delay = if frames.len() < 2 { 100 } else {
@@ -566,20 +708,20 @@ fn apng_bytes(frames: Vec<(u64, Vec<u8>)>) -> Option<std.bytes.Bytes> {
         fc.push_u16_be(1000u16)
         fc.push_byte(0u8)
         fc.push_byte(0u8)
-        push_chunk(mut out, "fcTL", fc.view_of())
+        write_chunk(mut out, "fcTL", fc.view_of(), table.view_of())
         seq = seq + 1
         for idat in parsed[i].1 {
             if i == 0 {
-                push_chunk(mut out, "IDAT", idat)
+                write_chunk(mut out, "IDAT", idat, table.view_of())
             } else {
                 let fd = std.bytes.Bytes.new()
                 push_u32_be(mut fd, seq)
                 fd.push_bytes(idat)
-                push_chunk(mut out, "fdAT", fd.view_of())
+                write_chunk(mut out, "fdAT", fd.view_of(), table.view_of())
                 seq = seq + 1
             }
         }
     }
-    push_chunk(mut out, "IEND", [])
+    write_chunk(mut out, "IEND", [], table.view_of())
     .Some(move out)
 }

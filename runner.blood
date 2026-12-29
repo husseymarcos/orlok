@@ -143,12 +143,6 @@ fn parse_test_text_impl(text: str, stem: str, validate: bool) -> OneFile {
     OneFile { name: move name, retries: retries, has_retries: has_retries, body: OneFileBody.Steps { steps: move steps } }
 }
 
-fn abs_path(p: str) -> str needs { std.sys.Fs } {
-    if p.starts_with("/") { return std.path.normalize(p) }
-    let cwd = try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { .. } => return p.clone() }
-    std.path.normalize("$cwd/$p")
-}
-
 fn is_dir(path: str) -> bool needs { std.sys.Fs } {
     (try std.sys.Fs.list(path)).is_ok()
 }
@@ -255,23 +249,30 @@ fn failure_body(o: TestOutcome) -> str {
 fn junit_report(suite: str, outcomes: Vec<TestOutcome>) -> str {
     let failures = 0u64
     let total_ms = 0u64
+    let need = 512u64 + outcomes.len() * 256
     for o in outcomes {
         if !o.ok { failures = failures + 1 }
         total_ms = total_ms + o.ms
+        need = need + o.rel.len() + o.name.len() + o.message.len() + o.shot.len() + o.console_file.len() + o.network_file.len()
     }
     let n = outcomes.len()
     let head = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<testsuites tests=\"$n\" failures=\"$failures\" errors=\"0\" skipped=\"0\" time=\"${secs_str(total_ms)}\">\n"
     let suit = "  <testsuite name=\"${xml_escape(suite)}\" tests=\"$n\" failures=\"$failures\" errors=\"0\" skipped=\"0\" time=\"${secs_str(total_ms)}\">\n"
-    let body = ""
+    let body = std.bytes.Bytes.with_capacity(need)
+    body.push_str(head)
+    body.push_str(suit)
     for o in outcomes {
         let case = "    <testcase classname=\"${xml_escape(o.rel)}\" name=\"${xml_escape(o.name)}\" time=\"${secs_str(o.ms)}\""
         if o.ok {
-            body = "$body$case/>\n"
+            body.push_str(case)
+            body.push_str("/>\n")
         } else {
-            body = "$body$case>\n      <failure message=\"${xml_escape(o.message)}\" type=\"failure\">${xml_escape(failure_body(o.clone()))}</failure>\n    </testcase>\n"
+            body.push_str(case)
+            body.push_str(">\n      <failure message=\"${xml_escape(o.message)}\" type=\"failure\">${xml_escape(failure_body(o.clone()))}</failure>\n    </testcase>\n")
         }
     }
-    "${head}${suit}${body}  </testsuite>\n</testsuites>\n"
+    body.push_str("  </testsuite>\n</testsuites>\n")
+    bytes_str(mut body)
 }
 
 fn needs_workdir(setup_steps: Vec<Vec<str>>, steps: Vec<Vec<str>>) -> bool {
@@ -296,22 +297,10 @@ fn keep_artifacts(mut c: Chrome, dir: str, base: str, dim: str) needs { World } 
     let _ = write_fast("$base.network.log", read_text_or("$dir/network.log", "(no network activity)\n"))
 }
 
-fn prep_test_session(mut c: Chrome, dir: str) needs { World } fails { Fail } {
-    if borrowed(dir) is .None {
-        let ctx = c.state.context.clone()
-        let in_ctx = if ctx.is_empty() { "" } else { "\"browserContextId\":${quote(ctx)}," }
-        let _ = c.post("Browser.setDownloadBehavior", "{${in_ctx}\"behavior\":\"allow\",\"downloadPath\":${quote("$dir/downloads")},\"eventsEnabled\":true}")?
-    }
-    apply_headers(mut c, dir, "")?
-    apply_emulation(mut c, dir)?
-    prepare(mut c, dir)?
-    let _ = try resume_video(mut c, dir)
-}
-
 fn open_test_session(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
     load_my_entries(mut c, dir)
     let dim = new_tab(mut c, "", .None, dir)?
-    prep_test_session(mut c, dir)?
+    prep_active(mut c, dir, "")?
     navigate_to(mut c, "about:blank", true)?
     warm_tab(mut c)?
     say("about:blank  ")
