@@ -668,11 +668,12 @@ fn history_step(mut c: Chrome, delta: i64) needs { World } fails { Fail } {
     if target < 0 { fail Fail { msg: "already at the start of history" } }
     let .Some(entry) = at_index(entries, target.to_u64()) else { fail Fail { msg: "already at the end of history" } }
     let eid = num_of(entry, "id").to_i64()
+    let target = text_of(entry, "url")
     c.state.nav.loaded = false
     c.state.nav.loading = Set.new<str>()
     let _ = c.call("Page.navigateToHistoryEntry", "{\"entryId\":$eid}")?
     c.settle()?
-    let at = if !c.state.nav.page_url.is_empty() { "${c.state.nav.page_url}  ${c.state.nav.page_title}" } else { c.eval("location.href+\"  \"+document.title")?.as_str() ?? "" }
+    let at = if !c.state.nav.page_url.is_empty() { "${c.state.nav.page_url}  ${c.state.nav.page_title}" } else { nav_at(mut c, target) }
     say(at)
 }
 
@@ -705,6 +706,19 @@ fn nav_href(mut c: Chrome) -> str needs { Wire, std.sys.Clock } {
         std.sys.Clock.sleep(std.time.millis(10))
     }
     move href
+}
+
+// The "url  title" line a navigation reports. A page that keeps reloading
+// destroys its context under a single eval, so retry through the teardown
+// and fall back rather than fail the navigation for a torn-down read.
+fn nav_at(mut c: Chrome, fallback: str) -> str needs { Wire, std.sys.Clock } {
+    let at = ""
+    for _ in 0..20 {
+        at = try { c.eval_top("location.href+\"  \"+document.title")?.as_str() ?? "" } catch { Fail { .. } => "" }
+        if !at.is_empty() { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    if at.is_empty() { fallback.clone() } else { move at }
 }
 
 fn navigate_to(mut c: Chrome, to: str, fresh: bool) -> str needs { World } fails { Fail } {
@@ -755,7 +769,7 @@ fn navigate_to(mut c: Chrome, to: str, fresh: bool) -> str needs { World } fails
         if live.is_empty() || live == url || live != before || attempt == 2 { break }
         attempt = attempt + 1
     }
-    let at = if !c.state.nav.page_url.is_empty() { "${c.state.nav.page_url}  ${c.state.nav.page_title}" } else { c.eval("location.href+\"  \"+document.title")?.as_str() ?? "" }
+    let at = if !c.state.nav.page_url.is_empty() { "${c.state.nav.page_url}  ${c.state.nav.page_title}" } else { nav_at(mut c, url) }
     let code = c.state.nav.status
     if code == 0 { move at } else { "$code $at" }
 }
@@ -852,7 +866,7 @@ fn find(mut c: Chrome, q: str, typing: bool, val: str, nth: u64, append: bool) -
 
 fn report(mut c: Chrome, did: str, hit: std.json.Value) needs { World } fails { Fail } {
     let name = text_of(hit, "name")
-    let at = if !c.state.nav.page_url.is_empty() { c.state.nav.page_url.clone() } else { c.eval_top("location.href")?.as_str() ?? "" }
+    let at = if !c.state.nav.page_url.is_empty() { c.state.nav.page_url.clone() } else { nav_href(mut c) }
     say("$did $name  ($at)")
 }
 
