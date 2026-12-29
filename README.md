@@ -1,3 +1,5 @@
+[![BloodPkg](https://bloodpkg.org/badge/husseymarcos/orlok.svg)](https://bloodpkg.org/pkg/husseymarcos/orlok/)
+
 <p align="center">
   <img src="brand/banner.svg" alt="Orlok — the browser your agent drives. A terminal shows orlok open, see, click, expect and console commands running against localhost." />
 </p>
