@@ -2873,21 +2873,35 @@ test "test files are discovered under a folder, and setup steps load" {
     }
 }
 
-fn test_files_flow(root: str) -> (TestOutcome, TestOutcome, TestOutcome, bool, bool, str) needs { World } fails { Fail, std.sys.IoError } {
+fn test_files_setup(root: str) -> (str, Vec<Vec<str>>) needs { World } fails { Fail, std.sys.IoError } {
     let page = "$root/page.html"
     std.sys.write_text(page.clone(), "<title>Shop</title><button id=go onclick=\"localStorage.k='yes';document.title='Done'\">Go</button>")?
     let setup: Vec<Vec<str>> = [["open", page.clone()]]
-    let host = "$root/+g"
+    ("$root/+g", setup)
+}
+
+fn test_files_retry_flow(root: str) -> (TestOutcome, TestOutcome, bool, bool, str) needs { World } fails { Fail, std.sys.IoError } {
+    let (host, setup) = test_files_setup(root.clone())?
     let good = run_test_file("$root/s1", host.clone(), setup.clone(), [["click", "Go"], ["expect", "title", "Done"], ["expect", "Go", "visible"]], 0, "$root/art-good")
     let bad = run_test_file("$root/s2", host.clone(), setup.clone(), [["expect", "MissingThing", "visible", "--timeout", "300"]], 1, "$root/art-bad")
-    let leaked = run_test_file("$root/s2", host.clone(), setup.clone(), [["storage", "delete", "k"]], 0, "$root/art-leak")
     let shot_ok = match try std.sys.Fs.read("$root/art-bad.png") {
         .Ok(bytes) => (png_decode(bytes.view_of())).is_some(),
         .Err(_) => false,
     }
     let net = read_text_or("$root/art-bad.network.log", "")
     let gone = !there("$root/art-good.png") && !there("$root/s1") && !there("$root/+g")
-    (good, bad, leaked, shot_ok, gone, net)
+    (good, bad, shot_ok, gone, net)
+}
+
+fn test_files_leak_flow(root: str) -> (TestOutcome, TestOutcome, bool) needs { World } fails { Fail, std.sys.IoError } {
+    let (host, setup) = test_files_setup(root.clone())?
+    let setter = run_test_file("$root/s1", host.clone(), setup.clone(), [["click", "Go"]], 0, "$root/art-set")
+    let leaked = run_test_file("$root/s2", host.clone(), setup.clone(), [["storage", "delete", "k"]], 0, "$root/art-leak")
+    let shot_ok = match try std.sys.Fs.read("$root/art-leak.png") {
+        .Ok(bytes) => (png_decode(bytes.view_of())).is_some(),
+        .Err(_) => false,
+    }
+    (setter, leaked, shot_ok)
 }
 
 @tag("browser")
@@ -2896,9 +2910,9 @@ test "browser: test files run in their own sessions, retry, and keep failure art
         let _ = browser()
         let tmp = std.r#test.TempDir.new()?
         let root = tmp.path()
-        let got: Option<(TestOutcome, TestOutcome, TestOutcome, bool, bool, str)> = try test_files_flow(root.clone())
+        let got: Option<(TestOutcome, TestOutcome, bool, bool, str)> = try test_files_retry_flow(root.clone())
         std.r#test.TempDir.close(move tmp)?
-        let .Some((good, bad, leaked, shot_ok, gone, net)) = got else { fail Fail { msg: "could not run the test files" } }
+        let .Some((good, bad, shot_ok, gone, net)) = got else { fail Fail { msg: "could not run the test files" } }
         std.r#test.assert_msg(good.ok, "good file failed: ${good.message}")
         assert good.attempts == 1
         assert !bad.ok
@@ -2909,9 +2923,23 @@ test "browser: test files run in their own sessions, retry, and keep failure art
         assert bad.network_file.ends_with("art-bad.network.log")
         assert shot_ok
         assert net.contains("page.html")
+        assert gone
+    }
+}
+
+@tag("browser")
+test "browser: test files do not leak storage between their own sessions" {
+    provide { std.sys.Host, StdoutOutSink } {
+        let _ = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let got: Option<(TestOutcome, TestOutcome, bool)> = try test_files_leak_flow(root.clone())
+        std.r#test.TempDir.close(move tmp)?
+        let .Some((setter, leaked, shot_ok)) = got else { fail Fail { msg: "could not run the test files" } }
+        std.r#test.assert_msg(setter.ok, "setter file failed: ${setter.message}")
         assert !leaked.ok
         assert leaked.message.contains("has no k")
-        assert gone
+        assert shot_ok
     }
 }
 
@@ -3451,6 +3479,24 @@ test "settle through a scripted Chrome reads the page address, and notes events 
     }
 }
 
+test "a page that keeps replacing itself bails out of settle after two churning windows" {
+    provide { std.sys.Host, StdoutOutSink } {
+        let c = Chrome.scripted()?
+        errdefer Chrome.hang_up(move c)
+        let (bail1, _, seen1, again1) = nav_churn(c, 0, 0, false)
+        assert !bail1 && seen1 == 0 && !again1
+        c.state.nav.loads = 10
+        let (bail2, _, seen2, again2) = nav_churn(c, 0, 0, false)
+        assert !bail2 && seen2 == 10 && again2
+        let (bail3, _, _, _) = nav_churn(c, 0, 0, true)
+        assert bail3
+        let now = std.sys.Clock.now()
+        let (bail4, at4, seen4, again4) = nav_churn(c, now, 0, true)
+        assert !bail4 && at4 == now && seen4 == 0 && again4
+        Chrome.hang_up(move c)
+    }
+}
+
 fn fast_find_budget(mut c: Chrome) {
     c.state.nav.settled_at = 1
 }
@@ -3697,28 +3743,45 @@ fn stress_redirects(bin: str, dir: str) -> str needs { World } fails { Fail } {
     got?
 }
 
-fn redirect_steps(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
+fn stress_loop(bin: str, dir: str) -> str needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    let got = try loop_steps(mut c, dir)
+    let _ = try c.call("Browser.close", "{}")
+    got?
+}
+
+fn redirect_pages(dir: str) needs { World } fails { Fail } {
     try { std.sys.write_text("$dir/page.html", "<title>Start</title><meta http-equiv=refresh content=\"0.2;url=two.html\"><h1>Start</h1>")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
     try { std.sys.write_text("$dir/two.html", "<title>Two</title><h1>Landed</h1><button id=j>Jump</button><script>j.onclick=()=>setTimeout(()=>location.href='three.html',100)</script>")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write page two" } }
     try { std.sys.write_text("$dir/three.html", "<title>Three</title><h1>Arrived</h1>")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write page three" } }
     try { std.sys.write_text("$dir/loop.html", "<title>Loop</title><meta http-equiv=refresh content=\"0.1;url=loop.html\"><h1>Looping</h1>")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the loop page" } }
+}
+
+fn redirect_steps(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
+    redirect_pages(dir)?
     let _ = open(mut c, "$dir/page.html", "", .None, dir)?
     wait_for(mut c, "Landed", false, false, 5000)?
     act_attached(mut c, parse(["click", "Jump"])?, "1280x800", dir)?
     wait_for(mut c, "Arrived", false, false, 5000)?
     let title = c.eval("document.title")?.as_str() ?? ""
     let third = c.state.nav.page_url.ends_with("three.html")
+    "$title|$third"
+}
+
+fn loop_steps(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
+    redirect_pages(dir)?
     let began = std.sys.Clock.now()
     let _ = open(mut c, "$dir/loop.html", "", .None, dir)?
     let loop_ms = (std.sys.Clock.now() - began) / MS
     navigate(mut c, "$dir/three.html", false)?
     wait_for(mut c, "Arrived", false, false, 5000)?
     let back = c.eval("document.title")?.as_str() ?? ""
-    "$title|$third|${loop_ms < 15000}|$back"
+    "${loop_ms < PATIENCE}|$back"
 }
 
 @tag("browser")
-test "browser: stress meta refresh, script redirects, and a refresh loop that still settles" {
+test "browser: stress meta refresh and a script redirect land on the final page" {
     provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         let tmp = std.r#test.TempDir.new()?
@@ -3730,7 +3793,24 @@ test "browser: stress meta refresh, script redirects, and a refresh loop that st
             std.sys.Clock.sleep(std.time.millis(30))
         }
         std.r#test.TempDir.close(move tmp)?
-        assert got? == "Three|true|true|Three"
+        assert got? == "Three|true"
+    }
+}
+
+@tag("browser")
+test "browser: stress a refresh loop settles fast and can be left" {
+    provide { std.sys.Host, StdoutOutSink } {
+        let bin = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let dir = "$root/b"
+        let got = try stress_loop(bin, dir)
+        for _ in 0..100 {
+            if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
+            std.sys.Clock.sleep(std.time.millis(30))
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert got? == "true|Three"
     }
 }
 

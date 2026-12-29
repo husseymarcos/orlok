@@ -383,8 +383,10 @@ reuses the open browser.
 - A request or event stream that never finishes does not hang Orlok: once the load has been stuck for
   about 3 seconds the page settles anyway, and if it is still loading after 10 seconds the command
   notes `the page was still loading after 10 seconds` and carries on with what is on screen. For a
-  hard budget, `wait` and `expect` take `--timeout MS` and fail at it. Redirect loops (meta refresh or
-  script) settle the same way, and the next `open` recovers the session.
+  hard budget, `wait` and `expect` take `--timeout MS` and fail at it. A page that keeps reloading
+  itself (a meta-refresh or script loop) can never go quiet, so after about 2 seconds of continuous
+  reloading the command notes `the page kept reloading, so it never settled` and carries on; the
+  next `open` recovers the session from the loop page.
 - `orlok emulate offline` blocks real requests (`fetch` fails, `navigator.onLine` is `false`);
   `orlok emulate online` restores them.
 - If a framed page navigates while you are inside it, the next command re-enters the frame where it
