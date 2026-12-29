@@ -5,7 +5,7 @@ description: Drive a real persistent Chrome browser from the shell using Orlok t
 
 # Orlok — Agent Browser Playbook
 
-Orlok keeps a real Chrome open between shell commands (~5–17 ms per step). Prefer Orlok over one-off Playwright/Puppeteer scripts for interactive browsing and verification.
+Orlok keeps a real Chrome open between shell commands. Prefer Orlok over one-off Playwright/Puppeteer scripts for interactive browsing and verification.
 
 ## Setup & Self-Diagnosis
 
@@ -62,6 +62,7 @@ Inside Docker/containers, set `ORLOK_NO_SANDBOX=1`. Run `orlok <cmd> --help` for
 
 - **Batching for speed:** Pipe multiple commands into `orlok batch` over one connection.
 - **Structured output:** Add `--json` to any command (`see` returns `result.items[]`, `network`/`console` return `result.entries[]`, `tabs` returns `result.tabs[]`).
-- **Mocking & debugging:** `orlok route add "*/api/pay" --status 500 --body '{"err":"boom"}'`, `orlok clock freeze 2030-01-31T09:00`, `orlok emulate phone`, `orlok emulate offline`.
+- **Mocking & debugging:** `orlok route add "*/api/pay" --status 500 --body '{"err":"boom"}'`, `orlok clock freeze 2030-01-31T09:00`, `orlok emulate phone`, `orlok emulate offline` (blocks real `fetch`; `emulate online` restores it).
+- **Hostile pages:** dialogs are dismissed by default mid-command (`orlok dialog accept` / `orlok dialog prompt TEXT` to answer them); a never-ending request or event stream settles after ~3 s stuck (10 s hard note) instead of hanging you — and `wait`/`expect --timeout MS` fail at your own budget. If a frame navigates, stay in it and keep commanding; `frame top` exits.
 - **Human handoff:** `orlok open URL --headed` (or `--profile ./login`) lets a person complete 2FA/CAPTCHA while you keep driving the same session.
 - **Keep a flow as a regression test:** Save commands in a `.test` file and run `orlok test tests/`.

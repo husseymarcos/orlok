@@ -38,6 +38,7 @@ struct MaskGen {
 struct NavState {
     loading: Set<str> = Set.new<str>(),
     loaded: bool = true,
+    loads: u64 = 0,
     status: i64 = 0,
     blank: str = "",
     page_url: str = "",
@@ -719,7 +720,10 @@ fn TabState.apply_event(mut s: TabState, method: str, m: std.json.Value, sync_wa
         s.nav.loaded = true
     } else if method == "Page.frameNavigated" {
         s.saw(text_of(m, "params.frame.url"))
-        if text_of(m, "params.frame.parentId").is_empty() && text_of(m, "params.type") != "BackForwardCacheRestore" { s.nav.loaded = false }
+        if text_of(m, "params.frame.parentId").is_empty() && text_of(m, "params.type") != "BackForwardCacheRestore" {
+            s.nav.loaded = false
+            s.nav.loads = s.nav.loads + 1
+        }
     } else if method == "Network.loadingFinished" {
         let rid = text_of(m, "params.requestId")
         let _ = s.net.requests.remove(rid.clone())
@@ -934,11 +938,15 @@ fn Chrome.finish(mut c: Chrome, ids: Vec<u64>) needs { Wire } fails { Fail } {
     }
 }
 
-fn Chrome.eval(mut c: Chrome, code: str) -> std.json.Value needs { Wire } fails { Fail } {
-    let ctx = if c.state.frame.context_id > 0 { ",\"contextId\":${c.state.frame.context_id}" } else { "" }
-    let id = c.post("Runtime.evaluate", "{\"returnByValue\":true,\"awaitPromise\":true,\"userGesture\":true,\"expression\":${quote(code)}$ctx}")?
-    let until = std.sys.Clock.now() + PATIENCE * 3
-    let m = c.wait_reply(id, until, "Runtime.evaluate")?
+fn context_gone(m: std.json.Value) -> bool {
+    let why = text_of(m, "error.message")
+    let ex = dig(m, "result.exceptionDetails")
+    let long = text_of(ex, "exception.description")
+    let said = text_of(ex, "text")
+    why.contains("Cannot find context") || long.contains("Cannot find context") || said.contains("Cannot find context") || why.contains("context was destroyed") || long.contains("was destroyed") || said.contains("was destroyed")
+}
+
+fn eval_value(m: std.json.Value) -> std.json.Value fails { Fail } {
     if m.get_view("error") is .Some(_) {
         let why = text_of(m, "error.message")
         fail Fail { msg: "Chrome: $why" }
@@ -948,7 +956,31 @@ fn Chrome.eval(mut c: Chrome, code: str) -> std.json.Value needs { Wire } fails 
         let long = text_of(ex, "exception.description")
         fail Fail { msg: if long.is_empty() { text_of(ex, "text") } else { move long } }
     }
-    return dig(m, "result.result.value")
+    dig(m, "result.result.value")
+}
+
+fn Chrome.eval_reply(mut c: Chrome, code: str) -> (std.json.Value, bool) needs { Wire } fails { Fail } {
+    let ctx = if c.state.frame.context_id > 0 { ",\"contextId\":${c.state.frame.context_id}" } else { "" }
+    let id = c.post("Runtime.evaluate", "{\"returnByValue\":true,\"awaitPromise\":true,\"userGesture\":true,\"expression\":${quote(code)}$ctx}")?
+    let until = std.sys.Clock.now() + PATIENCE * 3
+    let m = c.wait_reply(id, until, "Runtime.evaluate")?
+    (m.clone(), context_gone(m))
+}
+
+fn Chrome.eval(mut c: Chrome, code: str) -> std.json.Value needs { Wire } fails { Fail } {
+    let (m, gone) = c.eval_reply(code)?
+    if gone && c.state.frame.context_id > 0 {
+        let sel = c.state.frame.selected.clone() ?? ""
+        if !sel.is_empty() {
+            let before = c.state.frame.context_id
+            enter_frame(mut c, sel)?
+            if c.state.frame.context_id != before && c.state.frame.context_id > 0 {
+                let (again, _) = c.eval_reply(code)?
+                return eval_value(again)?
+            }
+        }
+    }
+    eval_value(m)?
 }
 
 fn Chrome.eval_top(mut c: Chrome, code: str) -> std.json.Value needs { Wire } fails { Fail } {
@@ -984,10 +1016,33 @@ fn Chrome.land(mut c: Chrome) needs { Wire } fails { Fail } {
     }
 }
 
+// A page that replaces itself every few hundred milliseconds (a meta-refresh
+// loop, say) never gives the settle script its 200ms of quiet, so waiting out
+// PATIENCE changes nothing. Bail after two straight one-second windows of
+// repeated top-frame loads; a redirect chain that lands goes quiet in the
+// second window and settles normally.
+fn nav_churn(c: Chrome, win_at: u64, win_loads: u64, again: bool) -> (bool, u64, u64, bool) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now - win_at < 1000 * MS { return (false, win_at, win_loads, again) }
+    let churned = c.state.nav.loads > win_loads + 2
+    (churned && again, now, c.state.nav.loads, churned)
+}
+
 fn Chrome.settle_mode(mut c: Chrome, paint: bool) needs { Wire } fails { Fail } {
     let until = std.sys.Clock.now() + PATIENCE
     let check_js = js_settle(c, paint)
+    let win_at = std.sys.Clock.now()
+    let win_loads = c.state.nav.loads
+    let churning = false
     while std.sys.Clock.now() < until {
+        let (bail, at, seen_loads, again) = nav_churn(c, win_at, win_loads, churning)
+        win_at = at
+        win_loads = seen_loads
+        churning = again
+        if bail {
+            c.state.console.notes.push("the page kept reloading, so it never settled")
+            return
+        }
         if !c.state.nav.loaded || c.state.nav.loading.len() > 0 || c.state.nav.downloading.len() > 0 {
             let stuck = std.sys.Clock.now() + STUCK
             while !c.state.nav.loaded || c.state.nav.loading.len() > 0 || c.state.nav.downloading.len() > 0 {
@@ -1004,6 +1059,14 @@ fn Chrome.settle_mode(mut c: Chrome, paint: bool) needs { Wire } fails { Fail } 
                         c.state.nav.loaded = true
                     }
                     stuck = std.sys.Clock.now() + STUCK
+                }
+                let (stop, at2, loads2, again2) = nav_churn(c, win_at, win_loads, churning)
+                win_at = at2
+                win_loads = loads2
+                churning = again2
+                if stop {
+                    c.state.console.notes.push("the page kept reloading, so it never settled")
+                    return
                 }
             }
         }

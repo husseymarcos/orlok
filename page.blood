@@ -668,11 +668,12 @@ fn history_step(mut c: Chrome, delta: i64) needs { World } fails { Fail } {
     if target < 0 { fail Fail { msg: "already at the start of history" } }
     let .Some(entry) = at_index(entries, target.to_u64()) else { fail Fail { msg: "already at the end of history" } }
     let eid = num_of(entry, "id").to_i64()
+    let target = text_of(entry, "url")
     c.state.nav.loaded = false
     c.state.nav.loading = Set.new<str>()
     let _ = c.call("Page.navigateToHistoryEntry", "{\"entryId\":$eid}")?
     c.settle()?
-    let at = if !c.state.nav.page_url.is_empty() { "${c.state.nav.page_url}  ${c.state.nav.page_title}" } else { c.eval("location.href+\"  \"+document.title")?.as_str() ?? "" }
+    let at = if !c.state.nav.page_url.is_empty() { "${c.state.nav.page_url}  ${c.state.nav.page_title}" } else { nav_at(mut c, target) }
     say(at)
 }
 
@@ -697,17 +698,78 @@ fn wait_started(mut c: Chrome) needs { Wire } fails { Fail } {
     let _ = c.eval("document.readyState==='complete'||new Promise(r=>addEventListener('load',r))")?
 }
 
+fn nav_href(mut c: Chrome) -> str needs { Wire, std.sys.Clock } {
+    let href = ""
+    for _ in 0..20 {
+        href = try { c.eval_top("location.href")?.as_str() ?? "" } catch { Fail { .. } => "" }
+        if !href.is_empty() { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    move href
+}
+
+// The "url  title" line a navigation reports. A page that keeps reloading
+// destroys its context under a single eval, so retry through the teardown
+// and fall back rather than fail the navigation for a torn-down read.
+fn nav_at(mut c: Chrome, fallback: str) -> str needs { Wire, std.sys.Clock } {
+    let at = ""
+    for _ in 0..20 {
+        at = try { c.eval_top("location.href+\"  \"+document.title")?.as_str() ?? "" } catch { Fail { .. } => "" }
+        if !at.is_empty() { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    if at.is_empty() { fallback.clone() } else { move at }
+}
+
 fn navigate_to(mut c: Chrome, to: str, fresh: bool) -> str needs { World } fails { Fail } {
     let url = full_url(to)
     if fresh { wait_started(mut c)? }
-    c.state.nav.loaded = false
-    c.state.nav.loading = Set.new<str>()
-    let r = c.call("Page.navigate", "{\"url\":${quote(url)}}")?
-    let why = text_of(r, "errorText")
-    if !why.is_empty() && why != "net::ERR_ABORTED" { fail Fail { msg: "could not open $url ($why)" } }
-    if text_of(r, "loaderId").is_empty() { c.state.nav.loaded = true }
-    c.settle()?
-    let at = if !c.state.nav.page_url.is_empty() { "${c.state.nav.page_url}  ${c.state.nav.page_title}" } else { c.eval("location.href+\"  \"+document.title")?.as_str() ?? "" }
+    let attempt = 0u64
+    while attempt < 3 {
+        let before = nav_href(mut c)
+        if attempt > 0 {
+            // The last try lost its race with the old page: its meta-refresh or
+            // redirect timer fired while ours was still in its provisional
+            // load, and the refresh won. Blank the tab first -- about:blank
+            // commits at once, killing the old page and its timers -- so the
+            // real navigation starts from a quiet page.
+            c.state.nav.loaded = false
+            c.state.nav.loading = Set.new<str>()
+            c.state.nav.settled_at = 0
+            try { let _ = c.call("Page.navigate", "{\"url\":\"about:blank\"}")? } catch { Fail { .. } => {
+                let _ = 0u64
+            } }
+            let by = std.sys.Clock.now() + 2000 * MS
+            while (!c.state.nav.loaded || c.state.nav.loading.len() > 0) && std.sys.Clock.now() < by {
+                let .Some(m) = c.next(by)? else { break }
+                c.note(m)?
+            }
+        }
+        c.state.nav.loaded = false
+        c.state.nav.loading = Set.new<str>()
+        c.state.nav.settled_at = 0
+        let r = c.call("Page.navigate", "{\"url\":${quote(url)}}")?
+        let why = text_of(r, "errorText")
+        if !why.is_empty() && why != "net::ERR_ABORTED" { fail Fail { msg: "could not open $url ($why)" } }
+        if why == "net::ERR_ABORTED" && attempt < 2 {
+            // Another navigation aborted ours before it started; go again at
+            // once instead of settling on whatever took its place.
+            attempt = attempt + 1
+            continue
+        }
+        if text_of(r, "loaderId").is_empty() { c.state.nav.loaded = true }
+        c.settle()?
+        if c.state.nav.settled_at > 0 { break }
+        // Settle timed out. If we never left the page we came from, our
+        // navigation lost the race above during its provisional load (the
+        // reply already said success); retry from a blank page. Landing
+        // anywhere else -- a redirect target, a hanging new page -- is not
+        // a lost race, so only a still-current old page retries.
+        let live = nav_href(mut c)
+        if live.is_empty() || live == url || live != before || attempt == 2 { break }
+        attempt = attempt + 1
+    }
+    let at = if !c.state.nav.page_url.is_empty() { "${c.state.nav.page_url}  ${c.state.nav.page_title}" } else { nav_at(mut c, url) }
     let code = c.state.nav.status
     if code == 0 { move at } else { "$code $at" }
 }
@@ -766,7 +828,7 @@ fn stale_msg(msg: str, q: str) -> str {
 }
 
 fn torn_down(msg: str) -> bool {
-    msg.contains("shadowRoot") || msg.contains("Execution context was destroyed") || msg.contains("context was destroyed") || msg.contains("Inspected target navigated") || msg.contains("target closed")
+    msg.contains("shadowRoot") || msg.contains("Execution context was destroyed") || msg.contains("context was destroyed") || msg.contains("Cannot find context") || msg.contains("Inspected target navigated") || msg.contains("target closed")
 }
 
 fn eval_find(mut c: Chrome, code: str, q: str) -> std.json.Value needs { Wire } fails { Fail } {
@@ -804,7 +866,7 @@ fn find(mut c: Chrome, q: str, typing: bool, val: str, nth: u64, append: bool) -
 
 fn report(mut c: Chrome, did: str, hit: std.json.Value) needs { World } fails { Fail } {
     let name = text_of(hit, "name")
-    let at = if !c.state.nav.page_url.is_empty() { c.state.nav.page_url.clone() } else { c.eval_top("location.href")?.as_str() ?? "" }
+    let at = if !c.state.nav.page_url.is_empty() { c.state.nav.page_url.clone() } else { nav_href(mut c) }
     say("$did $name  ($at)")
 }
 
@@ -842,7 +904,7 @@ fn wait_for(mut c: Chrome, text: str, gone: bool, url_wait: bool, timeout_ms: u6
     if url_wait {
         let nap = 5u64
         while true {
-            let cur = c.eval_top("location.href")?.as_str() ?? ""
+            let cur = try { c.eval_top("location.href")?.as_str() ?? "" } catch { Fail { msg } => if torn_down(msg) { "" } else { fail Fail { msg } } }
             if cur.contains(text) || glob_match(text, cur) { break }
             if std.sys.Clock.now() >= until { fail Fail { msg: "timed out waiting for URL matching \"$text\"" } }
             nap = rest(nap)
@@ -854,7 +916,12 @@ fn wait_for(mut c: Chrome, text: str, gone: bool, url_wait: bool, timeout_ms: u6
     let nap = 5u64
     while true {
         let present = false
-        try { present = c.eval(code)?.as_bool() ?? false } catch { Fail { msg } => fail Fail { msg: stale_msg(msg, text) } }
+        // A script redirect can destroy the context under a poll eval; that
+        // is the navigation this wait is for, not a failure -- keep polling
+        // on the next page until the budget runs out.
+        try { present = c.eval(code)?.as_bool() ?? false } catch { Fail { msg } => {
+            if torn_down(msg) { present = false } else { fail Fail { msg: stale_msg(msg, text) } }
+        } }
         if (gone && !present) || (!gone && present) { break }
         if std.sys.Clock.now() >= until {
             let verb = if gone { "never disappeared" } else { "never appeared" }

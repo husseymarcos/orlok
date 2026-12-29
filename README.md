@@ -307,28 +307,40 @@ cd orlok
 blood build orlok.main --release -o ./orlok
 ```
 
-`./test.sh` runs the tests. Set `ORLOK_CHROME` to include the ones that need a browser.
+`./test.sh` runs the tests (browser tests included when a Chrome is found, as above). `./bench.sh`
+times the CLI itself against local pages, and `blood bench` times the pure helpers it leans on
+(PNG encode/decode, glob matching, batch decoding); see [Speed](#speed).
 
 Orlok looks for the browser in your `PATH` and in Playwright's downloads. Set `ORLOK_CHROME`
 to use another one. Run `orlok` alone to see every command and option.
 
 ## Speed
 
-Measured on a shared 4-core Linux server against local test pages (1280x800, same Chrome,
-median of 9 runs):
+Each number below is a wall-clock CLI invocation (process start included) against local test
+pages at 1280x800, median of 9 runs on a 4-core Linux x86_64 machine. Reproduce or re-measure
+on your own machine any time:
 
-| Command | Time |
+```sh
+./bench.sh            # CLI timings like the table below (BENCH_RUNS=N changes the run count)
+blood bench           # pure helpers: png encode/decode, adler32, glob match, batch decode
+```
+
+The first `open` also launches Chrome itself (about 1.2 s cold here); every later command
+reuses the open browser.
+
+| Command | Median |
 |---|---|
-| `orlok eval 1+1` | **5–7 ms** |
-| `orlok see` | **6–7 ms** |
-| `orlok type` | **9–11 ms** |
-| `orlok click` | **13–17 ms** |
-| `orlok open` (warm) | **31–33 ms** |
-| `orlok shot` (PNG) | **45–50 ms** |
-| `orlok open --shot` (PNG) | **91–124 ms** |
-| `orlok batch` (5 commands, 1 connection) | **19–24 ms** |
-| `orlok expect TEXT visible` | **6–8 ms** |
-| `orlok expect shot` (identical PNG) | **95–97 ms** |
+| `orlok eval 1+1` | **36 ms** |
+| `orlok see` | **28 ms** |
+| `orlok click` | **84 ms** |
+| `orlok type` | **105 ms** |
+| `orlok expect TEXT visible` | **32 ms** |
+| `orlok shot` (PNG) | **68 ms** |
+| `orlok open` (warm) | **53 ms** |
+| `orlok batch` (5 commands, 1 connection) | **55 ms** |
+| `orlok see` (3000-node page) | **47 ms** |
+| `orlok see --find` (3000-node page) | **60 ms** |
+| `orlok click` (3000-node page) | **45 ms** |
 
 ## Good to know
 
@@ -365,7 +377,21 @@ median of 9 runs):
   orlok open localhost:3000 --name ben --share shop
   orlok click "Sign in" --name ana
   ```
-- `alert`, `confirm` and `prompt` boxes are dismissed by default, or configured with `orlok dialog`.
+- `alert`, `confirm` and `prompt` boxes are dismissed by default, or configured with `orlok dialog`
+  (`accept`, `dismiss`, or `prompt TEXT` to answer a prompt with TEXT; `reset` goes back to dismissing).
+  Dialogs are answered while a command runs, so a `confirm()` in a click handler never freezes the page.
+- A request or event stream that never finishes does not hang Orlok: once the load has been stuck for
+  about 3 seconds the page settles anyway, and if it is still loading after 10 seconds the command
+  notes `the page was still loading after 10 seconds` and carries on with what is on screen. For a
+  hard budget, `wait` and `expect` take `--timeout MS` and fail at it. A page that keeps reloading
+  itself (a meta-refresh or script loop) can never go quiet, so after about 2 seconds of continuous
+  reloading the command notes `the page kept reloading, so it never settled` and carries on; the
+  next `open` recovers the session from the loop page.
+- `orlok emulate offline` blocks real requests (`fetch` fails, `navigator.onLine` is `false`);
+  `orlok emulate online` restores them.
+- If a framed page navigates while you are inside it, the next command re-enters the frame where it
+  landed. If the iframe was removed instead, the command fails with `can't find iframe ...`;
+  `orlok frame top` always gets you back.
 - Page errors are printed if they happen while a command runs, and console/network activity can be
   inspected with `orlok console` and `orlok network`. Both show failed requests with their address.
 - `orlok network` numbers the requests it captured; `orlok network N` prints request N's headers
