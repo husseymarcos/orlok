@@ -3605,3 +3605,456 @@ test "typing, held keys, and mouse buttons move held state and send matching eve
         Chrome.hang_up(move c)
     }
 }
+
+test "dialog options are refused and the policy file round trips" {
+    provide { std.sys.Host, StdoutOutSink } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = "${tmp.path()}/s"
+        let _ = try std.sys.Fs.make_dir_all(dir.clone())
+        let bogus = parse(["dialog", "bogus"])?
+        assert (try handle_dialog(bogus, dir.clone())).is_err()
+        let bare = parse(["dialog"])?
+        assert (try handle_dialog(bare, dir.clone())).is_err()
+        let no_text = parse(["dialog", "prompt"])?
+        assert (try handle_dialog(no_text, dir.clone())).is_err()
+        let chatty = parse(["dialog", "prompt", "a", "b"])?
+        assert (try handle_dialog(chatty, dir.clone())).is_err()
+        handle_dialog(parse(["dialog", "prompt", "yes42"])?, dir.clone())?
+        assert (load_dialog_map(dir.clone()).get("mode") ?? "") == "accept"
+        assert (load_dialog_map(dir.clone()).get("text") ?? "") == "yes42"
+        handle_dialog(parse(["dialog", "reset"])?, dir.clone())?
+        assert !there(dialog_path(dir.clone()))
+    }
+}
+
+test "wait_for_response counts a finished request and times out on a missing one" {
+    provide { std.sys.Host, StdoutOutSink } {
+        let c = Chrome.scripted()?
+        errdefer Chrome.hang_up(move c)
+        c.state.net.entries.push(NetEntry { method: "GET", url: "https://x.test/api", status: 200, done: true, encoded_len: 5 })
+        let hit = wait_for_response(mut c, "*/api*", 1000)?
+        assert hit.contains("https://x.test/api")
+        c.state.net.entries = []
+        let got = try wait_for_response(mut c, "*/nope*", 1000)
+        assert got.is_err()
+        let msg = match got { .Ok(_) => "", .Err(e) => e.msg.clone() }
+        assert msg.contains("timed out waiting for a response")
+        Chrome.hang_up(move c)
+    }
+}
+
+fn stress_dialogs(bin: str, dir: str) -> str needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    let got = try dialog_steps(mut c, dir)
+    let _ = try c.call("Browser.close", "{}")
+    got?
+}
+
+fn dialog_steps(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
+    try { std.sys.write_text("$dir/page.html", "<button id=a>AlertBtn</button><button id=c>ConfirmBtn</button><button id=p>PromptBtn</button><script>window.log=[];a.onclick=()=>{alert('hi there');log.push('alerted')};c.onclick=()=>log.push('confirm:'+confirm('sure?'));p.onclick=()=>log.push('prompt:'+prompt('name?'))</script>")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
+    let _ = open(mut c, "$dir/page.html", "", .None, dir)?
+    act_attached(mut c, parse(["click", "ConfirmBtn"])?, "1280x800", dir)?
+    act_attached(mut c, parse(["click", "PromptBtn"])?, "1280x800", dir)?
+    act_attached(mut c, parse(["dialog", "accept"])?, "1280x800", dir)?
+    act_attached(mut c, parse(["click", "ConfirmBtn"])?, "1280x800", dir)?
+    act_attached(mut c, parse(["click", "PromptBtn"])?, "1280x800", dir)?
+    act_attached(mut c, parse(["dialog", "prompt", "yes42"])?, "1280x800", dir)?
+    act_attached(mut c, parse(["click", "PromptBtn"])?, "1280x800", dir)?
+    act_attached(mut c, parse(["click", "AlertBtn"])?, "1280x800", dir)?
+    act_attached(mut c, parse(["dialog", "reset"])?, "1280x800", dir)?
+    act_attached(mut c, parse(["click", "ConfirmBtn"])?, "1280x800", dir)?
+    let said = c.eval("log.join(';')")?.as_str() ?? ""
+    let _ = c.eval("addEventListener('beforeunload',e=>e.preventDefault());'armed'")?
+    navigate(mut c, "$dir/page.html", false)?
+    let back = c.eval("'navok'")?.as_str() ?? ""
+    "$said|$back"
+}
+
+@tag("browser")
+test "browser: stress dialogs are dismissed by default and answered by policy" {
+    provide { std.sys.Host, StdoutOutSink } {
+        let bin = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let dir = "$root/b"
+        let got = try stress_dialogs(bin, dir)
+        for _ in 0..100 {
+            if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
+            std.sys.Clock.sleep(std.time.millis(30))
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert got? == "confirm:false;prompt:null;confirm:true;prompt:;prompt:yes42;alerted;confirm:false|navok"
+    }
+}
+
+fn stress_redirects(bin: str, dir: str) -> str needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    let got = try redirect_steps(mut c, dir)
+    let _ = try c.call("Browser.close", "{}")
+    got?
+}
+
+fn redirect_steps(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
+    try { std.sys.write_text("$dir/page.html", "<title>Start</title><meta http-equiv=refresh content=\"0.2;url=two.html\"><h1>Start</h1>")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
+    try { std.sys.write_text("$dir/two.html", "<title>Two</title><h1>Landed</h1><button id=j>Jump</button><script>j.onclick=()=>setTimeout(()=>location.href='three.html',100)</script>")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write page two" } }
+    try { std.sys.write_text("$dir/three.html", "<title>Three</title><h1>Arrived</h1>")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write page three" } }
+    try { std.sys.write_text("$dir/loop.html", "<title>Loop</title><meta http-equiv=refresh content=\"0.1;url=loop.html\"><h1>Looping</h1>")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the loop page" } }
+    let _ = open(mut c, "$dir/page.html", "", .None, dir)?
+    wait_for(mut c, "Landed", false, false, 5000)?
+    act_attached(mut c, parse(["click", "Jump"])?, "1280x800", dir)?
+    wait_for(mut c, "Arrived", false, false, 5000)?
+    let title = c.eval("document.title")?.as_str() ?? ""
+    let third = c.state.nav.page_url.ends_with("three.html")
+    let began = std.sys.Clock.now()
+    let _ = open(mut c, "$dir/loop.html", "", .None, dir)?
+    let loop_ms = (std.sys.Clock.now() - began) / MS
+    navigate(mut c, "$dir/three.html", false)?
+    wait_for(mut c, "Arrived", false, false, 5000)?
+    let back = c.eval("document.title")?.as_str() ?? ""
+    "$title|$third|${loop_ms < 15000}|$back"
+}
+
+@tag("browser")
+test "browser: stress meta refresh, script redirects, and a refresh loop that still settles" {
+    provide { std.sys.Host, StdoutOutSink } {
+        let bin = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let dir = "$root/b"
+        let got = try stress_redirects(bin, dir)
+        for _ in 0..100 {
+            if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
+            std.sys.Clock.sleep(std.time.millis(30))
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert got? == "Three|true|true|Three"
+    }
+}
+
+fn serve_redirects(ch: std.sync.Channel<u64>, want: u64) -> u64 needs { std.sys.Net, std.sys.Clock } {
+    let listener = try { std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port: 0u16 }, std.sys.ListenOptions {})? } catch { std.sys.IoError { .. } => return 0 }
+    defer std.sys.Net.close_quiet(move listener)
+    let port = try { std.sys.Net.local_port(listener)? } catch { std.sys.IoError { .. } => return 0 }
+    let _ = ch.send(port.to_u64())
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let served = 0u64
+    let hops = 0u64
+    let polls = 0u64
+    while served < want && polls < 5000 {
+        let got_conn: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(conn) = got_conn else {
+            polls = polls + 1
+            std.sys.Clock.sleep(std.time.millis(2))
+            continue
+        }
+        let _ = try std.sys.Net.set_nonblocking(conn, false)
+        let buf = std.bytes.Bytes.new()
+        let reading = true
+        while reading {
+            let got = try { std.sys.Net.recv_upto(conn, mut buf, 65536u64)? } catch { std.sys.IoError { .. } => 0u64 }
+            if got == 0 || bytes_to_str(buf.view_of()).contains("\r\n\r\n") { reading = false }
+        }
+        let text = bytes_to_str(buf.view_of())
+        let reply = if text.contains("/old1") {
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:$port/old2\r\nContent-Length: 0\r\n\r\n"
+        } else if text.contains("/old2") {
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:$port/hello\r\nContent-Length: 0\r\n\r\n"
+        } else {
+            "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Type: text/html\r\nContent-Length: 44\r\n\r\n<title>HttpLanded</title><h1>HttpLanded</h1>"
+        }
+        let _ = try std.sys.Net.send(conn, std.bytes.of_str(reply))
+        std.sys.Net.close_quiet(move conn)
+        if text.contains("/old1") || text.contains("/old2") || text.contains("/hello") { hops = hops + 1 }
+        if text.contains("/hello") { served = served + 1 }
+    }
+    hops
+}
+
+fn stress_http_redirect(bin: str, port: u64) -> str needs { World } fails { Fail, std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    let root = tmp.path()
+    let dir = "$root/b"
+    let got = try {
+        let c = start(bin, dir)?
+        defer Chrome.hang_up(move c)
+        let res = try {
+            let _ = open(mut c, "http://127.0.0.1:$port/old1", "", .None, dir)?
+            let title = c.eval("document.title")?.as_str() ?? ""
+            let landed = c.state.nav.page_url.ends_with("/hello")
+            "$title|$landed"
+        }
+        let _ = try c.call("Browser.close", "{}")
+        res?
+    }
+    for _ in 0..100 {
+        if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+    std.r#test.TempDir.close(move tmp)?
+    got?
+}
+
+@tag("browser")
+test "browser: stress an HTTP redirect chain lands on the final page" {
+    provide { std.sys.Host, StdoutOutSink, std.tasks.PoolTasks } {
+        let bin = browser()
+        let ch = std.sync.Channel.new<u64>(1)
+        let said = ""
+        let served = 0u64
+        scope {
+            let task = fork { serve_redirects(ch, 1) }
+            let port = try { std.sync.Channel.recv(ch)? } catch { std.sync.ChannelClosed { .. } => 0u64 }
+            let got: Option<str> = try { stress_http_redirect(bin, port)? }
+            served = task.join_ok()
+            std.sync.Channel.release(move ch)
+            said = got ?? ""
+        }
+        assert said == "HttpLanded|true"
+        assert served == 3
+    }
+}
+
+@tag("browser")
+test "browser: stress hanging resources and a busy page still answer commands" {
+    provide { std.sys.Host, StdoutOutSink } {
+        let bin = browser()
+        let mute = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr { addr: 0x7f000001 }, port: 0u16 }, std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move mute)
+        let port = std.sys.Net.local_port(mute)?
+        let hanging = "<script>new EventSource('http://127.0.0.1:$port/events');fetch('http://127.0.0.1:$port/x').catch(()=>{});window.n=0</script><button id=b onclick='window.n++'>BusyBtn</button>"
+        let (said, took) = visit_after(bin, hanging, [["click", "BusyBtn"]], "''+window.n")?
+        assert said == "1"
+        assert took < PATIENCE / 2
+        let busy = "<button id=b onclick='window.n++'>BusyBtn</button><script>window.n=0;setInterval(()=>{const d=document.createElement('div');d.textContent='x';document.body.appendChild(d)},5)</script>"
+        let (busy_said, _) = visit_after(bin, busy, [["click", "BusyBtn"]], "window.n+'|'+(document.querySelectorAll('div').length>3)")?
+        assert busy_said == "1|true"
+    }
+}
+
+fn stress_frames(bin: str, dir: str) -> str needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    let got = try frames_steps(mut c, dir)
+    let _ = try c.call("Browser.close", "{}")
+    got?
+}
+
+fn frames_steps(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
+    try { std.sys.write_text("$dir/inner.html", "<h1>Inner1</h1><button id=go onclick='location.href=\"inner2.html\"'>NextInner</button>")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the inner page" } }
+    try { std.sys.write_text("$dir/inner2.html", "<h1>Inner2</h1>")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write page two" } }
+    try { std.sys.write_text("$dir/page.html", "<h1>Top</h1><iframe name=f src=inner.html width=300 height=150></iframe><button id=t onclick='window.topHit=\"top\"'>TopBtn</button><script>window.topHit='none'</script>")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
+    let _ = open(mut c, "$dir/page.html", "", .None, dir)?
+    act_attached(mut c, parse(["frame", "f"])?, "1280x800", dir)?
+    let first = seen_by(mut c, "document.querySelector('h1').textContent")?
+    act_attached(mut c, parse(["click", "NextInner"])?, "1280x800", dir)?
+    wait_for(mut c, "Inner2", false, false, 5000)?
+    let second = seen_by(mut c, "document.querySelector('h1').textContent")?
+    let _ = c.eval_top("document.querySelector('iframe').remove();'gone'")?
+    let lost = (try c.eval("document.querySelector('h1')")).is_err()
+    act_attached(mut c, parse(["frame", "top"])?, "1280x800", dir)?
+    act_attached(mut c, parse(["click", "TopBtn"])?, "1280x800", dir)?
+    let top = seen_by(mut c, "window.topHit")?
+    "$first|$second|$lost|$top"
+}
+
+@tag("browser")
+test "browser: stress an iframe that navigates, then is removed underfoot" {
+    provide { std.sys.Host, StdoutOutSink } {
+        let bin = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let dir = "$root/b"
+        let got = try stress_frames(bin, dir)
+        for _ in 0..100 {
+            if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
+            std.sys.Clock.sleep(std.time.millis(30))
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert got? == "Inner1|Inner2|true|top"
+    }
+}
+
+fn stress_large(bin: str, dir: str) -> str needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    let got = try large_steps(mut c, dir)
+    let _ = try c.call("Browser.close", "{}")
+    got?
+}
+
+fn large_steps(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
+    let bytes = std.bytes.Bytes.with_capacity(300000u64)
+    bytes.push_str("<h1>Big</h1>")
+    let i = 1u64
+    while i <= 5000 {
+        bytes.push_str("<div>Filler ")
+        bytes.push_u64(i)
+        bytes.push_str("</div>")
+        i = i + 1
+    }
+    bytes.push_str("<button id=end onclick='window.hit=\"end\"'>FinalGo</button><script>window.hit='none'</script>")
+    let html = try { bytes.to_str()? } catch { std.Malformed { .. } => fail Fail { msg: "page is not text" } }
+    try { std.sys.write_text("$dir/page.html", html)? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
+    let _ = open(mut c, "$dir/page.html", "", .None, dir)?
+    let plain = c.eval("(()=>{$EYES$LOOK})()")?.as_str() ?? ""
+    let found = ""
+    provide { std.sys.Stdio.Capture, StdoutOutSink } {
+        act_attached(mut c, parse(["see", "--find", "Filler 4999"])?, "1280x800", dir)?
+        let (o, _) = captured()
+        found = move o
+    }
+    act_attached(mut c, parse(["click", "FinalGo"])?, "1280x800", dir)?
+    let hit = c.eval("window.hit")?.as_str() ?? ""
+    "${plain.contains("Filler 1")}|${found.contains("Filler 4999")}|$hit"
+}
+
+@tag("browser")
+test "browser: stress a 5000-node page still sees, finds, and clicks its last button" {
+    provide { std.sys.Host, StdoutOutSink } {
+        let bin = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let dir = "$root/b"
+        let got = try stress_large(bin, dir)
+        for _ in 0..100 {
+            if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
+            std.sys.Clock.sleep(std.time.millis(30))
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert got? == "true|true|end"
+    }
+}
+
+@tag("browser")
+test "browser: stress a deeply nested page still finds its deepest button" {
+    provide { std.sys.Host, StdoutOutSink } {
+        let bin = browser()
+        let deep = r##"<script>addEventListener('DOMContentLoaded',()=>{let h='';for(let i=0;i<1000;i++)h+='<div>';h+='<button id=d onclick="window.hit=1">DeepBtn</button>';for(let i=0;i<1000;i++)h+='</div>';document.body.innerHTML=h;window.hit=0})</script>"##
+        let (said, _) = visit_after(bin, deep, [["click", "DeepBtn"]], "''+window.hit")?
+        assert said == "1"
+    }
+}
+
+@tag("browser")
+test "browser: stress offline blocks a real fetch and online brings it back" {
+    provide { std.sys.Host, StdoutOutSink, std.tasks.PoolTasks } {
+        let bin = browser()
+        let ch = std.sync.Channel.new<u64>(1)
+        let said = ""
+        let served = 0u64
+        scope {
+            let task = fork { serve_api(ch, 2, "{\"ok\":true}") }
+            let port = try { std.sync.Channel.recv(ch)? } catch { std.sync.ChannelClosed { .. } => 0u64 }
+            let html = "<button id=f>FetchBtn</button><script>window.parts=[];f.onclick=async()=>{try{const r=await fetch('http://127.0.0.1:$port/api');parts.push(r.status)}catch(e){parts.push('err')}}</script>"
+            let steps: Vec<Vec<str>> = [
+                ["click", "FetchBtn"],
+                ["emulate", "offline"],
+                ["click", "FetchBtn"],
+                ["emulate", "online"],
+                ["click", "FetchBtn"],
+            ]
+            let got_r: Option<(str, u64)> = try { visit_after(bin, html, steps, "new Promise(r=>setTimeout(()=>r(parts.join(';')),150))")? }
+            served = task.join_ok()
+            std.sync.Channel.release(move ch)
+            let (got, _) = got_r ?? ("", 0u64)
+            said = move got
+        }
+        assert said == "200;err;200"
+        assert served == 2
+    }
+}
+
+fn stress_timeouts(bin: str, dir: str) -> str needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    let got = try timeout_steps(mut c, dir)
+    let _ = try c.call("Browser.close", "{}")
+    got?
+}
+
+fn timeout_steps(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } {
+    try { std.sys.write_text("$dir/page.html", "<h1>Here</h1><p>Sticky</p>")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
+    let _ = open(mut c, "$dir/page.html", "", .None, dir)?
+    let began = std.sys.Clock.now()
+    let waited = try wait_for(mut c, "NeverThere", false, false, 600)
+    let wait_ms = (std.sys.Clock.now() - began) / MS
+    let wait_msg = match waited { .Ok(_) => "noerr", .Err(e) => e.msg.clone() }
+    let gone = try wait_for(mut c, "Sticky", true, false, 400)
+    let gone_msg = match gone { .Ok(_) => "noerr", .Err(e) => e.msg.clone() }
+    let url_wait = try wait_for(mut c, "https://nope.invalid/x", false, true, 400)
+    let url_msg = match url_wait { .Ok(_) => "noerr", .Err(e) => e.msg.clone() }
+    let expected = try act_attached(mut c, parse(["expect", "NopeVisible", "visible", "--timeout", "300"])?, "1280x800", dir)
+    let expect_msg = match expected { .Ok(_) => "noerr", .Err(e) => e.msg.clone() }
+    let usable = seen_by(mut c, "document.querySelector('h1').textContent")?
+    "${wait_msg.contains("timed out")}|${wait_ms >= 500 && wait_ms < 4000}|${gone_msg.contains("never disappeared")}|${url_msg.contains("timed out waiting for URL")}|${expect_msg.contains("expected")}|$usable"
+}
+
+@tag("browser")
+test "browser: stress explicit timeouts fail at their budget and leave the page usable" {
+    provide { std.sys.Host, StdoutOutSink } {
+        let bin = browser()
+        let tmp = std.r#test.TempDir.new()?
+        let root = tmp.path()
+        let dir = "$root/b"
+        let got = try stress_timeouts(bin, dir)
+        for _ in 0..100 {
+            if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
+            std.sys.Clock.sleep(std.time.millis(30))
+        }
+        std.r#test.TempDir.close(move tmp)?
+        assert got? == "true|true|true|true|true|Here"
+    }
+}
+
+fn stress_crash(bin: str) -> str needs { World } fails { Fail, std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    let root = tmp.path()
+    let dir = "$root/a"
+    let dir2 = "$root/b"
+    let got = try crash_steps(bin, dir, dir2)
+    for _ in 0..100 {
+        if !there(dir) || (try std.sys.Fs.remove_tree(dir)).is_ok() { break }
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+    for _ in 0..100 {
+        if !there(dir2) || (try std.sys.Fs.remove_tree(dir2)).is_ok() { break }
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+    std.r#test.TempDir.close(move tmp)?
+    got?
+}
+
+fn crash_steps(bin: str, dir: str, dir2: str) -> str needs { World } fails { Fail } {
+    let c = start(bin, dir)?
+    defer Chrome.hang_up(move c)
+    try { std.sys.write_text("$dir/page.html", "<button id=b onclick='window.hit=\"yes\"'>HitBtn</button><script>window.hit='none'</script>")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write the page" } }
+    let _ = open(mut c, "$dir/page.html", "", .None, dir)?
+    let .Some(info) = door(dir) else { fail Fail { msg: "no browser" } }
+    let killer = Chrome.dial(info.port, info.path)?
+    let _ = try killer.call("Browser.close", "{}")
+    Chrome.hang_up(move killer)
+    let began = std.sys.Clock.now()
+    let after = try c.eval("'alive'")
+    let took_ms = (std.sys.Clock.now() - began) / MS
+    let failed = after.is_err()
+    let c2 = start(bin, dir2)?
+    defer Chrome.hang_up(move c2)
+    try { std.sys.write_text("$dir2/page.html", "<button id=b onclick='window.hit=\"yes\"'>HitBtn</button><script>window.hit='none'</script>")? } catch { std.sys.IoError { .. } => fail Fail { msg: "could not write page two" } }
+    let _ = open(mut c2, "$dir2/page.html", "", .None, dir2)?
+    act_attached(mut c2, parse(["click", "HitBtn"])?, "1280x800", dir2)?
+    let hit = c2.eval("window.hit")?.as_str() ?? ""
+    let _ = try c2.call("Browser.close", "{}")
+    "${took_ms < 5000}|$failed|$hit"
+}
+
+@tag("browser")
+test "browser: stress a killed browser fails fast and a fresh session recovers" {
+    provide { std.sys.Host, StdoutOutSink } {
+        let bin = browser()
+        let got: Option<str> = try stress_crash(bin)
+        assert (got ?? "crashed") == "true|true|yes"
+    }
+}

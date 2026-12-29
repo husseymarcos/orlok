@@ -934,11 +934,15 @@ fn Chrome.finish(mut c: Chrome, ids: Vec<u64>) needs { Wire } fails { Fail } {
     }
 }
 
-fn Chrome.eval(mut c: Chrome, code: str) -> std.json.Value needs { Wire } fails { Fail } {
-    let ctx = if c.state.frame.context_id > 0 { ",\"contextId\":${c.state.frame.context_id}" } else { "" }
-    let id = c.post("Runtime.evaluate", "{\"returnByValue\":true,\"awaitPromise\":true,\"userGesture\":true,\"expression\":${quote(code)}$ctx}")?
-    let until = std.sys.Clock.now() + PATIENCE * 3
-    let m = c.wait_reply(id, until, "Runtime.evaluate")?
+fn context_gone(m: std.json.Value) -> bool {
+    let why = text_of(m, "error.message")
+    let ex = dig(m, "result.exceptionDetails")
+    let long = text_of(ex, "exception.description")
+    let said = text_of(ex, "text")
+    why.contains("Cannot find context") || long.contains("Cannot find context") || said.contains("Cannot find context") || why.contains("context was destroyed") || long.contains("was destroyed") || said.contains("was destroyed")
+}
+
+fn eval_value(m: std.json.Value) -> std.json.Value fails { Fail } {
     if m.get_view("error") is .Some(_) {
         let why = text_of(m, "error.message")
         fail Fail { msg: "Chrome: $why" }
@@ -948,7 +952,31 @@ fn Chrome.eval(mut c: Chrome, code: str) -> std.json.Value needs { Wire } fails 
         let long = text_of(ex, "exception.description")
         fail Fail { msg: if long.is_empty() { text_of(ex, "text") } else { move long } }
     }
-    return dig(m, "result.result.value")
+    dig(m, "result.result.value")
+}
+
+fn Chrome.eval_reply(mut c: Chrome, code: str) -> (std.json.Value, bool) needs { Wire } fails { Fail } {
+    let ctx = if c.state.frame.context_id > 0 { ",\"contextId\":${c.state.frame.context_id}" } else { "" }
+    let id = c.post("Runtime.evaluate", "{\"returnByValue\":true,\"awaitPromise\":true,\"userGesture\":true,\"expression\":${quote(code)}$ctx}")?
+    let until = std.sys.Clock.now() + PATIENCE * 3
+    let m = c.wait_reply(id, until, "Runtime.evaluate")?
+    (m.clone(), context_gone(m))
+}
+
+fn Chrome.eval(mut c: Chrome, code: str) -> std.json.Value needs { Wire } fails { Fail } {
+    let (m, gone) = c.eval_reply(code)?
+    if gone && c.state.frame.context_id > 0 {
+        let sel = c.state.frame.selected.clone() ?? ""
+        if !sel.is_empty() {
+            let before = c.state.frame.context_id
+            enter_frame(mut c, sel)?
+            if c.state.frame.context_id != before && c.state.frame.context_id > 0 {
+                let (again, _) = c.eval_reply(code)?
+                return eval_value(again)?
+            }
+        }
+    }
+    eval_value(m)?
 }
 
 fn Chrome.eval_top(mut c: Chrome, code: str) -> std.json.Value needs { Wire } fails { Fail } {

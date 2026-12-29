@@ -1,0 +1,72 @@
+namespace orlok
+
+fn bench_image() -> Vec<u8> {
+    let raw = std.bytes.Bytes.with_capacity(256u64 * 256 * 4)
+    let y = 0u64
+    while y < 256 {
+        let x = 0u64
+        while x < 256 {
+            raw.push_byte((((x * 1103515245 + y * 12345 + 67890) >> 16) & 255).to_u8())
+            raw.push_byte((((x * 22695477 + y * 1103515245 + 12345) >> 16) & 255).to_u8())
+            raw.push_byte((((x * 69069 + y * 22695477 + 67890) >> 16) & 255).to_u8())
+            raw.push_byte(255u8)
+            x = x + 1
+        }
+        y = y + 1
+    }
+    std.bytes.Bytes.into_vec(raw)
+}
+
+pub fn bench_png_encode(mut b: std.perf.Bencher) -> u64 {
+    let img = bench_image()
+    let acc = 0u64
+    while b.step() {
+        let enc = png_encode(256, 256, img.view_of())
+        acc = acc.wrapping_add(enc.len())
+    }
+    acc
+}
+
+pub fn bench_png_decode(mut b: std.perf.Bencher) -> u64 {
+    let enc = png_encode(256, 256, bench_image().view_of())
+    let acc = 0u64
+    while b.step() {
+        let got = png_decode(enc.view_of())
+        let add = match got { .Some(p) => p.w, .None => 0u64 }
+        acc = acc.wrapping_add(add)
+    }
+    acc
+}
+
+pub fn bench_adler32(mut b: std.perf.Bencher) -> u64 {
+    let data: Vec<u8> = Vec.with_capacity<u8>(65536)
+    let i = 0u64
+    while i < 65536 {
+        data.push((((i * 1103515245 + 12345) >> 16) & 255).to_u8())
+        i = i + 1
+    }
+    let acc = 0u64
+    while b.step() {
+        let (a, c) = adler32(data.view_of())
+        acc = acc.wrapping_add(a.wrapping_add(c))
+    }
+    acc
+}
+
+pub fn bench_glob_match(mut b: std.perf.Bencher) -> u64 {
+    let acc = 0u64
+    while b.step() {
+        if glob_match("*/api/v1/users/*", "https://shop.example.com/api/v1/users/42/orders") { acc = acc.wrapping_add(1) }
+        if glob_match("*.test*", "https://example.com/home") { acc = acc.wrapping_add(1) }
+    }
+    acc
+}
+
+pub fn bench_batch_decode(mut b: std.perf.Bencher) -> u64 {
+    let acc = 0u64
+    while b.step() {
+        let toks = BatchCodec.decode("click \"Add to cart\" --shot 'out.png' # comment")
+        acc = acc.wrapping_add(toks.len())
+    }
+    acc
+}
