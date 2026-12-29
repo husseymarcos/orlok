@@ -1070,7 +1070,7 @@ fn offline_steps(mut c: Chrome, dir: str) -> str needs { World } fails { Fail } 
 
 @tag("browser")
 test "browser: emulate online restores network after emulate offline" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, StdoutOutSink } {
         let bin = browser()
         assert with_page(bin, "<h1>Hi</h1>", "offline")? == "false|true"
     }
