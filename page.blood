@@ -814,7 +814,7 @@ fn stale_msg(msg: str, q: str) -> str {
 }
 
 fn torn_down(msg: str) -> bool {
-    msg.contains("shadowRoot") || msg.contains("Execution context was destroyed") || msg.contains("context was destroyed") || msg.contains("Inspected target navigated") || msg.contains("target closed")
+    msg.contains("shadowRoot") || msg.contains("Execution context was destroyed") || msg.contains("context was destroyed") || msg.contains("Cannot find context") || msg.contains("Inspected target navigated") || msg.contains("target closed")
 }
 
 fn eval_find(mut c: Chrome, code: str, q: str) -> std.json.Value needs { Wire } fails { Fail } {
@@ -890,7 +890,7 @@ fn wait_for(mut c: Chrome, text: str, gone: bool, url_wait: bool, timeout_ms: u6
     if url_wait {
         let nap = 5u64
         while true {
-            let cur = c.eval_top("location.href")?.as_str() ?? ""
+            let cur = try { c.eval_top("location.href")?.as_str() ?? "" } catch { Fail { msg } => if torn_down(msg) { "" } else { fail Fail { msg } } }
             if cur.contains(text) || glob_match(text, cur) { break }
             if std.sys.Clock.now() >= until { fail Fail { msg: "timed out waiting for URL matching \"$text\"" } }
             nap = rest(nap)
@@ -902,7 +902,12 @@ fn wait_for(mut c: Chrome, text: str, gone: bool, url_wait: bool, timeout_ms: u6
     let nap = 5u64
     while true {
         let present = false
-        try { present = c.eval(code)?.as_bool() ?? false } catch { Fail { msg } => fail Fail { msg: stale_msg(msg, text) } }
+        // A script redirect can destroy the context under a poll eval; that
+        // is the navigation this wait is for, not a failure -- keep polling
+        // on the next page until the budget runs out.
+        try { present = c.eval(code)?.as_bool() ?? false } catch { Fail { msg } => {
+            if torn_down(msg) { present = false } else { fail Fail { msg: stale_msg(msg, text) } }
+        } }
         if (gone && !present) || (!gone && present) { break }
         if std.sys.Clock.now() >= until {
             let verb = if gone { "never disappeared" } else { "never appeared" }

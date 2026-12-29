@@ -34,7 +34,7 @@ fn probe_element(mut c: Chrome, q: str, mode: str, want: str, nth: u64) -> std.j
 
 fn probe_page(mut c: Chrome, mode: str, want: str) -> (bool, str) needs { World } fails { Fail } {
     let code = js_page_probe(c, mode, want)
-    let r = c.eval(code)?
+    let r = try { c.eval(code)? } catch { Fail { msg } => if torn_down(msg) { std.json.Value.Null } else { fail Fail { msg } } }
     let err = text_of(r, "error")
     if !err.is_empty() { fail Fail { msg: "invalid pattern \"$want\" ($err)" } }
     ((dig(r, "pass").as_bool() ?? false), text_of(r, "found"))
