@@ -697,16 +697,64 @@ fn wait_started(mut c: Chrome) needs { Wire } fails { Fail } {
     let _ = c.eval("document.readyState==='complete'||new Promise(r=>addEventListener('load',r))")?
 }
 
+fn nav_href(mut c: Chrome) -> str needs { Wire, std.sys.Clock } {
+    let href = ""
+    for _ in 0..20 {
+        href = try { c.eval_top("location.href")?.as_str() ?? "" } catch { Fail { .. } => "" }
+        if !href.is_empty() { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    move href
+}
+
 fn navigate_to(mut c: Chrome, to: str, fresh: bool) -> str needs { World } fails { Fail } {
     let url = full_url(to)
     if fresh { wait_started(mut c)? }
-    c.state.nav.loaded = false
-    c.state.nav.loading = Set.new<str>()
-    let r = c.call("Page.navigate", "{\"url\":${quote(url)}}")?
-    let why = text_of(r, "errorText")
-    if !why.is_empty() && why != "net::ERR_ABORTED" { fail Fail { msg: "could not open $url ($why)" } }
-    if text_of(r, "loaderId").is_empty() { c.state.nav.loaded = true }
-    c.settle()?
+    let attempt = 0u64
+    while attempt < 3 {
+        let before = nav_href(mut c)
+        if attempt > 0 {
+            // The last try lost its race with the old page: its meta-refresh or
+            // redirect timer fired while ours was still in its provisional
+            // load, and the refresh won. Blank the tab first -- about:blank
+            // commits at once, killing the old page and its timers -- so the
+            // real navigation starts from a quiet page.
+            c.state.nav.loaded = false
+            c.state.nav.loading = Set.new<str>()
+            c.state.nav.settled_at = 0
+            try { let _ = c.call("Page.navigate", "{\"url\":\"about:blank\"}")? } catch { Fail { .. } => {
+                let _ = 0u64
+            } }
+            let by = std.sys.Clock.now() + 2000 * MS
+            while (!c.state.nav.loaded || c.state.nav.loading.len() > 0) && std.sys.Clock.now() < by {
+                let .Some(m) = c.next(by)? else { break }
+                c.note(m)?
+            }
+        }
+        c.state.nav.loaded = false
+        c.state.nav.loading = Set.new<str>()
+        c.state.nav.settled_at = 0
+        let r = c.call("Page.navigate", "{\"url\":${quote(url)}}")?
+        let why = text_of(r, "errorText")
+        if !why.is_empty() && why != "net::ERR_ABORTED" { fail Fail { msg: "could not open $url ($why)" } }
+        if why == "net::ERR_ABORTED" && attempt < 2 {
+            // Another navigation aborted ours before it started; go again at
+            // once instead of settling on whatever took its place.
+            attempt = attempt + 1
+            continue
+        }
+        if text_of(r, "loaderId").is_empty() { c.state.nav.loaded = true }
+        c.settle()?
+        if c.state.nav.settled_at > 0 { break }
+        // Settle timed out. If we never left the page we came from, our
+        // navigation lost the race above during its provisional load (the
+        // reply already said success); retry from a blank page. Landing
+        // anywhere else -- a redirect target, a hanging new page -- is not
+        // a lost race, so only a still-current old page retries.
+        let live = nav_href(mut c)
+        if live.is_empty() || live == url || live != before || attempt == 2 { break }
+        attempt = attempt + 1
+    }
     let at = if !c.state.nav.page_url.is_empty() { "${c.state.nav.page_url}  ${c.state.nav.page_title}" } else { c.eval("location.href+\"  \"+document.title")?.as_str() ?? "" }
     let code = c.state.nav.status
     if code == 0 { move at } else { "$code $at" }
